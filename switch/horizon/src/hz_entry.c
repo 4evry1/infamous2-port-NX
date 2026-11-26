@@ -133,10 +133,14 @@ static void hz_game_step_patch(void)
  * step N allows and can still go lower. Static analysis (draw-distance agent, 2026-11-16): f0 scales the
  * job 210 LOD radii (400..15000 cm), f3 is job 210's screen-size cull. Written once, only while the
  * table still holds the disc's bytes; the game never writes it. The step in use is logged when it changes.
- * Unset or 0: the game's table. */
+ * Unset or 0: the game's table.
+ * HZ_SHADOW_COUNT=<0..2> (hz-0.135): caps only each step's count field (bytes 4..7, 3 at step 0). Run102 (city):
+ * shadow passes were about two thirds of all draws. LOD radius, far distance and size cull keep the table's values,
+ * so this avoids the pop-in and floor problems of HZ_DETAIL_STEP. The field's meaning (shadow splits - 1) is the
+ * reading above, not yet proven; the shadow-time log shows the effect. Unset or out of range: the table's own. */
 static void hz_detail_patch(void)
 {
-    static int state, step;
+    static int state, step, shadow_cap = -1;
     static uint32_t last_idx = 0xFFFFFFFFu;
     enum { TAB = 0x009D7224u, IDX = 0x00A6E8C0u, ENT = 20 };
     static const uint8_t orig0[ENT] = { 0x3F, 0x80, 0, 0, 0, 0, 0, 3, 0x49, 0x74, 0x24, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
@@ -144,14 +148,19 @@ static void hz_detail_patch(void)
     if (!vm_base) return;
     if (state == 0) {
         const char *e = getenv("HZ_DETAIL_STEP");
+        const char *c = getenv("HZ_SHADOW_COUNT");
         step = e ? atoi(e) : 0;
-        state = step >= 1 && step <= 20 ? 1 : 2;
+        if (c && *c) {
+            shadow_cap = atoi(c);
+            if (shadow_cap < 0 || shadow_cap > 2) shadow_cap = -1;
+        }
+        state = (step >= 1 && step <= 20) || shadow_cap >= 0 ? 1 : 2;
     }
     if (state == 1) {
         uint8_t *t = vm_base + TAB;
         if (memcmp(t, orig0, ENT) || memcmp(t + 20 * ENT, orig20, ENT)) return;   /* not loaded yet, or another EBOOT */
-        for (int i = 0; i < step; ++i) memcpy(t + i * ENT, t + step * ENT, ENT);
-        {
+        if (step >= 1 && step <= 20) {
+            for (int i = 0; i < step; ++i) memcpy(t + i * ENT, t + step * ENT, ENT);
             float f0, f2, f3; uint32_t w1;
             const uint8_t *s = t + step * ENT;
             uint32_t b0 = (uint32_t)s[0] << 24 | (uint32_t)s[1] << 16 | (uint32_t)s[2] << 8 | s[3];
@@ -161,6 +170,19 @@ static void hz_detail_patch(void)
             memcpy(&f0, &b0, 4); memcpy(&f2, &b2, 4); memcpy(&f3, &b3, 4);
             fprintf(stderr, "[hz] detail floor: steps 0..%d now step %d (LOD radius x%.2f, count %u, far %.0f, size cull %.2f) (HZ_DETAIL_STEP)\n",
                     step - 1, step, f0, w1, f2, f3);
+        }
+        if (shadow_cap >= 0) {
+            unsigned changed = 0;
+            for (int i = 0; i <= 20; ++i) {
+                uint8_t *w = t + i * ENT + 4;
+                const uint32_t v = (uint32_t)w[0] << 24 | (uint32_t)w[1] << 16 | (uint32_t)w[2] << 8 | w[3];
+                if (v > (uint32_t)shadow_cap) {
+                    w[0] = 0; w[1] = 0; w[2] = 0; w[3] = (uint8_t)shadow_cap;
+                    changed++;
+                }
+            }
+            fprintf(stderr, "[hz] shadow count capped at %d in %u of 21 detail steps; LOD, far and size cull unchanged (HZ_SHADOW_COUNT)\n",
+                    shadow_cap, changed);
         }
         state = 2;
     }
