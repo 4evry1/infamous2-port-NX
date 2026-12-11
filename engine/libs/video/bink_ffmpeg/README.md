@@ -34,7 +34,11 @@ in this order, after the adapter object in the title's normal libnx link group.
 
 The FFmpeg build enables the Bink video decoder only. Route FFmpeg usage through
 this wrapper in the NRO since the Switch libraries use single-threaded global
-initialization. A second overlapping movie takes the guest path.
+initialization: the wrapper serializes opens and closes (the decoder builds its
+static tables on the first open), so up to 16 movies can be open at once; one
+instance must not be used from two threads at the same time. Neither libavcodec
+nor the wrapper reads a system register (the AArch64 build has no cpu-feature or
+timer code path that does, checked in RESULT.md of the inFAMOUS 2 integration).
 
 ## Title integration
 

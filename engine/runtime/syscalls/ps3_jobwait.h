@@ -71,6 +71,37 @@ void ps3_jobwait_notify(uint32_t ea, uint32_t size) __attribute__((weak));
  * the caller must sleep as before (switch off, not a poll site, registers did not decode, no futex here). */
 int ps3_jobwait_usleep(struct ppu_context* ctx, uint64_t usec);
 
+/* PS3_MAIN_JOBWAIT_WHO=1 (default off; needs PS3_MAIN_JOBWAIT=1): name the SPU job that ends each wait.
+ *
+ * A wait episode is one guest poll loop: the polls of one thread on one row with less than 1 ms between them. The
+ * SPU runtime tells this file which job module (resident overlay id, 200+) each SPU host thread is running or ran
+ * last (PS3_JOBWAIT_NOTE_JOB from spu_jobrec.c's job-call wrapper, spurs_pm_native.c's driver loop and spu_channels.c's
+ * halt/restart unwinding). The wrapper names jobs only while one of PS3_SPURS_NATIVE_PM, PS3_JOBSTAT (or another
+ * PS3_JOBREC mode) or PS3_SPURS_NATIVE_JOBS is on; with none, every wait shows as "nojob". Every write that lands on an armed row is tagged with its writer's
+ * job; when the episode ends it is charged to the job of the last write the waiter saw: the job the guest waited
+ * for. Every PS3_MAIN_JOBWAIT_LOG seconds a [jobwait-who] line gives the window's episodes and wait time by site
+ * and ending job, with that job's own run time. Measurement only: no wait, wake or guest-visible value changes.
+ *
+ * phase 0: the job `ovl` starts on this thread; phase 1: it returned after `ns` host nanoseconds; phase 2: it was
+ * unwound without returning (a halt or restart); phase 3: the job of the last phase-0 note returned, timed from that note
+ * (`ovl` and `ns` unused; nothing if that job already ended). Phase 3 serves callers that never see the job's id, such as
+ * the native policy module's driver loop (spurs_pm_native.c pm_job_call), whose job calls only the wrapper's hook names. */
+#if defined(PS3_JW_IMPL) || defined(_WIN32)
+extern uint32_t g_ps3_jw_who;
+void ps3_jobwait_note_job(int phase, uint32_t ovl, uint64_t ns);
+#else
+extern uint32_t g_ps3_jw_who __attribute__((weak));
+void ps3_jobwait_note_job(int phase, uint32_t ovl, uint64_t ns) __attribute__((weak));
+#endif
+#if defined(_WIN32)
+#  define PS3_JOBWAIT_WHO_ON() 0
+#  define PS3_JOBWAIT_NOTE_JOB(phase, ovl, ns) ((void)0)
+#else
+#  define PS3_JOBWAIT_WHO_ON() (&g_ps3_jw_who != 0 && __atomic_load_n(&g_ps3_jw_who, __ATOMIC_RELAXED) != 0)
+#  define PS3_JOBWAIT_NOTE_JOB(phase, ovl, ns) \
+    do { if (PS3_JOBWAIT_WHO_ON() && ps3_jobwait_note_job) ps3_jobwait_note_job((phase), (uint32_t)(ovl), (uint64_t)(ns)); } while (0)
+#endif
+
 /* Explicit configuration (tests, a future settings screen).  Without a call the environment decides:
  *   PS3_MAIN_JOBWAIT=1        on (default off)
  *   PS3_MAIN_JOBWAIT_US=<n>   longest wait before the guest re-checks, microseconds (default 150, at most 100000)
@@ -92,6 +123,18 @@ typedef struct ps3_jobwait_stats {
 void ps3_jobwait_get_stats(ps3_jobwait_stats* out);
 /* The timeout the next wait at `site` (0..3) will use, microseconds. */
 uint32_t ps3_jobwait_timeout_us(int site);
+
+/* Test access to PS3_MAIN_JOBWAIT_WHO (all since start).  Episodes at `site` (0..3) charged to job `ovl` (0 = no
+ * write seen, 1..510 = the job's overlay id, 511 = a write from a thread with no job known ("nojob" in the log) or
+ * an id out of range) and their wait time; `job_ns` sums the ending job's own run time.
+ * ps3_jobwait_who_flush() ends the calling thread's open episode (the next poll would). Configure with
+ * ps3_jobwait_configure_who(1) before the first poll, or PS3_MAIN_JOBWAIT_WHO=1. */
+void ps3_jobwait_who_get(int site, uint32_t ovl, uint64_t* episodes, uint64_t* wait_ns, uint64_t* job_ns);
+void ps3_jobwait_who_flush(void);
+/* Print the [jobwait-who] window line now (what the log tick prints every PS3_MAIN_JOBWAIT_LOG seconds). Test access
+ * only: it does not take the log tick's ownership, so call it only with PS3_MAIN_JOBWAIT_LOG=0. */
+void ps3_jobwait_who_print(void);
+void ps3_jobwait_configure_who(int on);
 
 #ifdef __cplusplus
 }

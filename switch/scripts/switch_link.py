@@ -27,7 +27,7 @@ for t in tokens[1:]:
 out = os.path.join(build, "Infamous2Recomp.elf")
 if os.path.exists(out):
     os.remove(out)   # never package a stale ELF from an earlier link
-specs = os.path.join(build, "switch-pgo.specs") if os.environ.get("HZ_PGO_BUILD") else f"{DKP}/libnx/switch.specs"
+specs = os.path.join(build, "switch-pgo.specs") if (os.environ.get("HZ_PGO_BUILD") or os.environ.get("HZ_PGO2_BUILD")) else f"{DKP}/libnx/switch.specs"
 link = [f"{DKP}/devkitA64/bin/aarch64-none-elf-g++", f"-specs={specs}",
         "-march=armv8-a+crc+crypto", "-mtune=cortex-a57", "-mtp=soft", "-fPIE",
         f"-Wl,-Map,{out}.map", "-o", out, *keep, *extra,

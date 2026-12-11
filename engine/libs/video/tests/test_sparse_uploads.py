@@ -18,6 +18,8 @@ def main():
     sources = ["rsx_draw_engine.c", "rsx_dispatch.c", "rsx_vertex_compact.c",
                "rsx_vertex_fetch.c", "rsx_texture_layout.c", "rsx_fp_decompiler.c",
                "rsx_vp_decompiler.c", "rsx_button_icons.c", "rsx_wtrack.c", "rsx_split.c"]
+    # (shadow-path) PS3RECOMP_VK_SHADOW_FAST exists in this tree: its modes join the lists below
+    has_shf = (video / "rsx_shadow_fast.h").exists()
     for platform in ("switch", "desktop"):
         flags = ["cc", "-std=gnu11", "-O1", "-g", "-fno-strict-aliasing",
                  "-ffp-contract=off", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
@@ -46,7 +48,16 @@ def main():
                     "\nu32 rsx_test_index_capacity(void) { return g.index_cap; }\n" +
                     "int rsx_test_refs_remapped(void) { return dc.refs_remapped; }\n" +
                     "u32 rsx_test_remap_capacity(void) { return dc.ref_remap.occurrence_capacity; }\n" +
-                    "unsigned long long rsx_test_index_cache_bytes(void) { return s_ic_bytes; }\n")
+                    "unsigned long long rsx_test_index_cache_bytes(void) { return s_ic_bytes; }\n" +
+                    # (shadow-path) the successor hints of every index-cache entry pointed at nothing, at the
+                    # top of the address space and at another entry: the prefetch they feed must change nothing
+                    ("void rsx_test_poison_succ_hints(void) {\n"
+                     "    for (u32 i = 0; i < ENG_IC_SIZE; i++) {\n"
+                     "        s_ic[i].nx[0] = (const u8*)(i & 1u ? (uintptr_t)0x10u : ~(uintptr_t)0);\n"
+                     "        s_ic[i].nx[1] = (const u8*)(uintptr_t)0xDEADBEEF000ull;\n"
+                     "        s_ic[i].nxl[0] = 0xFFFFFFFFu; s_ic[i].nxl[1] = i;\n"
+                     "        if (s_ic[i].next) s_ic[i].next = (u16)(1u + (s_ic[i].next * 7919u) % ENG_IC_SIZE);\n"
+                     "    }\n}\n" if has_shf else ""))
                 inputs = [probed if p == video / "rsx_draw_engine.c" else p for p in inputs]
                 test_flags = flags + ["-DRSX_TEST_ENGINE_PROBES"]
             command = test_flags + [str(video / "tests" / (name + ".c"))] + list(map(str, inputs)) + ["-lm", "-o", str(binary)]
@@ -75,6 +86,10 @@ def main():
                      ({"PS3RECOMP_VK_SPARSE_CONSTANTS": "1", "PS3RECOMP_ENG_TEX_TIMING": "0"}),
                      ({"PS3RECOMP_VK_SPARSE_CONSTANTS": "1", "PS3RECOMP_ENG_DIRECT_TRI_INDICES": "0"}),
                      ({"PS3RECOMP_VK_SPARSE_CONSTANTS": "1", "PS3RECOMP_ENG_INDEX_BOUNDS": "0"})]
+            if has_shf:
+                # (shadow-path) PS3RECOMP_VK_SHADOW_FAST (the next-draw prefetch): off, on
+                modes += [({"PS3RECOMP_VK_SPARSE_CONSTANTS": "1", "PS3RECOMP_VK_SHADOW_FAST": "0"}),
+                          ({"PS3RECOMP_VK_SPARSE_CONSTANTS": "1", "PS3RECOMP_VK_SHADOW_FAST": "1"})]
             for seed in args.seeds.split(","):
                 baseline = None
                 for mode, extra in enumerate(modes):
@@ -105,6 +120,43 @@ def main():
                         failure_baseline = contents
                     assert contents == failure_baseline, "direct indices changed failed-buffer fallback"
                 print(f"{platform} seed {seed}: failed-buffer fallback byte-identical", flush=True)
+                # (shadow-path) the city-like sun-shadow stream (DELTA_SHADOW_STREAM: a depth-only zeta, opaque and
+                # cutout casters, repeated meshes, characters at new addresses every frame): every setting of the
+                # switch, alone and with the delta and fast-path verifiers, must record what the old code records
+                shadow_env = env | {"PS3RECOMP_VK_SPARSE_CONSTANTS": "1", "DELTA_SHADOW_STREAM": "6",
+                                    "DELTA_SHADOW_DYNAMIC": "20"}
+                shadow_modes = [{}, {"PS3RECOMP_VK_SPARSE_CONSTANTS": "0"},
+                                {"PS3RECOMP_ENG_DELTA_VERIFY": "1"}, {"PS3RECOMP_ENG_FASTDRAW_VERIFY": "1"},
+                                {"PS3RECOMP_ENG_FASTDRAW_VERIFY": "2"}, {"PS3RECOMP_ENG_PAIR_HASH": "0"},
+                                {"PS3RECOMP_ENG_PREFETCH": "0"}, {"PS3RECOMP_ENG_DELTA": "0"}, {"PS3RECOMP_ENG_FASTDRAW": "0"}]
+                if has_shf:
+                    shadow_modes += [{"PS3RECOMP_VK_SHADOW_FAST": "0"}, {"PS3RECOMP_VK_SHADOW_FAST": "1"},
+                                     {"PS3RECOMP_VK_SHADOW_FAST": "1", "PS3RECOMP_VK_SPARSE_CONSTANTS": "0"},
+                                     {"PS3RECOMP_VK_SHADOW_FAST": "1", "PS3RECOMP_ENG_DELTA_VERIFY": "1"},
+                                     {"PS3RECOMP_VK_SHADOW_FAST": "1", "PS3RECOMP_ENG_FASTDRAW_VERIFY": "1"},
+                                     {"PS3RECOMP_VK_SHADOW_FAST": "1", "PS3RECOMP_ENG_FASTDRAW_VERIFY": "2"},
+                                     {"PS3RECOMP_VK_SHADOW_FAST": "1", "PS3RECOMP_ENG_PAIR_HASH": "0"},
+                                     {"PS3RECOMP_VK_SHADOW_FAST": "1", "PS3RECOMP_ENG_PREFETCH": "0"},
+                                     {"PS3RECOMP_VK_SHADOW_FAST": "1", "PS3RECOMP_ENG_DELTA": "0"},
+                                     {"PS3RECOMP_VK_SHADOW_FAST": "zz"},
+                                     # wild successor hints (rsx_test_poison_succ_hints) and bytes cold to the cache
+                                     {"PS3RECOMP_VK_SHADOW_FAST": "1", "DELTA_SHADOW_POISON": "1"},
+                                     {"PS3RECOMP_VK_SHADOW_FAST": "1", "DELTA_SHADOW_COLD": "1"}]
+                shadow_baseline = None
+                for mode, extra in enumerate(shadow_modes):
+                    log = out / f"shadow-{platform}-{seed}-{mode}.log"
+                    result = subprocess.run([str(binary), str(log), seed], env=shadow_env | extra,
+                                            capture_output=True, text=True, timeout=900)
+                    diagnostics = result.stdout + result.stderr
+                    log.with_suffix(".stderr").write_text(diagnostics)
+                    result.check_returncode()
+                    assert "[delta-verify]" not in diagnostics and "[fastdraw-verify]" not in diagnostics, diagnostics[-2000:]
+                    contents = log.read_bytes()
+                    assert len(contents) > 100000, f"{platform} seed {seed} shadow mode {mode}: the stream drew almost nothing"
+                    if shadow_baseline is None:
+                        shadow_baseline = contents
+                    assert contents == shadow_baseline, f"{platform} seed {seed} shadow mode {mode} differs"
+                print(f"{platform} seed {seed}: {len(shadow_modes)} shadow-stream modes byte-identical", flush=True)
 
 
 if __name__ == "__main__":

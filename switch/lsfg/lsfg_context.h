@@ -39,6 +39,12 @@ using LogCallback = std::function<void(const char* message)>;
 
 struct Options {
   unsigned output_multiplier;
+  // PS3RECOMP_LSFG_SOFT_TIMEOUT=1: an acquire for a generated or restore output that times out (VK_TIMEOUT / VK_NOT_READY)
+  // ends this real frame's output sequence without an error, so the renderer keeps the swapchain instead of re-creating it.
+  bool soft_timeout = false;
+  // Test hook, off by default (PS3RECOMP_LSFG_TEST_TIMEOUT_EVERY=<n>): every n-th acquire for an extra output reports VK_TIMEOUT
+  // without calling the driver (nothing is acquired, so no image or semaphore is left over). For emulator tests of both paths.
+  unsigned test_timeout_every = 0;
   // Path of the personally supplied Lossless.dll the shaders are read from.
   std::string shader_dll_path;
   // Path of the backend pipeline cache; empty disables it.

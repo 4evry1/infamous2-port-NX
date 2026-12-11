@@ -89,7 +89,9 @@ typedef struct jw_waiter {
     _Atomic uint32_t wake;               /* futex word: 0 = parked or idle, 1 = wake requested */
     _Atomic uint32_t active;             /* 1 while armed */
     _Atomic uint32_t row, ticket, min_arm, hdr_arm, kind;   /* written before `active`, read by writers: relaxed */
-    uint32_t pad[9];
+    uint32_t tid;                        /* PS3_MAIN_JOBWAIT_WHO: the guest thread that owns this slot */
+    _Atomic uint64_t who;                /* PS3_MAIN_JOBWAIT_WHO: the tag of the last write seen on `row` (jw_who_tag) */
+    uint32_t pad[6];
 } __attribute__((aligned(64))) jw_waiter;
 
 static jw_waiter       g_w[JW_MAXW];
@@ -110,6 +112,22 @@ static struct {
     _Atomic uint64_t degraded_waits, race_done, early_capped;
 } S;
 #define CNT(x) atomic_fetch_add_explicit(&S.x, 1, memory_order_relaxed)
+
+/* PS3_MAIN_JOBWAIT_WHO (see ps3_jobwait.h): wait episodes by site and ending job */
+uint32_t g_ps3_jw_who;                   /* header: set once at configuration */
+static int s_who_forced = -1;            /* ps3_jobwait_configure_who(); -1 = the environment decides */
+static int s_who_asked;                  /* WHO was asked for (environment or ps3_jobwait_configure_who), for the banner */
+#define JW_WHO_OVL     512u              /* overlay ids 0..511; 0 = no write seen during the episode */
+#define JW_EP_GAP_NS   1000000ull        /* polls of one row less than this apart are one episode */
+typedef struct { _Atomic uint64_t ep, ns, job_ns, injob; } jw_who_cell;
+static jw_who_cell      s_who_tab[4][JW_WHO_OVL];
+static _Atomic uint64_t s_who_thr_ns[JW_MAXW];
+static __thread uint32_t t_job_cur, t_job_last, t_job_last_us;      /* writer side: this SPU host thread's job */
+static __thread uint64_t t_job_t0;                                  /* writer side: when t_job_cur started (phase 3 times it) */
+static _Atomic uint64_t  s_note_start, s_note_end, s_note_unwound;  /* job notes, for the wiring check in the [jobwait-who] line */
+static __thread uint64_t t_ep_t0, t_ep_t1, t_ep_who;                /* waiter side: the open episode */
+static __thread uint32_t t_ep_row, t_ep_site, t_ep_ticket;
+static __thread int      t_ep_wi;
 
 static _Atomic int      s_site_armed[4];
 static _Atomic int      s_site_off[4];
@@ -143,6 +161,14 @@ static void jw_cfg_banner(void)
                         "(PS3_MAIN_JOBWAIT / _US / _MAX_US / _SITES / _LOG)\n", s_T_us, s_Tmax_us, s_sites, s_log_s);
     else
         fprintf(stderr, "[jobwait] off (PS3_MAIN_JOBWAIT is not 1)\n");
+    if (__atomic_load_n(&g_ps3_jw_who, __ATOMIC_RELAXED)) {
+        if (s_log_s)
+            fprintf(stderr, "[jobwait-who] ON: each wait episode is charged to the SPU job whose write it saw last; a line every %u s "
+                            "(PS3_MAIN_JOBWAIT_WHO=0 turns it off)\n", s_log_s);
+        else
+            fprintf(stderr, "[jobwait-who] ON, but PS3_MAIN_JOBWAIT_LOG=0: no [jobwait-who] lines will be printed\n");
+    } else if (s_who_asked && !s_on)
+        fprintf(stderr, "[jobwait-who] off: PS3_MAIN_JOBWAIT_WHO=1 needs PS3_MAIN_JOBWAIT=1\n");
     fflush(stderr);
     s_next_log_ns = s_start_ns + (uint64_t)s_log_s * 1000000000ull;
 }
@@ -166,6 +192,10 @@ static void jw_cfg(void)
     if (s_Tmax_us > 100000) s_Tmax_us = 100000;
     if (s_Tmax_us < s_T_us) s_Tmax_us = s_T_us;
     if (!JW_SUPPORTED) s_on = 0;
+    {   int who = s_who_forced;
+        if (who < 0) { e = getenv("PS3_MAIN_JOBWAIT_WHO"); who = e && atoi(e) == 1; }
+        s_who_asked = who;
+        __atomic_store_n(&g_ps3_jw_who, (uint32_t)(who && s_on), __ATOMIC_RELAXED); }
     jw_cfg_banner();
     atomic_store_explicit(&s_cfg_state, 2, memory_order_release);
 }
@@ -179,6 +209,8 @@ int ps3_jobwait_configure(int enable, uint32_t timeout_us, uint32_t site_mask, u
     s_sites = site_mask & 15u;
     s_log_s = log_seconds;
     s_Tmax_us = s_T_us;                      /* explicit configuration: a fixed timeout */
+    s_who_asked = s_who_forced > 0;          /* explicit configuration: only ps3_jobwait_configure_who() turns WHO on */
+    __atomic_store_n(&g_ps3_jw_who, (uint32_t)(s_who_forced > 0 && s_on), __ATOMIC_RELAXED);
     jw_cfg_banner();
     atomic_store_explicit(&s_cfg_state, 2, memory_order_release);
     return 1;
@@ -264,6 +296,154 @@ static int jw_cond(const jw_waiter* w)
 }
 
 /* ------------------------------------------------------------------------------------------------------------
+ * PS3_MAIN_JOBWAIT_WHO: the writer's job (SPU host threads) and the waiter's episodes
+ * ---------------------------------------------------------------------------------------------------------- */
+void ps3_jobwait_note_job(int phase, uint32_t ovl, uint64_t ns)
+{
+    if (phase == 0) {
+        /* the same job noted again (an indirect branch inside it that looks like a job call, or the wrapper's own job reaching
+         * its nested hook) keeps its start: ends always clear t_job_cur, so a new job never matches */
+        if (t_job_cur != ovl) { t_job_cur = ovl; t_job_t0 = jw_now_ns(); atomic_fetch_add_explicit(&s_note_start, 1, memory_order_relaxed); }
+        return;
+    }
+    if (phase == 3) {                        /* the current job returned; its run time is the time since its phase-0 note */
+        if (!t_job_cur) return;              /* none open (already ended by a phase 1 note, or never started) */
+        ovl = t_job_cur;
+        const uint64_t now = jw_now_ns();
+        ns = now > t_job_t0 ? now - t_job_t0 : 0;
+        phase = 1;
+    }
+    if (t_job_cur) atomic_fetch_add_explicit(phase == 2 ? &s_note_unwound : &s_note_end, 1, memory_order_relaxed);
+    t_job_cur = 0;
+    if (phase != 1) return;                  /* 2: the job was unwound (halt / restart), it did not return */
+    t_job_last = ovl;
+    t_job_last_us = ns / 1000ull > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)(ns / 1000ull);
+}
+
+/* The calling (writer) thread's tag: bit 17 = valid, bit 16 = the write came from inside a running job, bits 0..15 =
+ * that job's overlay id (or the last job that returned on this thread), bits 32..63 = that last job's run time in us
+ * (0 for a write from inside a job). */
+static uint64_t jw_who_tag(void)
+{
+    const uint32_t cur = t_job_cur;
+    if (cur) return (1ull << 17) | (1ull << 16) | (cur & 0xFFFFu);
+    return (1ull << 17) | (t_job_last & 0xFFFFu) | ((uint64_t)t_job_last_us << 32);
+}
+
+static void jw_who_log(uint64_t now);
+
+static void jw_ep_close(void)
+{
+    if (!t_ep_t0) return;
+    const uint64_t d = t_ep_t1 > t_ep_t0 ? t_ep_t1 - t_ep_t0 : 0;
+    const uint64_t who = t_ep_who;
+    uint32_t ovl = 0;                                      /* cell 0: no write seen during the episode */
+    if (who) {
+        ovl = (uint32_t)(who & 0xFFFFu);
+        if (ovl == 0 || ovl >= JW_WHO_OVL - 1) ovl = JW_WHO_OVL - 1;   /* cell 511: a writer with no job known, or an id out of range */
+    }
+    jw_who_cell* c = &s_who_tab[t_ep_site & 3u][ovl];
+    atomic_fetch_add_explicit(&c->ep, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&c->ns, d, memory_order_relaxed);
+    atomic_fetch_add_explicit(&c->job_ns, (who >> 32) * 1000ull, memory_order_relaxed);
+    if ((who >> 16) & 1u) atomic_fetch_add_explicit(&c->injob, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&s_who_thr_ns[t_ep_wi & (JW_MAXW - 1)], d, memory_order_relaxed);
+    t_ep_t0 = 0;
+}
+
+/* A poll at (site, row, ticket): close the open episode if this one is not its continuation (another row, site or
+ * ticket, or more than JW_EP_GAP_NS since its last poll returned), open one if none is open. */
+static void jw_ep_poll(jw_waiter* w, unsigned site, uint32_t row, uint32_t ticket, uint64_t tn, uint32_t tid)
+{
+    if (t_ep_t0 && (row != t_ep_row || site != t_ep_site || ticket != t_ep_ticket || tn - t_ep_t1 > JW_EP_GAP_NS)) jw_ep_close();
+    if (t_ep_t0) return;
+    t_ep_t0 = tn; t_ep_t1 = tn; t_ep_row = row; t_ep_site = site; t_ep_ticket = ticket; t_ep_who = 0;
+    t_ep_wi = (int)(w - g_w);
+    w->tid = tid;
+    atomic_store_explicit(&w->who, 0, memory_order_relaxed);
+}
+
+/* Every return of a poll inside an episode: the episode lasts at least until now, and its ending write so far. */
+static inline void jw_ep_mark(jw_waiter* w, uint64_t t)
+{
+    if (!t_ep_t0) return;
+    t_ep_t1 = t;
+    const uint64_t who = atomic_load_explicit(&w->who, memory_order_relaxed);
+    if (who) t_ep_who = who;
+}
+
+void ps3_jobwait_who_get(int site, uint32_t ovl, uint64_t* episodes, uint64_t* wait_ns, uint64_t* job_ns)
+{
+    if (site < 0 || site > 3 || ovl >= JW_WHO_OVL) { *episodes = *wait_ns = *job_ns = 0; return; }
+    *episodes = s_who_tab[site][ovl].ep; *wait_ns = s_who_tab[site][ovl].ns; *job_ns = s_who_tab[site][ovl].job_ns;
+}
+
+void ps3_jobwait_who_flush(void) { jw_ep_close(); }
+
+/* Test access only: prints without the log tick's ownership, so use it with PS3_MAIN_JOBWAIT_LOG=0 (no tick prints). */
+void ps3_jobwait_who_print(void) { jw_who_log(jw_now_ns()); }
+
+void ps3_jobwait_configure_who(int on) { s_who_forced = on ? 1 : 0; }
+
+/* The window line: wait episodes since the last line, by site and ending job, top 12 by wait time. Called by the
+ * one thread that won the log tick, so the `prev` copies need no lock. */
+static void jw_who_log(uint64_t now)
+{
+    static uint64_t p_ep[4][JW_WHO_OVL], p_ns[4][JW_WHO_OVL], p_job[4][JW_WHO_OVL], p_inj[4][JW_WHO_OVL];
+    static uint64_t p_thr[JW_MAXW], p_t, p_ns0, p_ns1, p_ns2;
+    static const char* const k_short[4] = { "token", "aab8.1", "aab8.2", "aa14" };
+    typedef struct { uint64_t ep, ns, job, inj; uint16_t site, ovl; } row_t;
+    row_t top[12]; int ntop = 0;
+    uint64_t tot_ep = 0, tot_ns = 0, none_ep = 0, none_ns = 0;
+    for (unsigned s = 0; s < 4; s++)
+        for (unsigned o = 0; o < JW_WHO_OVL; o++) {
+            const uint64_t ep = s_who_tab[s][o].ep, ns = s_who_tab[s][o].ns, job = s_who_tab[s][o].job_ns, inj = s_who_tab[s][o].injob;
+            row_t r = { ep - p_ep[s][o], ns - p_ns[s][o], job - p_job[s][o], inj - p_inj[s][o], (uint16_t)s, (uint16_t)o };
+            p_ep[s][o] = ep; p_ns[s][o] = ns; p_job[s][o] = job; p_inj[s][o] = inj;
+            if (!r.ep) continue;
+            tot_ep += r.ep; tot_ns += r.ns;
+            if (o == 0) { none_ep += r.ep; none_ns += r.ns; continue; }
+            int k;
+            if (ntop < 12) k = ntop++;
+            else { if (top[11].ns >= r.ns) continue; k = 11; }
+            top[k] = r;
+            while (k > 0 && top[k - 1].ns < top[k].ns) { row_t t = top[k - 1]; top[k - 1] = top[k]; top[k] = t; k--; }
+        }
+    char buf[2600]; int o = 0;
+    o += snprintf(buf + o, sizeof buf - (size_t)o, "[jobwait-who] t=%llus last %llu ms: %llu episodes, %llu ms waited (by thread:",
+                  (unsigned long long)((now - s_start_ns) / 1000000000ull), (unsigned long long)((now - (p_t ? p_t : s_start_ns)) / 1000000ull),   /* the first line covers the time since start */
+                  (unsigned long long)tot_ep, (unsigned long long)(tot_ns / 1000000ull));
+    const int n = atomic_load_explicit(&g_nw, memory_order_acquire);
+    for (int i = 0; i < n && i < JW_MAXW; i++) {
+        const uint64_t v = s_who_thr_ns[i];
+        o += snprintf(buf + o, sizeof buf - (size_t)o, " tid %u %llu ms", g_w[i].tid, (unsigned long long)((v - p_thr[i]) / 1000000ull));
+        p_thr[i] = v;
+    }
+    {   /* the wiring check: every job start should have an end (or an unwind) */
+        const uint64_t n0 = s_note_start, n1 = s_note_end, n2 = s_note_unwound;
+        o += snprintf(buf + o, sizeof buf - (size_t)o, ") | job notes: %llu starts, %llu ends, %llu unwound",
+                      (unsigned long long)(n0 - p_ns0), (unsigned long long)(n1 - p_ns1), (unsigned long long)(n2 - p_ns2));
+        p_ns0 = n0; p_ns1 = n1; p_ns2 = n2;
+    }
+    o += snprintf(buf + o, sizeof buf - (size_t)o, " | ending job (site ovl: episodes, ms, avg wait us, the job's avg run us, writes from inside the job):");
+    for (int i = 0; i < ntop && o < (int)sizeof buf - 160; i++) {
+        const row_t* r = &top[i];
+        const uint64_t notin = r->ep > r->inj ? r->ep - r->inj : 0;   /* ep and injob are read apart: inj can run ahead */
+        char id[16];
+        if (r->ovl == JW_WHO_OVL - 1) snprintf(id, sizeof id, "nojob");
+        else snprintf(id, sizeof id, "%u", (unsigned)r->ovl);
+        o += snprintf(buf + o, sizeof buf - (size_t)o, " | %s %s: %llu, %llu ms, %llu us, run %llu us, inside %llu",
+                      k_short[r->site], id, (unsigned long long)r->ep, (unsigned long long)(r->ns / 1000000ull),
+                      (unsigned long long)(r->ns / 1000ull / r->ep), (unsigned long long)(notin ? r->job / 1000ull / notin : 0),
+                      (unsigned long long)r->inj);
+    }
+    if (none_ep && o < (int)sizeof buf - 80)
+        snprintf(buf + o, sizeof buf - (size_t)o, " | no write seen: %llu, %llu ms", (unsigned long long)none_ep, (unsigned long long)(none_ns / 1000000ull));
+    fprintf(stderr, "%s\n", buf);
+    p_t = now;
+}
+
+/* ------------------------------------------------------------------------------------------------------------
  * Writers
  * ---------------------------------------------------------------------------------------------------------- */
 void ps3_jobwait_notify(uint32_t ea, uint32_t size)
@@ -274,11 +454,19 @@ void ps3_jobwait_notify(uint32_t ea, uint32_t size)
         return;
     atomic_thread_fence(memory_order_seq_cst);         /* the data store before this, the active loads after it */
     const int n = atomic_load_explicit(&g_nw, memory_order_acquire);
+    const uint32_t who_on = __atomic_load_n(&g_ps3_jw_who, __ATOMIC_RELAXED);
+    uint64_t tag = 0;
     for (int i = 0; i < n; i++) {
         jw_waiter* w = &g_w[i];
-        if (!atomic_load_explicit(&w->active, memory_order_relaxed)) continue;
+        const uint32_t act = atomic_load_explicit(&w->active, memory_order_relaxed);
+        if (!act && !who_on) continue;
         const uint32_t rl = atomic_load_explicit(&w->row, memory_order_relaxed);
         if (end <= rl || ea >= rl + JW_ROW) continue;
+        if (who_on) {   /* PS3_MAIN_JOBWAIT_WHO: also between polls, so the write that ends the wait is seen when it lands early */
+            if (!tag) tag = jw_who_tag();
+            atomic_store_explicit(&w->who, tag, memory_order_relaxed);
+        }
+        if (!act) continue;
         CNT(notify_overlap);
         if (jw_cond(w)) {
             if (atomic_exchange_explicit(&w->wake, 1, memory_order_seq_cst) == 0) {
@@ -350,6 +538,7 @@ static void jw_log_tick(uint64_t now)
             (unsigned long long)(s.wait_ns / 50000ull), (unsigned long long)s.passthrough, (unsigned long long)S.early_capped,
             (unsigned long long)s.decode_miss,
             (unsigned long long)S.degraded_waits, (unsigned long long)S.race_done);
+    if (__atomic_load_n(&g_ps3_jw_who, __ATOMIC_RELAXED)) jw_who_log(now);
     if (!s_site_armed[0] && !s_site_armed[1] && !s_site_armed[2] && !s_site_armed[3] && now - s_start_ns > (uint64_t)s_miss_s * 1000000000ull) {
         fprintf(stderr, "[jobwait] MISS: no poll site was armed in %llu s; short usleeps seen from guest lr:",
                 (unsigned long long)((now - s_start_ns) / 1000000000ull));
@@ -419,6 +608,8 @@ int ps3_jobwait_usleep(struct ppu_context* ctx, uint64_t usec)
     const uint64_t tn = jw_now_ns();
     if (t_run && tn - t_last_ns > 1000000ull) t_run = 0;       /* a new wait: the early-return run counts back-to-back polls only */
     t_last_ns = tn;
+    const uint32_t who_on = __atomic_load_n(&g_ps3_jw_who, __ATOMIC_RELAXED);
+    if (who_on) jw_ep_poll(w, site, row, ticket, tn, (uint32_t)ctx->thread_id);   /* PS3_MAIN_JOBWAIT_WHO: before the arm stores `row` */
 
     jw_row r0;
     jw_read_row(row, &r0);
@@ -456,6 +647,7 @@ int ps3_jobwait_usleep(struct ppu_context* ctx, uint64_t usec)
     if (early) {
         atomic_store_explicit(&w->active, 0, memory_order_seq_cst);
         t_snap_row = row; memcpy(t_snap, r1.w, JW_ROW);
+        if (who_on) jw_ep_mark(w, tn);
         if (t_run >= JW_EARLY_CAP) {
             /* The guest keeps polling a row that keeps changing (or a decode that keeps looking done): stop being
              * clever for this call, the old sleep runs, and the count starts over. */
@@ -516,6 +708,7 @@ int ps3_jobwait_usleep(struct ppu_context* ctx, uint64_t usec)
     jw_row r2;
     jw_read_row(row, &r2);
     t_snap_row = row; memcpy(t_snap, r2.w, JW_ROW);
+    if (who_on) jw_ep_mark(w, t1);
     jw_log_tick(t1);
     return 1;
 }

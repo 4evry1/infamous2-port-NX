@@ -276,53 +276,181 @@ static void dl_init(void)
             s_dl_on ? "on" : "off", why ? " -- " : "", why ? why : "", s_dl_verify ? ", VERIFY (every reused part also computed and compared)" : "");
 }
 
-/* The dirty blocks against the snapshot: the groups whose registers changed. */
-static u32 dl_scan(void)
+/* The dirty blocks against the snapshot: the groups whose registers changed.
+ *
+ * (rsx-state) PS3RECOMP_ENG_STATE_FAST (default 1; 0 = dl_scan_ref, the loop as it was): the same walk with the
+ * 16 registers of a block compared as one 16-lane mask (NEON on the Switch, a scalar loop elsewhere) and only the
+ * registers that differ visited, in ascending order as before -- the byte compare of the whole block and the 16
+ * branchy compares of its words were ~1.8% of the RSX thread. PS3RECOMP_ENG_STATE_VERIFY=1 runs dl_scan_ref
+ * on copies of the state too and counts a difference in the result, the snapshot, the dirty words or the
+ * recorded registers (s_st_vdiff). What a scan reads and writes is named in dl_scan_io, so the reference can run on
+ * the copies. */
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+static int s_st_fast = -1, s_st_verify;   /* PS3RECOMP_ENG_STATE_FAST / _VERIFY (the decompiler and the Vulkan backend read the same variables) */
+static u64 s_st_vdiff, s_st_scans;        /* verify: differences; scans compared */
+static inline int eng_state_fast_on(void)
 {
-    u64 sum = s_dl_dirty[RSX_DSP_DIRTY_WORDS];
+    if (__builtin_expect(s_st_fast < 0, 0)) {
+        const char* e = getenv("PS3RECOMP_ENG_STATE_FAST");
+        const char* v = getenv("PS3RECOMP_ENG_STATE_VERIFY");
+        s_st_verify = v && *v && *v != '0';
+        s_st_fast = !(e && *e == '0');
+    }
+    return s_st_fast;
+}
+typedef struct {
+    u64* dirty;                       /* RSX_DSP_DIRTY_WORDS + 1 */
+    u32* snap;                        /* DL_NREG */
+    u32* nregs; u32* regs;            /* s_dl.nregs, s_dl.regs[24] */
+    u32* tunits; u32* timg; u32* tsmp;
+    u32* n_ca; u32* ca_regs;          /* s_dlc.n_ca, s_dlc.ca_regs[8] */
+} dl_scan_io;
+static const dl_scan_io s_dl_io = { s_dl_dirty, s_dl_snap, &s_dl.nregs, s_dl.regs, &s_dl.tunits, &s_dl.timg, &s_dl.tsmp,
+                                    &s_dlc.n_ca, s_dlc.ca_regs };
+/* One register of a changed block: what the scan records of it (the old loop's body). */
+static inline void dl_scan_reg(const dl_scan_io* io, u32 reg_index, u32* grp)
+{
+    const u8 rg = s_dl_rg[reg_index];
+    /* bit 31: in no group (a register the map says no stage of a draw reads) */
+    if (*io->nregs < 24u && (rg || (s_dl_verify && !s_dl_out[reg_index])))
+        io->regs[(*io->nregs)++] = (reg_index * 4u) | (rg ? 0u : 0x80000000u);
+    if (rg) {
+        *grp |= rg;
+        if (__builtin_expect(s_dl_cost != 0, 0) && (rg & DLG_TEX)) {   /* (fastdraw) which unit, which field */
+            const u32 reg = reg_index * 4u;
+            if (reg >= 0x1A00u && reg < 0x1C00u) {
+                const u32 u = (reg - 0x1A00u) >> 5, f = reg & 0x1Fu;
+                *io->tunits |= 1u << u;
+                if (f == 0x08u || f == 0x0Cu || f == 0x14u || f == 0x1Cu) *io->tsmp |= 1u << u;
+                else *io->timg |= 1u << u;
+            } else if (reg >= 0x1840u && reg < 0x1880u) {
+                *io->tunits |= 1u << ((reg - 0x1840u) >> 2); *io->timg |= 1u << ((reg - 0x1840u) >> 2);
+            }
+        }
+        if ((rg & DLG_ALL) && *io->n_ca < 8u) io->ca_regs[(*io->n_ca)++] = reg_index * 4u;
+    }
+}
+
+/* Bit i set: word i of the two 16-word blocks differs. */
+static inline u32 dl_diff16(const u32* c, const u32* sn)
+{
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const uint32x4_t e0 = vceqq_u32(vld1q_u32(c), vld1q_u32(sn)), e1 = vceqq_u32(vld1q_u32(c + 4), vld1q_u32(sn + 4)),
+                     e2 = vceqq_u32(vld1q_u32(c + 8), vld1q_u32(sn + 8)), e3 = vceqq_u32(vld1q_u32(c + 12), vld1q_u32(sn + 12));
+    const uint8x16_t n = vcombine_u8(vmovn_u16(vcombine_u16(vmovn_u32(e0), vmovn_u32(e1))),
+                                     vmovn_u16(vcombine_u16(vmovn_u32(e2), vmovn_u32(e3))));   /* 0xFF where equal */
+    static const uint8_t wt[16] = { 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128 };
+    const uint8x16_t t = vandq_u8(n, vld1q_u8(wt));
+    const u32 eq = (u32)vaddv_u8(vget_low_u8(t)) | ((u32)vaddv_u8(vget_high_u8(t)) << 8);
+    return ~eq & 0xFFFFu;
+#elif defined(__SSE2__)
+    const __m128i* const a = (const __m128i*)(const void*)c;
+    const __m128i* const b = (const __m128i*)(const void*)sn;
+    const __m128i e0 = _mm_cmpeq_epi32(_mm_loadu_si128(a), _mm_loadu_si128(b)),
+                  e1 = _mm_cmpeq_epi32(_mm_loadu_si128(a + 1), _mm_loadu_si128(b + 1)),
+                  e2 = _mm_cmpeq_epi32(_mm_loadu_si128(a + 2), _mm_loadu_si128(b + 2)),
+                  e3 = _mm_cmpeq_epi32(_mm_loadu_si128(a + 3), _mm_loadu_si128(b + 3));
+    /* the saturating packs keep -1 (equal) and 0 (differs): byte i of the result is word i's */
+    const u32 eq = (u32)_mm_movemask_epi8(_mm_packs_epi16(_mm_packs_epi32(e0, e1), _mm_packs_epi32(e2, e3)));
+    return ~eq & 0xFFFFu;
+#else
+    u32 d = 0;
+    for (u32 i = 0; i < 16u; i++) d |= (u32)(c[i] != sn[i]) << i;
+    return d;
+#endif
+}
+
+static u32 dl_scan_ref(const dl_scan_io* io)
+{
+    u64 sum = io->dirty[RSX_DSP_DIRTY_WORDS];
     if (!sum) return 0;
-    s_dl_dirty[RSX_DSP_DIRTY_WORDS] = 0;
+    io->dirty[RSX_DSP_DIRTY_WORDS] = 0;
     u32 grp = 0;
     const u32* const cur = g.rsx.regs;
     while (sum) {
         const u32 w = (u32)__builtin_ctzll(sum);
         sum &= sum - 1u;
-        u64 m = s_dl_dirty[w];
-        s_dl_dirty[w] = 0;
+        u64 m = io->dirty[w];
+        io->dirty[w] = 0;
         if (w >= DL_NBLK / 64u) continue;   /* past the class: the high registers, vp words, constants */
         while (m) {
             const u32 b = w * 64u + (u32)__builtin_ctzll(m);
             m &= m - 1u;
             if (!s_dl_bg[b] && !s_dl_verify) continue;   /* verify: every change, to name it */
             const u32* c = cur + (size_t)b * 16u;
-            u32* sn = s_dl_snap + (size_t)b * 16u;
+            u32* sn = io->snap + (size_t)b * 16u;
             if (!memcmp(c, sn, 64)) continue;
             for (u32 i = 0; i < 16u; i++) {
                 if (c[i] == sn[i]) continue;
-                const u8 rg = s_dl_rg[b * 16u + i];
-                /* bit 31: in no group (a register the map says no stage of a draw reads) */
-                if (s_dl.nregs < 24u && (rg || (s_dl_verify && !s_dl_out[b * 16u + i])))
-                    s_dl.regs[s_dl.nregs++] = ((b * 16u + i) * 4u) | (rg ? 0u : 0x80000000u);
-                if (rg) {
-                    grp |= rg;
-                    if (__builtin_expect(s_dl_cost != 0, 0) && (rg & DLG_TEX)) {   /* (fastdraw) which unit, which field */
-                        const u32 reg = (b * 16u + i) * 4u;
-                        if (reg >= 0x1A00u && reg < 0x1C00u) {
-                            const u32 u = (reg - 0x1A00u) >> 5, f = reg & 0x1Fu;
-                            s_dl.tunits |= 1u << u;
-                            if (f == 0x08u || f == 0x0Cu || f == 0x14u || f == 0x1Cu) s_dl.tsmp |= 1u << u;
-                            else s_dl.timg |= 1u << u;
-                        } else if (reg >= 0x1840u && reg < 0x1880u) {
-                            s_dl.tunits |= 1u << ((reg - 0x1840u) >> 2); s_dl.timg |= 1u << ((reg - 0x1840u) >> 2);
-                        }
-                    }
-                    if ((rg & DLG_ALL) && s_dlc.n_ca < 8u) s_dlc.ca_regs[s_dlc.n_ca++] = (b * 16u + i) * 4u;
-                }
+                dl_scan_reg(io, b * 16u + i, &grp);
                 sn[i] = c[i];
             }
         }
     }
     return grp;
+}
+
+static u32 dl_scan_fast(const dl_scan_io* io)
+{
+    u64 sum = io->dirty[RSX_DSP_DIRTY_WORDS];
+    if (!sum) return 0;
+    io->dirty[RSX_DSP_DIRTY_WORDS] = 0;
+    u32 grp = 0;
+    const u32* const cur = g.rsx.regs;
+    while (sum) {
+        const u32 w = (u32)__builtin_ctzll(sum);
+        sum &= sum - 1u;
+        u64 m = io->dirty[w];
+        io->dirty[w] = 0;
+        if (w >= DL_NBLK / 64u) continue;
+        while (m) {
+            const u32 b = w * 64u + (u32)__builtin_ctzll(m);
+            m &= m - 1u;
+            if (!s_dl_bg[b] && !s_dl_verify) continue;
+            const u32* c = cur + (size_t)b * 16u;
+            u32* sn = io->snap + (size_t)b * 16u;
+            u32 dm = dl_diff16(c, sn);
+            while (dm) {
+                const u32 i = (u32)__builtin_ctz(dm);
+                dm &= dm - 1u;
+                dl_scan_reg(io, b * 16u + i, &grp);
+                sn[i] = c[i];
+            }
+        }
+    }
+    return grp;
+}
+
+static u32 dl_scan(void)
+{
+    if (!eng_state_fast_on()) return dl_scan_ref(&s_dl_io);
+    if (!s_st_verify) return dl_scan_fast(&s_dl_io);
+    /* verify: the reference on copies of everything the scan reads and writes, the fast scan on the real state */
+    static u64 d2[RSX_DSP_DIRTY_WORDS + 1];
+    static u32 snap2[DL_NREG], nregs2, regs2[24], tu2, ti2, ts2, nca2, ca2[8];
+    memcpy(d2, s_dl_dirty, sizeof d2); memcpy(snap2, s_dl_snap, sizeof snap2);
+    nregs2 = s_dl.nregs; memcpy(regs2, s_dl.regs, sizeof regs2);
+    tu2 = s_dl.tunits; ti2 = s_dl.timg; ts2 = s_dl.tsmp;
+    nca2 = s_dlc.n_ca; memcpy(ca2, s_dlc.ca_regs, sizeof ca2);
+    const dl_scan_io io2 = { d2, snap2, &nregs2, regs2, &tu2, &ti2, &ts2, &nca2, ca2 };
+    const u32 want = dl_scan_ref(&io2);
+    const u32 got = dl_scan_fast(&s_dl_io);
+    s_st_scans++;
+    const int bad = want != got || memcmp(d2, s_dl_dirty, sizeof d2) || memcmp(snap2, s_dl_snap, sizeof snap2) ||
+                    nregs2 != s_dl.nregs || memcmp(regs2, s_dl.regs, nregs2 * sizeof regs2[0]) ||
+                    tu2 != s_dl.tunits || ti2 != s_dl.timg || ts2 != s_dl.tsmp ||
+                    nca2 != s_dlc.n_ca || memcmp(ca2, s_dlc.ca_regs, nca2 * sizeof ca2[0]);
+    if (bad) {
+        s_st_vdiff++;
+        static u32 n;
+        if (n++ < 16u)
+            fprintf(stderr, "[state-verify] dl_scan: fast 0x%02X, reference 0x%02X, registers %u/%u\n", got, want, s_dl.nregs, nregs2);
+    }
+    return got;
 }
 
 /* The live switches the reused parts read (a change: the whole way). */
@@ -615,6 +743,7 @@ static void dl_consts_take(void)
     const u32 base_index = eng_idx_base();   /* (minimap2) the packets' (dl_consts_ok: one, the last draw's) */
     s_ic_cur = e; s_ic_hit = 1; s_ic_ranged = 0; s_ic_cur_content = e->content;   /* = e->wt_content (dl_consts_ok) */
     ENG_IC_PREDICT(e);
+    eng_spf_enter(e, d->runs, d->esz, 1);   /* (rsx-vtx) PS3RECOMP_ENG_SPAN_PREFETCH (the proof hashed the spans: keep them) */
     ds_ic_wt_clean++;
     dc.n_refs = e->span; dc.n_source_refs = e->n_src; dc.refs_remapped = 1; dc.n_cuts = 0;
     dc.layout = s_dl.layout;
@@ -627,6 +756,7 @@ static void dl_consts_take(void)
     dc.vbuf = pv->vbuf; dc.vbuf_hit = 1; dc.n_verts = dc.n_refs;
     e->last_frame = g.frames;
     s_dl_pv = pv; s_dl_psig = d->psig; s_icp_n = d->n_idx;
+    eng_spf_commit(pv);   /* (rsx-vtx) PS3RECOMP_ENG_SPAN_PREFETCH */
     ds_ic_hit++; ds_vc_hit++; ds_pair_hit++;
     if (eng_ds_enabled()) { ds.refs += dc.n_source_refs; ds.uniq += dc.n_refs; }
 }
@@ -671,6 +801,27 @@ static void dl_consts_note(u32 prim)
     d->ok = 1;
 }
 #undef DL_W
+
+/* (rsx-state) the [state-fast] line: PS3RECOMP_ENG_STATE_FAST's counters, with the [delta] ones. */
+__attribute__((weak)) u64 g_state_vk[4];   /* rsx_vulkan_backend.c's (its definition wins): view scans made, skipped, 2048-memo hits, differences */
+static void st_report(void)
+{
+    static u64 last[8];
+    const u64 now[8] = { s_st_scans, s_st_vdiff, g_state_vk[0], g_state_vk[1], g_state_vk[2], g_state_vk[3],
+                         g_rsx_fp_state[0], g_rsx_fp_state[1] };
+    char line[480];
+    const int k = snprintf(line, sizeof line, "[state-fast] %s%s: dl_scan compared %llu differ %llu; view scans made %llu skipped %llu"
+                           " memo hits %llu differ %llu; fp programs scanned in one walk %llu, calls served from it %llu"
+                           " (compared %llu, differ %llu in all)\n",
+                           eng_state_fast_on() ? "on" : "off (PS3RECOMP_ENG_STATE_FAST=0)", s_st_verify ? ", VERIFY" : "",
+                           (unsigned long long)(now[0] - last[0]), (unsigned long long)(now[1] - last[1]),
+                           (unsigned long long)(now[2] - last[2]), (unsigned long long)(now[3] - last[3]),
+                           (unsigned long long)(now[4] - last[4]), (unsigned long long)(now[5] - last[5]),
+                           (unsigned long long)(now[6] - last[6]), (unsigned long long)(now[7] - last[7]),
+                           (unsigned long long)g_rsx_fp_state[2], (unsigned long long)g_rsx_fp_state[3]);
+    memcpy(last, now, sizeof last);
+    if (k > 0 && k < (int)sizeof line) rsx_log_line(line, k, (int)sizeof line);
+}
 
 /* ---- counters (eng_present: once a frame) ------------------------------------ */
 /* final: the window so far, whatever its length (engine shutdown). */
@@ -789,7 +940,15 @@ static void dl_frame_report_ex(int final)
     }
     memset(s_dlx_pm, 0, sizeof s_dlx_pm); memset(s_dlx_pn, 0, sizeof s_dlx_pn);
     memset(g_eng_bset, 0, sizeof g_eng_bset); memset(g_eng_bsetn, 0, sizeof g_eng_bsetn); memset(g_eng_bsamp, 0, sizeof g_eng_bsamp);
+    if (eng_spf_mode()) {   /* (rsx-vtx) PS3RECOMP_ENG_SPAN_PREFETCH */
+        char sl[220];
+        const int sk = snprintf(sl, sizeof sl, "[rsx-vtx] span prefetch mode %d: %llu spans asked for; the draw after an entry had the same first index run as last time in %llu of %llu\n",
+                                eng_spf_mode(), (unsigned long long)ds_spf_hint, (unsigned long long)ds_spf_right, (unsigned long long)ds_spf_pred);
+        if (sk > 0 && sk < (int)sizeof sl) rsx_log_line(sl, sk, (int)sizeof sl);
+        ds_spf_hint = ds_spf_pred = ds_spf_right = 0;
+    }
     fd_report();   /* (fastdraw) the [fastdraw] line (rsx_draw_fast.inc) */
+    st_report();   /* (rsx-state) the [state-fast] line */
     memset(g_eng_bst, 0, sizeof g_eng_bst);
     const u32 f0 = g.frames;
     memset(&s_dlc, 0, sizeof s_dlc);

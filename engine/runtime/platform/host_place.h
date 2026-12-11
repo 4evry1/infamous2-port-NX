@@ -32,6 +32,9 @@
  * PS3_PLACE_PRIO=1: main and RSX threads at THREAD_PRIORITY_ABOVE_NORMAL
  * (=2: HIGHEST). Independent of PS3_CPU_PLACE.
  *
+ * Switch (Horizon): thread roles go to switch/horizon/src/hz_tls.c hz_place_self: priority by role (HZ_PRIO_MAIN / _RSX /
+ * _SPU / _PPU / _OTHER / _VKREC) and, with PS3_HZ_CORES=<role>:<core>,... (see hz_place_table.h), a preferred core per role.
+ *
  * Call ps3_host_place_self(role) at a thread's entry, on that thread. A thread
  * placed once keeps its first role (ps3_host_place_self_once for call sites a
  * placed thread may also reach).
@@ -50,6 +53,13 @@ enum {
     PS3_PLACE_PPU  = 3,   /* other guest PPU threads */
     PS3_PLACE_OTHER = 4
 };
+/* The renderer's recording worker (vk_threaded_rec.h: the thread that replays the RSX thread's vkCmd ring). Call
+ * ps3_host_place_self(PS3_PLACE_VKREC) first thing on that thread. A macro, not an enumerator, so a unit that carries its own
+ * "#ifndef PS3_PLACE_VKREC / #define PS3_PLACE_VKREC 5" copy still builds. Only the Switch's Horizon layer (hz_tls.c) acts on it
+ * (priority HZ_PRIO_VKREC, default 58; core placement PS3_HZ_CORES=vkrec:<core>); on Windows the role is accepted and ignored. */
+#ifndef PS3_PLACE_VKREC
+#define PS3_PLACE_VKREC 5
+#endif
 
 void ps3_host_place_self(int role);
 

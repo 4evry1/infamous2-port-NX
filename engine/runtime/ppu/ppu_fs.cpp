@@ -488,6 +488,88 @@ static inline void fs_prefault(uint32_t buf, uint64_t len)
     p[len - 1] = p[len - 1];
 }
 
+/* (fs-short-read, hz-0.188, 2026-12-09) A read that returned fewer bytes than asked. Console runs 150 and
+ * 180 froze right after the game logged "fios read archive error ... err = -133" for an archive read, and
+ * a short cellFsRead is how such an error starts from here. Each short read falls in one of three classes:
+ *   error  the stream's error flag is set: an I/O error from the SD card or the file system;
+ *   early  no error, but the read stopped before the end of the file (fstat size): a sign that another
+ *          thread moved the shared FILE*'s position in between, or a transient fault;
+ *   eof    the read reached the end of the file: normal.
+ * The first lines of each class are logged with errno, the offset, the file size, the path and the guest
+ * thread, and stderr is flushed at once, so that the line reaches the card if the file system hangs next.
+ * An error or early read is retried up to FS_SHORT_TRIES times, 2 ms apart. Each try re-reads the whole
+ * request from its start while holding the FILE*'s lock (flockfile), so that no other thread can move the
+ * position in between; a try that completes hands the game the whole read. The stream's error and EOF
+ * flags are cleared on the way out, so that a stale error flag never marks a later read. PS3_FS_SHORT_RETRY=0
+ * turns the retry off (the logging stays). Returns the bytes now in dst. */
+#ifdef _WIN32
+#  define FS_SEEK_ABS(f, off) _fseeki64((f), (__int64)(off), SEEK_SET)
+#  define FS_LOCK(f)          _lock_file(f)
+#  define FS_UNLOCK(f)        _unlock_file(f)
+#  define FS_FILENO(f)        _fileno(f)
+#else
+#  define FS_SEEK_ABS(f, off) fseeko((f), (off_t)(off), SEEK_SET)
+#  define FS_LOCK(f)          flockfile(f)
+#  define FS_UNLOCK(f)        funlockfile(f)
+#  define FS_FILENO(f)        fileno(f)
+#endif
+enum { FS_SHORT_TRIES = 3, FS_SHORT_PAUSE_MS = 2 };
+enum { FS_SHORT_ERROR = 0, FS_SHORT_EARLY = 1, FS_SHORT_EOF = 2 };
+static void fs_short_pause(void)
+{
+#ifndef _WIN32
+    const struct timespec ts = {0, FS_SHORT_PAUSE_MS * 1000L * 1000L};
+    nanosleep(&ts, nullptr);
+#endif
+}
+static size_t fs_short_read(int fd, FILE* f, int64_t pos, uint8_t* dst, size_t want, size_t got,
+                            unsigned long long tid, const char* via)
+{
+    static const char* const k_class[3] = {"error", "early", "eof"};
+    static const int k_log_cap[3] = {64, 64, 16};
+    static std::atomic<int> s_logged[3];
+    static std::atomic<unsigned long long> s_short{0}, s_completed{0};
+    const int err_first = ferror(f) ? errno : 0;   /* first: anything below may change errno */
+    int64_t fsize = -1;
+    { struct stat st; if (fstat(FS_FILENO(f), &st) == 0) fsize = (int64_t)st.st_size; }
+    const int cls = ferror(f) ? FS_SHORT_ERROR
+                  : (pos >= 0 && fsize >= 0 && pos + (int64_t)got < fsize) ? FS_SHORT_EARLY : FS_SHORT_EOF;
+    const char* r = getenv("PS3_FS_SHORT_RETRY");
+    const bool retry = !(r && r[0] == '0');
+    size_t total = got;
+    int tries = 0, err_last = 0;
+    if (retry && cls != FS_SHORT_EOF && pos >= 0) {
+        FS_LOCK(f);
+        while (tries < FS_SHORT_TRIES) {
+            if (tries) fs_short_pause();
+            ++tries;
+            clearerr(f);
+            if (FS_SEEK_ABS(f, pos) != 0) { err_last = errno; continue; }
+            const size_t n = fread(dst, 1, want, f);
+            if (n == want) { total = want; err_last = 0; break; }
+            err_last = ferror(f) ? errno : 0;
+            if (n > total) total = n;   /* bytes past n still hold the first read's data */
+        }
+        /* Every try failed: leave the stream just past the bytes the game is told it got, as a plain short
+         * read would, so that the next sequential read does not hand back bytes already delivered. */
+        if (total != want) FS_SEEK_ABS(f, pos + (int64_t)total);
+        FS_UNLOCK(f);
+    }
+    clearerr(f);
+    const unsigned long long n_short = s_short.fetch_add(1, std::memory_order_relaxed) + 1;
+    const unsigned long long n_done = total == want ? s_completed.fetch_add(1, std::memory_order_relaxed) + 1
+                                                    : s_completed.load(std::memory_order_relaxed);
+    if (s_logged[cls].fetch_add(1, std::memory_order_relaxed) < k_log_cap[cls]) {
+        fprintf(stderr, "[fs-short] %s %s fd=%d '%s' off=%lld want=%zu got=%zu size=%lld errno=%d tid=%llu; "
+                        "retries %d (last errno %d) -> %zu%s (short reads so far %llu, completed by a retry %llu)\n",
+                k_class[cls], via, fd, (fd >= 0 && fd < FS_MAX) ? g_fd_path[fd] : "?", (long long)pos, want, got,
+                (long long)fsize, err_first, tid, tries, err_last, total, total == want ? " COMPLETE" : "",
+                n_short, n_done);
+        fflush(stderr);
+    }
+    return total;
+}
+
 static void cellFsRead(ppu_context* ctx)
 {
     int fd          = (int)(uint32_t)ctx->gpr[3];
@@ -502,6 +584,9 @@ static void cellFsRead(ppu_context* ctx)
     if (io_hook) io_hook(buf, (uint32_t)nbytes, 0);
     fs_prefault(buf, nbytes);
     size_t n = fread(vm_base + buf, 1, (size_t)nbytes, g_files[fd]);   /* raw bytes, no swap */
+    if (n < (size_t)nbytes)   /* (fs-short-read) */
+        n = fs_short_read(fd, g_files[fd], (int64_t)fpos_before, vm_base + buf, (size_t)nbytes, n,
+                          (unsigned long long)ctx->thread_id, "read");
     if (io_hook) io_hook(buf, (uint32_t)nbytes, 1);
     if (fpos_before >= 0) lang_apply(fd, (uint64_t)fpos_before, vm_base + buf, n);
     /* PS3_FSLOG_EOF=<fd>,<bytes>: report end-of-file past <bytes> on one descriptor.
@@ -988,8 +1073,12 @@ static void cellFsAioRead(ppu_context* ctx)
         fs_prefault(buf, size);
         /* AIO reads are absolute -- they do not disturb the fd's own file
          * position, and the guest interleaves them freely across threads. */
-        if (HOST_FSEEK64(g_files[fd], offset) == 0)
+        if (HOST_FSEEK64(g_files[fd], offset) == 0) {
             n = fread(vm_base + buf, 1, (size_t)size, g_files[fd]);
+            if (n < (size_t)size)   /* (fs-short-read) */
+                n = fs_short_read(fd, g_files[fd], (int64_t)offset, vm_base + buf, (size_t)size, n,
+                                  (unsigned long long)ctx->thread_id, "aio");
+        }
         if (io_hook) io_hook(buf, (uint32_t)size, 1);
         lang_apply(fd, offset, vm_base + buf, n);
         err = CELL_OK;

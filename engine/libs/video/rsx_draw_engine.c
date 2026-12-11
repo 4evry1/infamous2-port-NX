@@ -22,6 +22,13 @@
  * probe, and every YZ_PERF_PROFILE block.
  */
 #include "rsx_draw_engine.h"
+#include "rsx_replay_tail.h"
+#include "rsx_replay_dynamic.h"
+#include "rsx_replay_output.h"
+#include "rsx_replay.h"
+static rsx_replay_output s_replay_output;
+static int s_replay_capture_enabled = -1;
+static int s_rr_on = -1;   /* (rsx-replay) PS3RECOMP_RSX_REPLAY=2: 1 on, 0 off, -1 not read yet */
 #include "rsx_split.h"          /* (rsx-par2) rsx_diag_wait: PS3_STALL_MS */
 
 #include "rsx_button_icons.h"   /* prompt glyphs that follow the controller */
@@ -36,6 +43,8 @@
 #include "rsx_hash_seeds.h"
 #include "rsx_vertex_spans.h"
 #include "rsx_wtrack.h"         /* page-protection write tracking of cached guest bytes */
+#include "rsx_hash_epoch.h"    /* (rhash) one hash per guest span per RSX sync epoch */
+#include "spu_edge_gpu.h"       /* (edge-gpu) PS3RECOMP_EDGE_GPUSKIN: the Edge items the SPUs deferred */
 
 #include <math.h>
 #include <pthread.h>
@@ -394,6 +403,10 @@ typedef struct {
     u32 icon_gen;               /* the glyph set it was drawn with */
     u8 wt_ok;                   /* rsx_wtrack: the span was armed and the upload matches it */
     u64 wt_stamp;               /* ... the page versions it was armed with */
+    u64 coarse_hash;            /* (texstamps) eng_texture_coarse_hash of the bytes it was checked against */
+    u32 wt_rest_until;          /* (texstamps) no stamps for it before this frame (~0u: for the session) */
+    u32 wt_audit_frame;         /* (texstamps) the frame of its last full-hash audit */
+    u8 wt_dirty_run;            /* (texstamps) checks in a row that found it written */
     u8 modded;                  /* PS3_MODS: the upload was a pack's replacement */
     u32 ws_frame;               /* (rsx5) PS3RECOMP_LIMITS: the last frame that bound it */
     u32 acct;                   /* (lowend) the bytes it adds to s_tex_bytes (span with a texture, else 0) */
@@ -709,7 +722,8 @@ static void eng_apply_depth_bias(u32 zeta_offset, const rsx_be_render_state* rs)
             fprintf(stderr, "[rsx engine] zwrite zeta 0x%08X cull 0x%X poly offset %s scale %g bias %g\n",
                     zeta_offset, cull, en ? "ON" : "off", (double)fs, (double)fb); }
     }
-    g.be->set_depth_bias(g.be->user, constant, slope);
+    rsx_replay_output_depth_bias(s_replay_capture_enabled == 1 ? &s_replay_output : NULL,
+        g.be, constant, slope);
 }
 
 static void eng_apply_depth_clip(u32 zeta_offset, const rsx_be_render_state* rs, float vp_sy)
@@ -737,7 +751,8 @@ static void eng_apply_depth_clip(u32 zeta_offset, const rsx_be_render_state* rs,
                     zeta_offset, v, clamp ? "clamp" : "clip", rs->cull_enable ? rs->cull_face : 0, rs->front_face,
                     vp_sy < 0.0f ? "-" : "+"); }
     }
-    g.be->set_depth_clamp(g.be->user, clamp);
+    rsx_replay_output_depth_clamp(s_replay_capture_enabled == 1 ? &s_replay_output : NULL,
+        g.be, clamp);
 }
 
 /* The decompilers' HLSL. The VP decompiler builds bodies up to 192 KB. */
@@ -809,10 +824,8 @@ void rsx_draw_engine_set_guest_memory(rsx_vertex_guest_ptr_fn reader, void* user
     s_guest_user = user;
 }
 
-static const u8* eng_guest_ptr(void* user, u32 location, u32 offset,
-                               u32 min_bytes)
+static inline const u8* eng_guest_ptr_raw(u32 location, u32 offset, u32 min_bytes)
 {
-    (void)user;
     if (!min_bytes || min_bytes > (256u << 20)) return NULL;
     if (s_guest_reader) return s_guest_reader(s_guest_user, location, offset, min_bytes);
     if (!vm_base) return NULL;
@@ -820,6 +833,14 @@ static const u8* eng_guest_ptr(void* user, u32 location, u32 offset,
     if (!ea) return NULL;
     if (ppu_vm_size && (u64)ea + min_bytes > ppu_vm_size) return NULL;
     return vm_base + ea;
+}
+static const u8* eng_guest_ptr(void* user, u32 location, u32 offset,
+                               u32 min_bytes)
+{
+    (void)user;
+    const u8* p = eng_guest_ptr_raw(location, offset, min_bytes);
+    if (__builtin_expect(s_rr_on > 0, 0) && p) rsx_replay_span(RSX_REPLAY_SPAN_MAP, p, min_bytes);   /* (rsx-replay) check mode */
+    return p;
 }
 
 static u64 eng_fnv1a(const void* data, u32 n, u64 hash)
@@ -1909,6 +1930,21 @@ static u64 eng_texture_sparse_hash(u32 location, u32 offset, u32 span, int* read
     if (tail % SAMPLE_STRIDE)
         h = XXH3_64bits_withSeed(src + tail, SAMPLE_BYTES, h);
     return h;
+}
+
+/* (texstamps) The sentinel of a texture the write stamps call clean: 64 bytes out of every 64 KB plus the first and
+ * the last 64 -- 1/32 of the sparse hash's reads. It answers "did something rewrite the whole texture that the
+ * stamps never saw"; a smaller unseen write waits for the full-hash audit. */
+#define ENG_TEX_SENTINEL_BYTES  64u
+#define ENG_TEX_SENTINEL_STRIDE 65536u
+#define ENG_TEX_SENTINEL_READ(span) (ENG_TEX_SENTINEL_BYTES * (2u + (span) / ENG_TEX_SENTINEL_STRIDE))
+static u64 eng_texture_coarse_hash(const u8* src, u32 span)
+{
+    if (span <= ENG_TEX_SENTINEL_BYTES) return XXH3_64bits(src, span);
+    u64 h = XXH3_64bits(src, ENG_TEX_SENTINEL_BYTES);
+    for (u64 i = ENG_TEX_SENTINEL_STRIDE; i + ENG_TEX_SENTINEL_BYTES <= span; i += ENG_TEX_SENTINEL_STRIDE)
+        h = XXH3_64bits_withSeed(src + i, ENG_TEX_SENTINEL_BYTES, h);
+    return XXH3_64bits_withSeed(src + span - ENG_TEX_SENTINEL_BYTES, ENG_TEX_SENTINEL_BYTES, h);
 }
 
 static int eng_staging_reserve(u32 bytes)
@@ -3141,6 +3177,7 @@ static u64 ds_th_wt_clean, ds_vc_wt_clean, ds_ic_wt_clean;   /* rsx_wtrack: chec
 /* Drawstats and state of the vertex cache (defined with it, below dc_reset). */
 static u64 ds_vc_hit, ds_vc_miss, ds_vc_skip, ds_vc_new, ds_vc_hashed, ds_vc_ns;
 static u64 ds_vc_lazy, ds_ic_lazy, ds_pair_hit, ds_pair_miss;   /* (rsx-vtx) */
+static u64 ds_spf_hint, ds_spf_pred, ds_spf_right;   /* (rsx-vtx) PS3RECOMP_ENG_SPAN_PREFETCH: spans asked for, successors guessed, guessed right */
 /* ... and of the resident index buffers (PS3RECOMP_ENG_ICACHE, below the vertex cache). */
 static u32 s_ic_used;
 static u64 s_ic_bytes;
@@ -3167,6 +3204,42 @@ static int s_tmemo_on = -1;
 static inline u32 eng_tmemo_slot(u32 location, u32 offset, u32 fmt, u32 w)
 {
     return ((offset >> 7) ^ (offset >> 17) ^ (fmt * 13u) ^ w ^ (location << 5)) & (ENG_TMEMO - 1u);
+}
+
+/* (texstamps) PS3RECOMP_ENG_TEX_STAMPS (0 default = the hashing below as before; 1 on; 2 shadow) uses the write
+ * stamps (rsx_wtrack.h) for the texture cache only: a texture whose pages are all still armed with the versions it
+ * was hashed under has had no noted write, so its per-frame sparse hash is replaced by a sentinel
+ * (eng_texture_coarse_hash) and its full hash by an audit every PS3RECOMP_ENG_TEX_STAMPS_AUDIT frames (default 8,
+ * budgeted as the age-due hashes are). A change the stamps did not see (a PPU store, a native) shows in the sentinel
+ * or the audit: the texture is uploaded again, counted, its pages are distrusted (never armed again) and it stays on
+ * the old path for the session. Three noted-write checks in a row rest it for 240 frames on the old path.
+ * Shadow (2): the old path decides and acts; the stamp decision is made beside it and every disagreement counted. Where
+ * =1 would hash in full and the old path does not (a noted write, an audit due), shadow takes that hash to compare.
+ * The RSX thread only (the writers note from other threads, see rsx_wtrack_soft.inc). */
+#define ENG_TEX_STAMP_REST_FRAMES 240u
+#define ENG_TEX_STAMP_DIRTY_RUN   3u
+#define ENG_TEX_STAMP_FOR_EVER    (~0u)
+static u32 eng_tex_audit_frames(void)
+{
+    static u32 frames;
+    if (__builtin_expect(!frames, 0)) {
+        const char* e = getenv("PS3RECOMP_ENG_TEX_STAMPS_AUDIT");
+        const long v = e && *e ? atol(e) : 8;
+        frames = v < 1 ? 1u : v > 3600 ? 3600u : (u32)v;
+    }
+    return frames;
+}
+/* The write-stamp mode this texture is checked under: PS3RECOMP_WTRACK's if set, else the texture stamps' (*ts = 1)
+ * unless the texture rests. 0: the hashing as before. */
+static inline int eng_tex_wt_mode(const eng_texture* e, int* ts)
+{
+    const int m = rsx_wt_mode();
+    if (m) return m;
+    const int t = rsx_wt_tex_mode();
+    if (!t) return 0;
+    if (e->wt_rest_until > g.frames) { rsx_wt_tc_add(RSX_WT_TC_RESTING, 1); return 0; }
+    *ts = 1;
+    return t;
 }
 
 static u32 eng_texture_slot_impl(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
@@ -3210,6 +3283,7 @@ static u32 eng_texture_slot_impl(u32 location, u32 offset, u32 fmt, u32 w, u32 h
         }
         if (e->levels != levels) {
             e->levels = levels;
+            e->wt_ok = 0;                       /* (texstamps) the stamps covered the old span */
             e->span = depth > 1 ? eng_texture_span_3d(fmt, w, h, depth, levels, pitch)
                                 : eng_texture_span(fmt, w, h, levels, pitch, cube);
             eng_tex_account(e);                 /* (lowend) */
@@ -3222,13 +3296,39 @@ static u32 eng_texture_slot_impl(u32 location, u32 offset, u32 fmt, u32 w, u32 h
          * one that cannot be armed (pages that keep being written) takes the
          * sparse/budgeted path below as before. */
         int wt_mode = 0, wt_clean = 0, wt_armed = 0;
-        u64 wt_st = 0;
+        int ts = 0, ts_trust = 0, ts_changed = 0, ts_due = 0;   /* (texstamps) the texture stamps check this; =1 and clean; sentinel moved; a full hash is due */
+        u64 wt_st = 0, ts_sentinel = 0;
         const u8* wt_src = NULL;
-        if (e->handle && e->last_hash_frame != g.frames && (wt_mode = rsx_wt_mode()) != 0 &&
+        if (e->handle && e->last_hash_frame != g.frames && (wt_mode = eng_tex_wt_mode(e, &ts)) != 0 &&
             (wt_src = eng_guest_ptr(NULL, location, offset, span)) != NULL) {
             wt_clean = e->wt_ok && rsx_wt_query(wt_src, span, &wt_st) && wt_st == e->wt_stamp;
-            if (wt_clean && wt_mode == 1) { e->last_hash_frame = g.frames; ds_th_wt_clean++; }
+            if (wt_clean && wt_mode == 1 && !ts) { e->last_hash_frame = g.frames; ds_th_wt_clean++; }
             else if (!wt_clean) { wt_st = 0; wt_armed = rsx_wt_arm(wt_src, span, &wt_st); }
+            if (ts) {
+                if (wt_clean || wt_armed) ts_sentinel = eng_texture_coarse_hash(wt_src, span);   /* before the bytes are hashed */
+                if (wt_clean) {
+                    ts_trust = wt_mode == 1;
+                    ts_changed = ts_sentinel != e->coarse_hash;
+                    ts_due = ts_changed || g.frames - e->wt_audit_frame >= eng_tex_audit_frames();
+                    e->wt_dirty_run = 0;
+                    rsx_wt_tc_add(RSX_WT_TC_CLEAN, 1);
+                    rsx_wt_tc_add(RSX_WT_TC_SPARSE_SKIPPED, span / 32u);
+                    rsx_wt_tc_add(RSX_WT_TC_SENTINEL, ENG_TEX_SENTINEL_READ(span));
+                    if (!ts_trust && ts_due) {   /* shadow: the audit that =1 takes now */
+                        e->wt_audit_frame = g.frames;
+                        rsx_wt_tc_add(RSX_WT_TC_AUDITS, 1);
+                        rsx_wt_tc_add(RSX_WT_TC_AUDIT_BYTES, span);
+                    }
+                } else if (wt_armed) {   /* noted write, or the first check: hashed in full below, after arming (shadow: compared, not acted on) */
+                    e->wt_audit_frame = g.frames;
+                    rsx_wt_tc_add(RSX_WT_TC_DIRTY, 1);
+                    if (++e->wt_dirty_run >= ENG_TEX_STAMP_DIRTY_RUN) {
+                        e->wt_rest_until = g.frames + ENG_TEX_STAMP_REST_FRAMES;
+                        e->wt_dirty_run = 0;
+                        rsx_wt_tc_add(RSX_WT_TC_REST_ENTERED, 1);
+                    }
+                } else rsx_wt_tc_add(RSX_WT_TC_RESTING, 1);   /* its pages cannot be armed: the old path */
+            }
         }
         if (e->handle && e->last_hash_frame != g.frames) {
             /* Every cached texture used to be hashed in full every frame:
@@ -3241,7 +3341,8 @@ static u32 eng_texture_slot_impl(u32 location, u32 offset, u32 fmt, u32 w, u32 h
             const int full_always = __atomic_load_n(&s_texhash_full, __ATOMIC_RELAXED);
             /* Due by age, not by (frame + slot) & 7: a texture sampled only on
              * alternate frames could miss its turn for ever. */
-            int full = full_always || span <= 16384u || wt_armed || wt_clean;
+            const int ts_shadow = ts && wt_mode == 2;   /* (texstamps) acts on the old path alone */
+            int full = full_always || (ts_trust ? ts_changed : (span <= 16384u || (wt_armed && !ts_shadow) || (wt_clean && !ts)));
             /* The age-due full hashes are budgeted per frame: textures that
              * come into view together (a camera cut) fall due together, every
              * eighth frame -- 50-73 MB of hashing, 4-7 ms of the RSX thread,
@@ -3250,7 +3351,7 @@ static u32 eng_texture_slot_impl(u32 location, u32 offset, u32 fmt, u32 w, u32 h
              * always goes, so no size starves. A sparse-hash change is never
              * held back. PS3RECOMP_ENG_TEXHASH_BUDGET_MB (default 12, 0 = no
              * budget). */
-            if (!full && g.frames - e->last_full_frame >= 8u) {
+            if (!full && (ts_trust ? g.frames - e->wt_audit_frame >= eng_tex_audit_frames() : g.frames - e->last_full_frame >= 8u)) {
                 static long budget_mb = -1;
                 static u32 budget_frame = ~0u;
                 static u64 budget_left;
@@ -3262,15 +3363,30 @@ static u32 eng_texture_slot_impl(u32 location, u32 offset, u32 fmt, u32 w, u32 h
                     budget_left = span <= budget_left ? budget_left - span : 0;
                 }
             }
-            int readable = 0;
+            int readable = ts_trust;           /* (texstamps) a clean texture's sparse hash is the sentinel's job */
             const u64 th0 = eng_ds_enabled() ? eng_ds_now() : 0;
-            const u64 sparse = eng_texture_sparse_hash(location, offset, span, &readable);
+            u64 sparse = e->sparse_hash;
+            if (!ts_trust) sparse = eng_texture_sparse_hash(location, offset, span, &readable);
             u64 hash = e->content_hash;
             const u64 pre_hash = e->content_hash;
+            int took_full_hash = 0;
             if (readable && (full || sparse != e->sparse_hash)) {
                 hash = eng_texture_content_hash(location, offset, span, &readable);
                 e->last_full_frame = g.frames;
+                took_full_hash = 1;
+                if (ts_trust) {
+                    e->wt_audit_frame = g.frames;
+                    rsx_wt_tc_add(RSX_WT_TC_AUDITS, 1);
+                    rsx_wt_tc_add(RSX_WT_TC_AUDIT_BYTES, span);
+                }
             }
+            if (ts_trust && readable && hash != e->content_hash) { int sr = 0; sparse = eng_texture_sparse_hash(location, offset, span, &sr); }
+            /* Shadow: where =1 would have hashed in full (a write was noted, or an audit is due) and the old path did
+             * not, the full hash is taken to compare against; it never decides an upload. */
+            u64 checked_hash = hash;
+            int checked_readable = readable;
+            if (ts_shadow && readable && !took_full_hash && (wt_armed || (wt_clean && ts_due)))
+                checked_hash = eng_texture_content_hash(location, offset, span, &checked_readable);
             if (th0) { ds_th_ns += eng_ds_now() - th0; ds_th_count++;
                        ds_th_bytes += (full || sparse != e->sparse_hash) ? span : span / 32u;
                        ds_th_changed += readable && hash != e->content_hash; }
@@ -3303,12 +3419,20 @@ static u32 eng_texture_slot_impl(u32 location, u32 offset, u32 fmt, u32 w, u32 h
                     e->modded = (u8)s_upload_modded;
                 }
             }
+            if (ts && readable && (wt_clean || wt_armed)) e->coarse_hash = ts_sentinel;
             if (wt_clean) {                     /* shadow mode: was the tracker right? */
-                if (readable && hash != pre_hash) { rsx_wt_report_miss("texture", wt_src, span); e->wt_ok = 0; }
-                else rsx_wt_note_verified();
+                if (checked_readable && checked_hash != pre_hash) {
+                    rsx_wt_report_miss("texture", wt_src, span); e->wt_ok = 0;
+                    if (ts) {   /* a writer the stamps do not see: uploaded above; its pages and this texture leave the stamps */
+                        rsx_wt_tc_add(RSX_WT_TC_UNSEEN, 1);
+                        if (!ts_trust && !ts_due) rsx_wt_tc_add(RSX_WT_TC_STALE_IF_SKIPPED, 1);
+                        rsx_wt_distrust(wt_src, span);
+                        e->wt_rest_until = ENG_TEX_STAMP_FOR_EVER;
+                    }
+                } else if (!ts) rsx_wt_note_verified();
             } else if (wt_src) {
                 /* Clean from here on only if armed and the upload is current. */
-                e->wt_ok = (u8)(wt_armed && readable && hash == e->content_hash);
+                e->wt_ok = (u8)(wt_armed && checked_readable && checked_hash == e->content_hash);
                 e->wt_stamp = wt_st;
             }
         }
@@ -3386,9 +3510,14 @@ static u32 eng_texture_slot_impl(u32 location, u32 offset, u32 fmt, u32 w, u32 h
     const uint64_t ft_u0 = time_upload ? ps3_ft_now() : 0;
     int new_readable = 0, new_armed = 0;
     u64 new_st = 0;
-    if (rsx_wt_mode()) {                         /* armed before the hash (rsx_wtrack.h) */
+    const int new_ts = !rsx_wt_mode() && rsx_wt_tex_mode();   /* (texstamps) */
+    if (rsx_wt_mode() || new_ts) {               /* armed before the hash (rsx_wtrack.h) */
         const u8* src = eng_guest_ptr(NULL, location, offset, span);
-        if (src) new_armed = rsx_wt_arm(src, span, &new_st);
+        if (src) {
+            new_armed = rsx_wt_arm(src, span, &new_st);
+            if (new_ts) e.coarse_hash = eng_texture_coarse_hash(src, span);   /* and the sentinel before the content hash */
+        }
+        if (new_ts) e.wt_audit_frame = g.frames - index % eng_tex_audit_frames();   /* staggered, as last_full_frame */
     }
     { e.content_hash = eng_texture_content_hash(location, offset, span, &new_readable);
       int readable = 0;
@@ -3590,6 +3719,7 @@ typedef struct {
     u32 sampled_units, gamma_cand, expand_cand;
     u32 used;
     u8* bytes;
+    u32 bytes_allocated;        /* PS3RECOMP_ENG_FP_MEMO_CAP: what `bytes` holds; `size` is the program's length */
     /* (rsx5) PS3RECOMP_ENG_FP_KPATCH: the 16-byte blocks that are inline
      * constant payloads (block index = byte offset / 16, in program order =
      * constants.values order), and whether a payload-only change may be
@@ -3736,8 +3866,10 @@ typedef struct {
     u64 structural; int constants_ok;
     u32 tex_mask, sampled_units, gamma_cand, expand_cand;
     u32 nconst, vcap; u32 (*vals)[4];
+    u32 bytes_allocated, vals_allocated;    /* PS3RECOMP_ENG_FP_MEMO_CAP: what `bytes` and `vals` hold */
 } eng_fpc_entry;
 static eng_fpc_entry s_fpc[ENG_FPC_SIZE];
+#include "eng_fp_memo_cap.inc"      /* PS3RECOMP_ENG_FP_MEMO_CAP: the memo's program copies keep their allocation */
 #define ENG_VPC_SIZE 128u
 typedef struct {
     u64 h; u32 instrs, cap;         /* instrs 0: empty; cap: instructions bytes holds */
@@ -4004,7 +4136,7 @@ static const eng_fp_memo* eng_fp_current(void)
     for (u32 i = 1; i < s_fp_cap; i++)
         if (s_fp_use[i] < s_fp_use[v]) v = i;
     eng_fp_memo* m = &s_fp_memo[v];
-    u8* copy = (m->bytes && m->size == size) ? m->bytes : (u8*)realloc(m->bytes, size);
+    u8* copy = (m->bytes && m->size == size) ? m->bytes : (u8*)eng_fp_memo_copy_storage(m, size);
     if (!copy) return NULL;
     m->bytes = copy;
     memcpy(m->bytes, uc, size);
@@ -4060,11 +4192,11 @@ static const eng_fp_memo* eng_fp_current(void)
     m->expand_cand = rsx_fp_texture_expand_units(uc, size, all);
     if (ce) {                               /* remembered for the next upload of these bytes */
         const u32 nk = m->constants.count;
-        u8* cb = (u8*)realloc(ce->bytes, size);
+        u8* cb = (u8*)eng_fpc_bytes_storage(ce, size);
         if (cb) ce->bytes = cb;
         u32 (*cv)[4] = ce->vals;
         if (cb && nk > ce->vcap) {
-            cv = (u32 (*)[4])realloc(ce->vals, (size_t)nk * 16u);
+            cv = (u32 (*)[4])eng_fpc_values_storage(ce, nk);
             if (cv) { ce->vals = cv; ce->vcap = nk; }
         }
         if (cb && (!nk || (cv && nk <= ce->vcap))) {
@@ -5154,7 +5286,11 @@ static int eng_prefetch_on(void)
         } \
     } } while (0)
 #define ENG_VC_PREDICT(e) ENG_CACHE_PREDICT(s_vc, s_vc_prev, e, ENG_VC_PREFETCH_LAST)
+#ifdef __SWITCH__
+#define ENG_IC_PREDICT(e) do { ENG_CACHE_PREDICT(s_ic, s_ic_prev, e, ENG_IC_PREFETCH_LAST); eng_ic_prefetch_pair_lines(e); } while (0)
+#else
 #define ENG_IC_PREDICT(e) ENG_CACHE_PREDICT(s_ic, s_ic_prev, e, ENG_IC_PREFETCH_LAST)
+#endif
 static eng_vc_entry* s_vc_prev;
 /* PS3_TOGGLE_FILE can switch it live: the watcher only records the wish, and
  * the RSX thread (the cache's only user) acts on it at its next draw. Off
@@ -5181,7 +5317,7 @@ static int eng_vc_on(void)
     return on && g.be->vbuf_create && g.be->draw_vbuf && g.be->vbuf_release;
 }
 
-static u64 eng_hash_span(const u8* src, u64 n, u64 seed)
+static u64 eng_hash_span_raw(const u8* src, u64 n, u64 seed)
 {
     /* Prepared parameters preserve the exact seeded hash while avoiding the
      * library's per-span 192-byte setup for the two common initial seeds. */
@@ -5194,6 +5330,104 @@ static u64 eng_hash_span(const u8* src, u64 n, u64 seed)
                 rsx_index_hash_secret, sizeof rsx_index_hash_secret, seed);
     }
     return XXH3_64bits_withSeed(src, (size_t)n, seed);
+}
+
+/* (rhash) PS3RECOMP_ENG_HASH_EPOCH (rsx_hash_epoch.h): a (pointer, length, seed)
+ * hashed once in a sync epoch has the same hash for the rest of it. 2 = check:
+ * the memo's hit is re-verified by hashing and the fresh hash is used. */
+static u64 eng_hash_span(const u8* src, u64 n, u64 seed)
+{
+    if (__builtin_expect(s_rr_on > 0, 0)) rsx_replay_span(RSX_REPLAY_SPAN_HASH, src, n);   /* (rsx-replay) check mode */
+    const int hm = rsx_he_mode();
+    if (hm == 0) return eng_hash_span_raw(src, n, seed);
+    g_rsx_he_calls++; g_rsx_he_call_bytes += n;
+    if (n < g_rsx_he_min || n > 0xFFFFFFFFull) return eng_hash_span_raw(src, n, seed);
+    rsx_he_ent* he = &g_rsx_he_tab[rsx_he_slot((uintptr_t)src, n, seed)];
+    const u32 hep = __atomic_load_n(&g_rsx_he_epoch, __ATOMIC_ACQUIRE);   /* before the hash: a bump during it leaves the entry stale */
+    g_rsx_he_lookups++;
+    if (he->epoch == hep && he->p == (uintptr_t)src && he->n == (u32)n && he->seed == seed) {
+        g_rsx_he_hits++; g_rsx_he_hit_bytes += n;
+        if (hm == 1) return he->h;
+        const u64 fresh = eng_hash_span_raw(src, n, seed);
+        if (fresh != he->h) { rsx_he_note_mismatch(src, n, seed, he->h, fresh, 0); he->h = fresh; }
+        return fresh;
+    }
+    const u64 h = eng_hash_span_raw(src, n, seed);
+    he->p = (uintptr_t)src; he->n = (u32)n; he->seed = seed; he->h = h; he->epoch = hep; g_rsx_he_stores++;
+    return h;
+}
+
+/* ---- (rsx-vtx) PS3RECOMP_ENG_SPAN_PREFETCH ------------------------------------
+ * A draw that hits the index and vertex caches still hashes the guest bytes
+ * behind them (eng_ic_probe: the index run; eng_pair_try: the remembered vertex
+ * spans) to learn they are unchanged. No signal says so without reading them:
+ * rsx_wtrack is a constant 0 on Horizon, PPU stores are plain stores, and the
+ * SPU PUT path keeps no write generation. Run 109's profile has about 60% of the
+ * samples inside that hashing sitting on loads of lines not in the cache (the
+ * first line of a span, and the first line of each following page, where the
+ * hardware prefetcher restarts). This asks the memory system for those lines
+ * earlier. It is only a PRFM (never faults, never waits for the data, whatever
+ * the address): the hashes, the decisions and everything submitted are what they
+ * were. Bit 0 (1): this draw's remembered vertex spans (the entry's last-used
+ * way) while its index run is hashed, and the index run before the table probe:
+ * the same bytes the hashes read a moment later, so no traffic the hashes would
+ * not make. Bit 1 (2): the draw that followed this one last time -- its index
+ * run, vertex spans and cache entries, recorded in this entry by that draw
+ * (eng_ic_entry.nx), so one draw of lead; asked for only once the guess has been
+ * right twice running (eng_ic_entry.nx.conf), so a wrong guess costs a few lines
+ * a few times, not every draw. Mode 2 pays only if the guess is usually right,
+ * which only a console run can say ("[rsx-vtx] span prefetch" line of the
+ * PS3RECOMP_ENG_DELTA_STATS report, with PS3RECOMP_ENG_SPAN_PREFETCH=3).
+ * Default 1; 0 = no hint and no record (the code as before). The hooks in the hot
+ * functions are plain stores and unconditional calls to noinline functions (no new
+ * branch): compiled with the renderer's profile flags, the functions that match the
+ * run85 profile today (eng_pair_try, eng_pair_note, dl_consts_take, ...) still match;
+ * sink_end_body (dc_fetch and eng_ic_probe are inlined into it), eng_vc_probe_measured and
+ * dl_frame_report_ex already do not. */
+#define ENG_SPF_HEAD  512u     /* bytes asked for from the start of a span (8 lines; the hash loop's own prefetch and the hardware take over) */
+#define ENG_SPF_REACH 16384u   /* spans are followed this far, by their page heads */
+#define ENG_SPF_NOINLINE __attribute__((noinline))
+static int s_spf_mode = -1;
+static inline int eng_spf_mode(void)
+{
+    if (__builtin_expect(s_spf_mode < 0, 0)) {
+        const char* e = getenv("PS3RECOMP_ENG_SPAN_PREFETCH");
+        const int v = e && *e ? atoi(e) : 1;
+        s_spf_mode = v < 0 ? 0 : v > 3 ? 3 : v;
+        fprintf(stderr, "[rsx engine] (rsx-vtx) span prefetch: mode %d (PS3RECOMP_ENG_SPAN_PREFETCH; 1 this draw, 2 the next draw)\n", s_spf_mode);
+    }
+    return s_spf_mode;
+}
+static inline void eng_spf_span(const u8* p, u64 n)
+{
+    if (!p || !n) return;
+    /* Every loop below counts lines from a length, never compares addresses: a wild pointer (a stale record, the top of the
+     * address space) only wraps, and the hint is as short as any other. */
+    const uintptr_t a = (uintptr_t)p;
+    const u32 off = (u32)(a & 63u);
+    const u32 hn = n > ENG_SPF_HEAD ? ENG_SPF_HEAD : (u32)n;
+    const u32 lines = (hn + off + 63u) >> 6;   /* the lines of the first ENG_SPF_HEAD bytes: at most 17 */
+    const uintptr_t first = a - off;
+    /* the first four lines have nothing ahead of them (the hash loop's own prefetch runs 320 bytes ahead): the L1; the rest the L2 */
+    for (u32 i = 0; i < lines && i < 4u; i++) __builtin_prefetch((const void*)(first + 64u * i), 0, 3);
+    for (u32 i = 4u; i < lines; i++) __builtin_prefetch((const void*)(first + 64u * i), 0, 2);
+    if (n > ENG_SPF_HEAD) {   /* the heads of the pages after the first: where the hardware prefetcher starts over */
+        const u32 rn = n > ENG_SPF_REACH ? ENG_SPF_REACH : (u32)n;
+        for (u32 d = (u32)(((a + 4095u) & ~(uintptr_t)4095u) - a); d < rn; d += 4096u) {   /* at most 5 pages */
+            if (d >= hn) __builtin_prefetch((const void*)(a + d), 0, 2);
+            if (d + 64u < rn) __builtin_prefetch((const void*)(a + d + 64u), 0, 2);
+        }
+    }
+    ds_spf_hint++;
+}
+/* The merged vertex spans (at most two kept) the draw in flight hashed: what the next
+ * draw's predecessor records. Set by eng_vc_probe / eng_pair_try, taken by eng_spf_commit. */
+static const u8* s_spf_cv[2];
+static u32 s_spf_cvn[2];
+static u32 s_spf_ncv;
+static ENG_SPF_NOINLINE void eng_spf_cap(u32 k, const u8* p, u64 n)
+{
+    if (k < 2u) { s_spf_cv[k] = p; s_spf_cvn[k] = n > 0xFFFFFFFFu ? 0xFFFFFFFFu : (u32)n; if (s_spf_ncv < k + 1u) s_spf_ncv = k + 1u; }
 }
 
 /* Word-at-a-time mix for the cache key (the byte-wise FNV of ~200 bytes of
@@ -5318,7 +5552,7 @@ static inline int eng_pair_mode(void)
         s_pair_on = !(e && e[0] == '0');
     }
     const int wt = (!s_pair_on || s_guest_reader) ? -1 : rsx_wt_mode();
-    const int mode = wt < 0 ? 0 : wt == 1 ? 1 : (wt == 0 && eng_pair_hash_on()) ? 2 : 0;
+    const int mode = wt < 0 ? 0 : wt == 1 ? 1 : ((wt == 0 || wt == 2) && eng_pair_hash_on()) ? 2 : 0;   /* (rhash) the shadow tracker (2) keeps the hash-validated memo */
     {   /* hz-0.131 (audit): say once which mode the pair memo really runs in, and why if off */
         static int s_said = -1;
         if (__builtin_expect(s_said != mode, 0)) {
@@ -5436,10 +5670,12 @@ static eng_vc_entry* eng_vc_probe(const rsx_vertex_layout_plan* layout, u64* con
     u64 st = 0; int armed = wt && !wt_clean && (e->seen || !eng_wt_arm_seen());
     if (armed) for (u32 k = 0; k < nr; k++) armed &= rsx_wt_arm(s_vcp_ms[k], s_vcp_mn[k], &st);
     u64 c = RSX_VERTEX_HASH_SEED;
+    s_spf_ncv = 0;   /* (rsx-vtx) PS3RECOMP_ENG_SPAN_PREFETCH: what this hash reads */
     for (u32 k = 0; k < nr; k++) {
         const u64 len = (uintptr_t)spans[k].end - (uintptr_t)spans[k].begin;
         c = eng_hash_span(spans[k].begin, len, c);
         ds_vc_hashed += len;
+        eng_spf_cap(k, spans[k].begin, len);
     }
     if (wt_clean) {                               /* shadow mode */
         if (c != e->wt_content) { rsx_wt_report_miss("vertices", s_vcp_ms[0], (size_t)s_vcp_mn[0]); e->wt_ok = 0; }
@@ -5534,12 +5770,127 @@ typedef struct {
         u16 vidx[ENG_PAIR_WAYS]; /* its slot in s_vc */
         u8 n[ENG_PAIR_WAYS];     /* spans */
         u8 next;                 /* the way a new signature takes next */
+        u8 mru;                  /* (rsx-vtx) PS3RECOMP_ENG_SPAN_PREFETCH: the way the last hit or note used */
     } pair;
+    /* (rsx-vtx) PS3RECOMP_ENG_SPAN_PREFETCH: the guest bytes the draw that followed this
+     * entry's draw last time hashed: its first index run and (up to two) vertex spans.
+     * Written by that draw (eng_spf_enter / eng_spf_commit), read only to prefetch. */
+    struct {
+        const u8* idx;
+        const u8* v[2];
+        u32 idx_n, v_n[2];
+        u16 vc;                  /* its vertex-cache entry's slot in s_vc, plus 1 (0: none) */
+        u8 nv;                   /* vertex spans recorded (0..2) */
+        u8 conf;                 /* the last guesses of idx that were right in a row (0..3) */
+    } nx;
 } __attribute__((aligned(64))) eng_ic_entry;
+_Static_assert(sizeof(eng_ic_entry) == 320, "(rsx-vtx) the successor record fits the five lines an index-cache entry already had");
 #define ENG_IC_SIZE   16384u
 #define ENG_IC_BUDGET (128ull << 20)
 static eng_ic_entry s_ic[ENG_IC_SIZE];
 static eng_ic_entry* s_ic_prev;   /* PS3RECOMP_ENG_PREFETCH (ENG_CACHE_PREDICT) */
+#ifdef __SWITCH__
+/* (texstamps) PS3RECOMP_SINK_PREFETCH (default 0 = off, as before): the Switch's ENG_IC_PREDICT asks for the
+ * predicted entry's first line only (ENG_IC_PREFETCH_LAST ends at `next`). A pair-memo hit then reads the pair
+ * record in lines 1 (sig), 3 (xgen, vidx) and 4 (n, next, mru) of the 320-byte, 64-byte-aligned entry, which were
+ * the cache misses of sink_end_body in the run 190 profile. This asks for those three lines too. Only PRFM hints:
+ * nothing is read, so the draws and the cache cannot change. */
+_Static_assert(offsetof(eng_ic_entry, pair.sig) / 64u == 1u && offsetof(eng_ic_entry, pair.xgen) / 64u == 3u &&
+               offsetof(eng_ic_entry, pair.next) / 64u == 4u, "PS3RECOMP_SINK_PREFETCH names lines 1, 3 and 4 of an index-cache entry by their fields");
+static int s_sink_prefetch = -1;
+static inline void eng_ic_prefetch_pair_lines(const eng_ic_entry* e)
+{
+    if (__builtin_expect(s_sink_prefetch < 0, 0)) { const char* v = getenv("PS3RECOMP_SINK_PREFETCH"); s_sink_prefetch = v && *v == '1'; }
+    if (!s_sink_prefetch || !e->next) return;
+    const char* const p = (const char*)&s_ic[(u16)(e->next - 1u)];
+    __builtin_prefetch(p + offsetof(eng_ic_entry, pair.sig), 0, 3);
+    __builtin_prefetch(p + offsetof(eng_ic_entry, pair.xgen), 0, 3);
+    __builtin_prefetch(p + offsetof(eng_ic_entry, pair.next), 0, 3);
+}
+#endif
+/* (rsx-vtx) PS3RECOMP_ENG_SPAN_PREFETCH: s_spf_prev = the previous index-cache draw's entry;
+ * s_spf_link = the entry whose record this draw fills (the previous draw's, until it is
+ * filled or the draw ends without a hit). */
+static eng_ic_entry* s_spf_prev;
+static eng_ic_entry* s_spf_link;
+/* The index-cache draw is about to look its entry up (eng_ic_probe, runs mapped): its index
+ * bytes are asked for before the table probe. */
+static ENG_SPF_NOINLINE void eng_spf_runs(const u8* const* runs, u32 esz)
+{
+    if (!(eng_spf_mode() & 1)) return;
+    for (u32 b = 0; b < dc.n_idx && b < 2u; b++) eng_spf_span(runs[b], (u64)dc.idx[b].count * esz);
+}
+/* The index-cache draw `e` begins (runs: its index runs, esz bytes an index). Asks for
+ * the lines its hashes will read, then (guess right twice running) for the ones the draw
+ * after it read last time, and notes this draw as that one's successor. keep_cap: the
+ * vertex spans were hashed already (the delta path proves a repeat before it takes it),
+ * keep them. */
+static ENG_SPF_NOINLINE void eng_spf_enter(eng_ic_entry* e, const u8* const* runs, u32 esz, int keep_cap)
+{
+    const int m = eng_spf_mode();
+    if (!m) return;
+    if (!keep_cap) s_spf_ncv = 0;
+#ifdef ENG_SPF_TEST_POISON
+    {   /* host tests only (-DENG_SPF_TEST_POISON=1): every field the hints are made from is garbage (NULL, the top of the address
+         * space, unaligned, huge lengths, a way and a slot out of range). The recordings must not change and nothing may fault. */
+        static u64 x = 0x9E3779B97F4A7C15ull;
+        static const u64 wild[8] = { 0, ~0ull, 0x10, 0xDEADBEEF000ull, 0x7FFFFFFFFFFFull, 1, 0xFFFFFFFFFFFFF000ull, 63 };
+        for (int k = 0; k < 3; k++) {
+            x = x * 6364136223846793005ull + 1442695040888963407ull;
+            const u64 r = x >> 11;
+            const uintptr_t a = (uintptr_t)((r & 1) ? wild[(r >> 1) & 7] : (r << 3) ^ (r >> 9));
+            const u32 l = (r >> 20) & 1 ? (u32)(r >> 24) : ((r >> 21) & 1 ? 0xFFFFFFFFu : (u32)(r >> 30) & 0xFFFu);
+            if (k < 2) { e->nx.v[k] = (const u8*)a; e->nx.v_n[k] = l; } else { e->nx.idx = (const u8*)a; e->nx.idx_n = l; }
+            if (k == 2) { e->nx.nv = (u8)(r >> 7); e->nx.vc = (u16)(r >> 13); e->nx.conf = 3; e->pair.mru = (u8)(r >> 17); }
+        }
+    }
+#endif
+    if (m & 1) {
+        const u32 w = e->pair.mru < ENG_PAIR_WAYS ? e->pair.mru : 0u;
+        if (e->pair.sig[w]) {
+            const u32 n = e->pair.n[w] < 2u ? e->pair.n[w] : 2u;
+            for (u32 k = 0; k < n; k++) eng_spf_span(e->pair.host[w][k], e->pair.len[w][k]);
+        }
+    }
+    if (!(m & 2) || !dc.n_idx) return;
+    {
+        const u8* const run0 = runs[0];
+        const u64 bytes0 = (u64)dc.idx[0].count * esz;
+        eng_ic_entry* const pv = s_spf_prev;
+        s_spf_link = NULL;
+        if (pv && pv != e) {
+            const int right = pv->nx.idx == run0;
+            ds_spf_pred++; ds_spf_right += (u64)right;
+            pv->nx.conf = right ? (u8)(pv->nx.conf < 3u ? pv->nx.conf + 1u : 3u) : 0u;
+            pv->nx.idx = run0; pv->nx.idx_n = bytes0 > 0xFFFFFFFFu ? 0xFFFFFFFFu : (u32)bytes0;
+            pv->nx.nv = 0; pv->nx.vc = 0;   /* the vertex part is this draw's, once it has hit (eng_spf_commit) */
+            s_spf_link = pv;
+        }
+        s_spf_prev = e;
+        if (e->nx.idx && e->nx.conf >= 2u) {
+            const u32 n = e->nx.nv < 2u ? e->nx.nv : 2u;
+            for (u32 k = 0; k < n; k++) eng_spf_span(e->nx.v[k], e->nx.v_n[k]);
+            eng_spf_span(e->nx.idx, e->nx.idx_n);
+            if (e->nx.vc) {   /* its vertex-cache entry (104 bytes: two lines) */
+                const char* v = (const char*)&s_vc[(u16)(e->nx.vc - 1u) & (ENG_VC_SIZE - 1u)];
+                __builtin_prefetch(v, 0, 3); __builtin_prefetch(v + 64, 0, 3);
+            }
+        }
+    }
+}
+/* The draw found its vertices in the cache (v: the vertex-cache entry): what it hashed is what
+ * the draw after the previous one will ask for. */
+static ENG_SPF_NOINLINE void eng_spf_commit(const eng_vc_entry* v)
+{
+    eng_ic_entry* const l = s_spf_link;
+    if (l && s_spf_ncv) {
+        const u32 n = s_spf_ncv < 2u ? s_spf_ncv : 2u;
+        for (u32 k = 0; k < n; k++) { l->nx.v[k] = s_spf_cv[k]; l->nx.v_n[k] = s_spf_cvn[k]; }
+        l->nx.nv = (u8)n;
+        l->nx.vc = v ? (u16)((u32)(v - s_vc) + 1u) : 0u;
+    }
+    s_spf_link = NULL;
+}
 static int s_ic_want = -1, s_ic_applied = -2;
 /* The current draw: the entry its key found (and the content it hashed to),
  * and whether the index work was skipped for it. */
@@ -5656,6 +6007,7 @@ static eng_ic_entry* eng_ic_probe(const rsx_dsp_index_array* ia, u32 ia_loc, int
     /* (rnd1) PS3RECOMP_ENG_DELTA: the runs, for the next draw's proof (dl_consts_ok) */
     s_icp_n = dc.n_idx;
     for (u32 b = 0; b < dc.n_idx && b < 4u; b++) s_icp_runs[b] = runs[b];
+    eng_spf_runs(runs, esz);   /* (rsx-vtx) PS3RECOMP_ENG_SPAN_PREFETCH: the index bytes are asked for before the table probe */
     if (!key) key = 1;
     u32 p = (u32)(key ^ (key >> 32)) & (ENG_IC_SIZE - 1u);
     eng_ic_entry* e = NULL;
@@ -5671,6 +6023,7 @@ static eng_ic_entry* eng_ic_probe(const rsx_dsp_index_array* ia, u32 ia_loc, int
     }
     if (!e) return NULL;
     ENG_IC_PREDICT(e);
+    eng_spf_enter(e, runs, esz, 0);   /* (rsx-vtx) PS3RECOMP_ENG_SPAN_PREFETCH */
     /* (rsx-vtx) PS3RECOMP_ENG_LAZY_HASH: not hashed at its first sighting */
     if (!e->seen && eng_lazyhash_on()) { e->unhashed = 1; *content = 0; ds_ic_lazy++; return e; }
     /* The raw indices' hash -- or, rsx_wtrack, the one they had when their
@@ -5808,9 +6161,11 @@ static eng_vc_entry* eng_pair_try(const eng_ic_entry* e, u64 sig, const rsx_vert
             return NULL;
         }
         u64 c = RSX_VERTEX_HASH_SEED;
+        s_spf_ncv = 0;   /* (rsx-vtx) PS3RECOMP_ENG_SPAN_PREFETCH: what this hash reads */
         for (u32 k = 0; k < e->pair.n[w]; k++) {
             c = eng_hash_span(e->pair.host[w][k], e->pair.len[w][k], c);
             ds_vc_hashed += e->pair.len[w][k];
+            eng_spf_cap(k, e->pair.host[w][k], e->pair.len[w][k]);
         }
         if (c != ve->content) { s_dlx_pm[5]++; return NULL; }
         return ve;
@@ -5836,6 +6191,7 @@ static void eng_pair_note(eng_ic_entry* e, const eng_vc_entry* ve, u64 sig, u32 
         while (w < s_pair_ways && e->pair.sig[w] != sig) w++;
         if (w == s_pair_ways) { w = e->pair.next % s_pair_ways; e->pair.next = (u8)((w + 1u) % s_pair_ways); }
     }
+    e->pair.mru = (u8)w;   /* (rsx-vtx) PS3RECOMP_ENG_SPAN_PREFETCH */
     e->pair.sig[w] = 0;
     { const u32 ei = (u32)(e - s_ic) & 16383u;   /* (fastdraw) DELTA_STATS=2: the signatures this entry was noted with */
       if (s_dlx_psig[0][ei] != sig) { s_dlx_psig[1][ei] = s_dlx_psig[0][ei]; s_dlx_psig[0][ei] = sig; } }
@@ -5868,17 +6224,146 @@ static inline int eng_fetch_fast_on(void)
     }
     return s_fetch_fast;
 }
+/* ---- (edge-gpu) PS3RECOMP_EDGE_GPUSKIN ------------------------------------------
+ * The Edge Geometry SPU job defers a skinned segment's skinning and vertex output: its vertex PUT carries a 16-byte stamp and
+ * LS garbage instead of the vertexes, and the item (its inputs) is published (engine/runtime/spu/spu_edge_gpu.h). A draw whose
+ * attribute reads such bytes either takes the item -- its slots are left out of the CPU fetch and a compute dispatch before the
+ * draw fills them (rsx_vulkan_backend.c, edge_slots.comp: bit-identical to this fetch of the bytes the SPU would have written)
+ * -- or has it materialized: the CPU model writes the real bytes into guest memory and the draw fetches them as ever. A draw
+ * that touches an item skips the index / vertex caches (their hashes would see the stamp and garbage, never the vertexes). */
+static int s_eg_on = -1;
+#define ENG_EG_JOBS 8u
+static struct {
+    int touch;                    /* this draw's attributes start inside the items' bounds */
+    u32 lo, hi;                   /* spu_egpu_bounds at the touch test */
+    u32 skip;                     /* the slots the dispatch fills */
+    u32 n;                        /* jobs */
+    rsx_be_edge_job job[ENG_EG_JOBS];
+    spu_egpu_item it[ENG_EG_JOBS];
+    unsigned long long draws, claimed, mat_draws, fallback, span_unfit, no_be, stale;
+} s_eg;
+static inline int eng_egpu_on(void)
+{
+    if (__builtin_expect(s_eg_on < 0, 0)) { const char* e = getenv("PS3RECOMP_EDGE_GPUSKIN"); s_eg_on = e && e[0] == '1' && !e[1]; }
+    return s_eg_on && spu_egpu_ready();
+}
+/* At dc_fetch's start: 1 = an attribute's element 0 lies inside the published items' bounds. */
+static int eng_egpu_touch(const rsx_vertex_layout_plan* layout)
+{
+    spu_egpu_bounds(&s_eg.lo, &s_eg.hi);
+    if (s_eg.hi <= s_eg.lo || !vm_base) return 0;
+    const u32 base = rsx_dsp_vertex_data_base_offset(&g.rsx);
+    for (u32 slot = 0; slot < layout->count; slot++) {
+        rsx_dsp_vertex_attr d;
+        rsx_dsp_get_vertex_attr(&g.rsx, layout->attrs[slot], &d);
+        if (!d.type || !d.size) continue;
+        const u8* p = eng_guest_ptr_raw(d.location, base + d.offset, 1);
+        if (!p) continue;
+        const u32 ea = (u32)(p - vm_base);
+        if (ea >= s_eg.lo && ea < s_eg.hi) return 1;
+    }
+    return 0;
+}
+/* An item a draw cannot take: its bytes made real in guest memory -- unless its stamp is gone (something wrote its range since:
+ * the bytes there are that writer's), when the item is only dropped. */
+static void eng_egpu_mat(const spu_egpu_item* it)
+{
+    if (!spu_egpu_stamp_ok(it, vm_base + it->ea0)) { spu_egpu_revoke(it->ea0, it->seq); s_eg.stale++; return; }
+    if (spu_egpu_materialize(it, vm_base + it->ea0)) s_eg.mat_draws++;
+}
+/* After the plan is prepared: each slot whose span starts in an item is taken (its kind and place fit the item's output, the
+ * run is the item's vertexes below numv, the stamp is intact, the GPU may still read the item) or the item is materialized. */
+static void eng_egpu_claim(const rsx_vertex_layout_plan* layout, int consecutive)
+{
+    const rsx_vertex_fetch_plan* pl = &dc.fetch_plan;
+    const int can = consecutive && dc.n_refs && g.be->edge_jobs && g.be->edge_jobs(g.be->user, NULL, 0);
+    if (!can && consecutive) s_eg.no_be++;
+    for (u32 slot = 0; slot < layout->count; slot++) {
+        const u32 a = layout->attrs[slot];
+        const rsx_vertex_fetch_attr* f = &pl->attr[a];
+        if (!f->desc.type || !f->desc.size || !f->elem_size || !f->stable_base) continue;
+        const u32 eaF = (u32)(f->stable_base - vm_base);
+        const u64 bytes = (u64)(f->stable_last - f->stable_first) * f->stride + f->elem_size;
+        if (eaF >= s_eg.hi || eaF + bytes <= s_eg.lo) continue;
+        spu_egpu_item it;
+        if (!spu_egpu_find(eaF, &it)) {
+            /* starts outside every item: one that holds its end is made real (a span over several: counted) */
+            if (spu_egpu_find((u32)(eaF + bytes - 1u), &it)) { eng_egpu_mat(&it); s_eg.span_unfit++; }
+            continue;
+        }
+        const u32 vs = it.fmt == 1 ? 20u : 12u, off = eaF - it.ea0, k = off % vs, v0 = off / vs;
+        const u32 cnt = f->stable_last - f->stable_first + 1u;
+        u32 kind = 0;
+        if (f->desc.type == RSX_VTX_TYPE_FLOAT && f->desc.size <= 4 && !(k & 3u) && k / 4u + f->desc.size <= (it.fmt == 1 ? 5u : 3u))
+            kind = f->desc.size;
+        else if (f->desc.type == RSX_VTX_TYPE_CMP32 && f->desc.size == 1 && it.fmt == 1 && (k == 12u || k == 16u))
+            kind = 5;
+        int take = can && kind && f->stride == vs && f->desc.frequency <= 1 && !((pl->divider_mask >> a) & 1u) &&
+                   cnt == dc.n_refs && (u64)v0 + cnt <= it.numv && off + bytes <= it.need;
+        if (take && !spu_egpu_gpu_ok(&it)) { SPU_EGPU_ADD(too_old, 1); take = 0; }
+        if (take && !spu_egpu_stamp_ok(&it, vm_base + it.ea0)) take = 0;   /* (eng_egpu_mat then drops it) */
+        if (!take) {
+            if (off + bytes > it.need) s_eg.span_unfit++;
+            SPU_EGPU_ADD(unfit, 1);
+            eng_egpu_mat(&it);
+            continue;
+        }
+        const u32 spec = slot << 8 | kind << 4 | k / 4u;
+        u32 j = 0;
+        while (j < s_eg.n && !(s_eg.it[j].seq == it.seq && s_eg.job[j].v0 == v0 && !s_eg.job[j].spec[2])) j++;
+        if (j == s_eg.n) {
+            if (s_eg.n == ENG_EG_JOBS) { eng_egpu_mat(&it); continue; }
+            s_eg.n++;
+            memset(&s_eg.job[j], 0, sizeof s_eg.job[j]);
+            s_eg.it[j] = it;
+            s_eg.job[j].hdr = it.hdr; s_eg.job[j].v0 = v0; s_eg.job[j].count = cnt; s_eg.job[j].row0 = 0;
+            const u32 back = spu_egpu_gen() - it.gen;
+            SPU_EGPU_ADD(lag[back < 3u ? back : 3u], 1);
+        }
+        u32 sp = 0;
+        while (s_eg.job[j].spec[sp]) sp++;
+        s_eg.job[j].spec[sp] = spec;
+        s_eg.skip |= 1u << slot;
+        SPU_EGPU_ADD(taken_slots, 1);
+    }
+    if (s_eg.skip) s_eg.claimed++;
+}
+/* Before the draw: the jobs to the backend, or (a draw the backend cannot fill: not indexed over the fetched rows) the items
+ * made real and the slots fetched after all. */
+static int eng_egpu_submit(int indexed, u32 uploaded)
+{
+    const u32 n = s_eg.n;
+    s_eg.n = 0;
+    if (indexed && uploaded == dc.n_verts && !dc.vbuf && g.be->edge_jobs && g.be->edge_jobs(g.be->user, s_eg.job, n)) {
+        SPU_EGPU_ADD(jobs, n);
+        return 1;
+    }
+    s_eg.fallback++;
+    for (u32 j = 0; j < n; j++) eng_egpu_mat(&s_eg.it[j]);
+    s_eg.skip = 0;
+    return rsx_vertex_fetch_all_ex(&dc.fetch_plan, dc.refs, dc.n_refs, dc.verts, dc.consecutive && eng_fetch_fast_on());
+}
+void rsx_draw_engine_egpu_report(void)
+{
+    fprintf(stderr, "[edge-gpu] engine: draws touching items %llu, with slots taken %llu, items made real %llu (dropped, stamp gone "
+                    "%llu), draws the backend refused %llu, spans over item ends %llu, draws without a backend that can %llu\n",
+            s_eg.draws, s_eg.claimed, s_eg.mat_draws, s_eg.stale, s_eg.fallback, s_eg.span_unfit, s_eg.no_be);
+}
+
 static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
 {
     s_ic_cur = NULL; s_ic_hit = 0; s_ic_ranged = 0; dc.refs_lazy = 0;
     dc.consecutive = 0; dc.plan_stale = 0;
     s_dl_pv = NULL; s_dl_psig = 0; s_icp_n = 0;   /* (rnd1) PS3RECOMP_ENG_DELTA */
+    s_eg.n = 0; s_eg.skip = 0;   /* (edge-gpu) */
+    s_eg.touch = eng_egpu_on() && !dc.inl && layout->stride && eng_egpu_touch(layout);
+    if (s_eg.touch) s_eg.draws++;
     /* PS3RECOMP_ENG_ICACHE: an index-only draw whose rebuilt list is resident
      * and whose vertices the vertex cache holds skips the index work. */
     /* (minimap2) eng_ic_ok: not for a draw whose packets had different base
      * indices (the index cache keys and rebuilds a draw with one) */
     if (dc.n_idx && !dc.n_arr && !dc.inl && dc.fetch_ok && allow_remap && layout->stride &&
-        eng_ic_ok() && eng_vc_on()) {
+        eng_ic_ok() && eng_vc_on() && !s_eg.touch) {
         rsx_dsp_index_array ia;
         rsx_dsp_get_index_array(&g.rsx, &ia);
         const u32 ia_loc = ia.location ? RSX_LOCATION_MAIN : RSX_LOCATION_LOCAL;
@@ -5918,6 +6403,7 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
                     e->last_frame = g.frames;
                     s_ic_hit = 1; ds_ic_hit++; ds_vc_hit++; ds_pair_hit++;
                     s_dl_pv = pv; s_dl_psig = psig;   /* (rnd1) PS3RECOMP_ENG_DELTA */
+                    e->pair.mru = (u8)s_pair_way; eng_spf_commit(pv);   /* (rsx-vtx) PS3RECOMP_ENG_SPAN_PREFETCH */
                     if (eng_ds_enabled()) { ds.refs += dc.n_source_refs; ds.uniq += dc.n_refs; }
                     return;
                 }
@@ -5946,6 +6432,7 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
                 dc.vbuf = ve->vbuf; dc.vbuf_hit = 1; dc.n_verts = dc.n_refs; dc.vce = ve;
                 e->last_frame = g.frames;
                 if (psig) eng_pair_note(e, ve, psig, pxgen);
+                eng_spf_commit(ve);   /* (rsx-vtx) PS3RECOMP_ENG_SPAN_PREFETCH */
                 s_ic_hit = 1; ds_ic_hit++; ds_vc_hit++;
                 if (eng_ds_enabled()) { ds.refs += dc.n_source_refs; ds.uniq += dc.n_refs; }
                 return;
@@ -6071,10 +6558,11 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
     eng_plan_init(layout);
     rsx_vertex_fetch_plan_set_inline(&dc.fetch_plan, &g.rsx, dc.inl, dc.inl_bytes);
     rsx_vertex_fetch_plan_prepare_ex(&dc.fetch_plan, dc.refs, dc.n_refs, consecutive);
+    if (s_eg.touch) eng_egpu_claim(layout, consecutive);   /* (edge-gpu) */
     if (dso) { t1 = eng_ds_now(); ds.ns_plan += t1 - t0; t0 = t1; }
     eng_vc_entry* ve = NULL;
     u64 vc_content = 0;
-    if (consecutive && layout->stride && eng_vc_on()) {
+    if (consecutive && layout->stride && eng_vc_on() && !s_eg.touch) {
         ve = eng_vc_probe_measured(layout, &vc_content, dso);
         if (ve && ve->vbuf && ve->content == vc_content &&
             ve->n == dc.n_refs && ve->stride == layout->stride) {
@@ -6099,8 +6587,8 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
      * rsx_vertex_fetch_one per reference (tests/test_vertex_fetch.c).
      * (rsx-vtx) PS3RECOMP_ENG_FETCH_FAST: a consecutive run reads straight
      * down the spans (rsx_vertex_fetch_all_ex). */
-    if (!rsx_vertex_fetch_all_ex(&dc.fetch_plan, dc.refs, dc.n_refs,
-                                 layout->stride ? dc.verts : NULL, consecutive && eng_fetch_fast_on())) {
+    if (!rsx_vertex_fetch_all_ex2(&dc.fetch_plan, dc.refs, dc.n_refs,
+                                  layout->stride ? dc.verts : NULL, consecutive && eng_fetch_fast_on(), s_eg.skip)) {
         dc.fetch_ok = 0;
         return;
     }
@@ -6369,7 +6857,9 @@ static int eng_gpu_light_blit(u32 location, u32 offset, u32 pitch, int dst_local
             if (!z->handle || z->location != location) continue;
             const u32 row = pitch ? pitch : z->w * 4u;
             if (offset < z->offset || offset >= z->offset + row) continue;
+            rsx_draw_engine_occl_main_snapshot_begin();
             const u32 snap = g.be->depth_snapshot(g.be->user, z->handle, z->w, z->h);
+            rsx_draw_engine_occl_main_snapshot_end();
             if (!snap) return 0;
             if (s_gl.z_tex && g.be->texture_release) g.be->texture_release(g.be->user, s_gl.z_tex);
             s_gl.z_tex = snap;
@@ -7236,13 +7726,14 @@ static void eng_bind_vs_range(const void* xf, u32 tail_bytes)
 #ifdef __SWITCH__
     const rsx_constant_plan* plan = eng_sparse_vs_plan();
     if (plan) {
-        g.be->bind_vs_constants_sparse(g.be->user, g.rsx.constants, g.vpc_lo,
+        rsx_replay_output_vs_sparse(s_replay_capture_enabled == 1 ? &s_replay_output : NULL,
+            g.be, g.rsx.constants, g.vpc_lo,
             g.vpc_n, xf, tail_bytes, ENG_VP_CB_BYTES, plan);
         return;
     }
 #endif
-    g.be->bind_vs_constants_range(g.be->user, g.rsx.constants, g.vpc_lo,
-        g.vpc_n, xf, tail_bytes, ENG_VP_CB_BYTES);
+    rsx_replay_output_vs_range(s_replay_capture_enabled == 1 ? &s_replay_output : NULL,
+        g.be, g.rsx.constants, g.vpc_lo, g.vpc_n, xf, tail_bytes, ENG_VP_CB_BYTES);
 }
 
 #include "rsx_draw_delta.inc"   /* (rnd1) PS3RECOMP_ENG_DELTA */
@@ -7253,6 +7744,8 @@ static int eng_is_shadow_caster(const rsx_dispatch* r)
            rsx_dsp_reg(r, 0x0220) == 0 &&           /* SET_SURFACE_COLOR_TARGET */
            (rsx_dsp_reg(r, M_DEPTH_WRITE) & 1u);
 }
+
+#include "shcache_probe.inc"    /* HZ_SHADOW_CACHE_PROBE: counters for the far-cascade shadow cache design */
 
 static void eng_shadow_finish_prep_cpu(void)
 {
@@ -7266,6 +7759,7 @@ static void eng_shadow_finish_prep_cpu(void)
 
 static void eng_shadow_start_draw(void)
 {
+    shprobe_rsx_draw();
     if (!g.shadow.active) return;
     eng_shadow_finish_prep_cpu();
     g.shadow.draw_start = ps3_ft_now();
@@ -7307,6 +7801,66 @@ static void eng_shadow_frame_end(void)
 
 #include "rsx_draw_fast.inc"    /* (fastdraw) PS3RECOMP_ENG_FASTDRAW */
 
+static rsx_replay_capture s_replay_capture;
+
+static void eng_replay_capture_summary(void)
+{
+    fprintf(stderr, "[rsx-replay] payload-only captured=%llu declined=%llu equal=%llu changed=%llu; replay unavailable\n",
+        (unsigned long long)s_replay_capture.captured,
+        (unsigned long long)s_replay_capture.declined,
+        (unsigned long long)s_replay_capture.equal_payloads,
+        (unsigned long long)s_replay_capture.changed_payloads);
+}
+
+/* (rsx-replay) The submission-time payload capture of the earlier rounds (rsx_replay_capture.h and
+ * friends) never became a replay: it kept no resource identity and compared nothing. PS3RECOMP_RSX_REPLAY=2
+ * is now the check mode of rsx_replay.inc (eng_rr_begin below); this capture stays off in every mode. */
+#include "rsx_replay.inc"       /* (rsx-replay) the check mode's recorder, table and compare */
+static void eng_replay_capture_init(void)
+{
+    s_replay_capture_enabled = 0;
+}
+
+/* (rsx-replay) PS3RECOMP_RSX_REPLAY=2 (rsx_replay.h): the key of this draw and the recording copy of the
+ * backend's table, installed before the draw is translated. The registers in the key are the ones a stage of
+ * a draw reads (the delta engine's group map) plus the few that code every draw runs reads (the dynamic
+ * state); the transform constants are not (a replay sends the current ones). */
+static u8 s_rr_mask[DL_NREG];
+static void eng_rr_begin(void)
+{
+    if (s_rr_on < 0) {
+        s_rr_on = rsx_replay_mode() == 2;
+        if (s_rr_on) {
+            static const u32 dyn[] = { 0x0334, 0x08C0, 0x08C4, 0x0A68, 0x0A78, 0x0A7C, 0x1D88 };
+            for (u32 i = 0; i < DL_NREG; i++) s_rr_mask[i] = s_dl_rg[i] != 0;
+            for (u32 i = 0; i < sizeof dyn / sizeof dyn[0]; i++) s_rr_mask[dyn[i] >> 2] = 1;
+            if (s_fd_verify >= 2) {   /* that mode runs every draw twice (the fast path dry, then the tail): the same draw would be filed twice */
+                fprintf(stderr, "[rsx-replay] off: PS3RECOMP_ENG_FASTDRAW_VERIFY=2 sends every draw twice\n");
+                s_rr_on = 0;
+            }
+        }
+    }
+    if (s_rr_on <= 0 || !g.ready) return;
+    if (!rsx_replay_is_wrapper(g.be)) g.be = rsx_replay_wrap(g.be);
+    u32 pk[8 + ENG_MAX_BATCHES * 6];
+    u32 n = 0;
+    pk[n++] = g.rsx.current_primitive; pk[n++] = dc.n_packets; pk[n++] = dc.n_arr; pk[n++] = dc.n_idx;
+    for (u32 i = 0; i < dc.n_arr && i < ENG_MAX_BATCHES; i++) { pk[n++] = dc.arr[i].first; pk[n++] = dc.arr[i].count; pk[n++] = dc.arr[i].base; }
+    for (u32 i = 0; i < dc.n_idx && i < ENG_MAX_BATCHES; i++) { pk[n++] = dc.idx[i].first; pk[n++] = dc.idx[i].count; pk[n++] = dc.idx[i].base; }
+    rsx_replay_key_in in;
+    memset(&in, 0, sizeof in);
+    in.regs = g.rsx.regs; in.mask = s_rr_mask; in.nregs = DL_NREG;
+    in.vp = g.rsx.vp; in.vp_words = RSX_DSP_VP_WORDS;
+    in.a = pk; in.a_bytes = n * 4u;
+    in.b = dc.inl; in.b_bytes = dc.inl ? dc.inl_bytes : 0u;
+    in.xgen = __atomic_load_n(&g_gcm_xlate_gen, __ATOMIC_ACQUIRE);
+    /* what the delta engine calls "something moved under it" (dl_begin), minus the frame: events (clears, write-backs,
+     * presents, a new guest reader), the target / depth tables, the texture table, the icon generation */
+    in.gen[0] = s_dl_ev; in.gen[1] = s_surf_gen; in.gen[2] = s_dl_zgen; in.gen[3] = s_tex_tgen; in.gen[4] = s_icon_gen;
+    in.ngen = 5;
+    rsx_replay_begin(&in);
+}
+
 static void sink_end_body(void* user, const rsx_dispatch* r)
 {
     (void)user; (void)r;
@@ -7347,6 +7901,7 @@ static void sink_end_body(void* user, const rsx_dispatch* r)
     }
     if (ds_tl) ds.ns_layout += eng_ds_now() - ds_tl;
     DL_MARK(1);
+    s_eg.n = 0; s_eg.skip = 0;   /* (edge-gpu) the jobs are this draw's dc_fetch's */
     if (dl_use & DL_CONSTS) dl_consts_take();
     else {
         dl_cpred dl_pred;
@@ -7984,8 +8539,10 @@ static void sink_end_body(void* user, const rsx_dispatch* r)
         eng_bind_vs_range(xf, sizeof xf);
     }
     else
-        g.be->bind_vs_constants(g.be->user, g.vp_cb, ENG_VP_CB_BYTES);
-    g.be->bind_ps_constants(g.be->user, g.fp_cb, fp_bytes);
+        rsx_replay_output_vs_constants(s_replay_capture_enabled == 1 ? &s_replay_output : NULL,
+            g.be, g.vp_cb, ENG_VP_CB_BYTES);
+    rsx_replay_output_ps_constants(s_replay_capture_enabled ? &s_replay_output : NULL,
+        g.be, g.fp_cb, fp_bytes);
     g.be->bind_textures(g.be->user, textures, samplers, tex_mask);
     g.be->bind_vertex_textures(g.be->user, vtextures, vsamplers, vtex_mask);
     DL_MARK(8);
@@ -8291,11 +8848,16 @@ static void sink_end_body(void* user, const rsx_dispatch* r)
                   }
               } }
         }
-        g.be->set_hud(g.be->user, hud ? 1 : (s_hud_n && display ? 2 : 0), g.surfaces[target].w);
+        rsx_replay_output_hud(s_replay_capture_enabled ? &s_replay_output : NULL,
+            g.be, hud ? 1 : (s_hud_n && display ? 2 : 0), g.surfaces[target].w);
     }
     /* PS3RECOMP_FX_RES: the same picture over the scaled target's pixels. */
     const float fxk = tkq > 4u ? (float)tkq * 0.25f : 1.0f;
-    g.be->set_viewport(g.be->user, 0.0f, 0.0f, W * fxk, H * fxk);
+    static rsx_replay_dynamic replay_dynamic;
+    if (__builtin_expect(s_replay_capture_enabled < 0, 0)) eng_replay_capture_init();
+    rsx_replay_dynamic* dynamic_output = s_replay_capture_enabled ? &replay_dynamic : NULL;
+    if (dynamic_output) dynamic_output->present = 0;
+    rsx_replay_dynamic_viewport(dynamic_output, g.be, 0.0f, 0.0f, W * fxk, H * fxk);
 
     /* The guest scissor intersected with the surface. The nv40 reset is a
      * full 4096x4096 window and a never-written register reads 0 here, which
@@ -8321,27 +8883,38 @@ static void sink_end_body(void* user, const rsx_dispatch* r)
             const u32 r = eng_fxres_px(sx + sw, tkq), b = eng_fxres_px(sy + sh, tkq);
             sx = sx * tkq / 4u; sy = sy * tkq / 4u; sw = r - sx; sh = b - sy;
         }
-        g.be->set_scissor(g.be->user, sx, sy, sw, sh);
+        rsx_replay_dynamic_scissor(dynamic_output, g.be, sx, sy, sw, sh);
     }
     /* Dynamic, and deliberately outside the pipeline key. */
-    g.be->set_stencil_ref(g.be->user,
+    rsx_replay_dynamic_stencil(dynamic_output, g.be,
                           rsx_dsp_reg(&g.rsx, M_STENCIL_FUNC_REF) & 0xFFu);
+    if (dynamic_output) {
+        static rsx_replay_dynamic previous_dynamic;
+        static unsigned long long dynamic_samples, dynamic_equal;
+        dynamic_equal += rsx_replay_dynamic_equal(&previous_dynamic, dynamic_output);
+        previous_dynamic = *dynamic_output;
+        if ((++dynamic_samples & 65535u) == 0)
+            fprintf(stderr, "[rsx-replay] dynamic-slice samples=%llu consecutive-equal=%llu (not complete draw reuse)\n",
+                dynamic_samples, dynamic_equal);
+    }
     eng_apply_depth_bias(sf.zeta_offset, &rs);
     eng_apply_depth_clip(sf.zeta_offset, &rs, vp.scale[1]);
 
     const u32 uploaded = indexed ? dc.n_verts : n_draw;
+    if (__builtin_expect(s_replay_capture_enabled < 0, 0)) eng_replay_capture_init();
+    if (__builtin_expect(s_replay_capture_enabled, 0)) {
+        rsx_replay_tail_capture(&s_replay_capture, topology, dc.verts,
+            uploaded, layout.stride, draw_indices, n_draw, indexed, dc.vbuf, ic_buf);
+        rsx_replay_output_finish(&s_replay_output, dynamic_output, &s_replay_capture);
+        if (((s_replay_capture.captured + s_replay_capture.declined) & 65535u) == 0)
+            eng_replay_capture_summary();
+    }
     DS_MARK(ns_bind);
     DL_MARK_DRAW0();
+    if (__builtin_expect(s_eg.n != 0, 0) && !eng_egpu_submit(indexed, uploaded)) { eng_drop("edge-gpu", prim); return; }
     eng_shadow_start_draw();
-    if (ic_buf)
-        g.be->draw_vbuf_ib(g.be->user, topology, dc.vbuf, uploaded, layout.stride,
-                           ic_buf, n_draw);
-    else if (dc.vbuf && indexed)
-        g.be->draw_vbuf(g.be->user, topology, dc.vbuf, uploaded, layout.stride,
-                        draw_indices, n_draw);
-    else
-        g.be->draw(g.be->user, topology, dc.verts, uploaded, layout.stride,
-                   draw_indices, indexed ? n_draw : 0);
+    rsx_replay_tail_submit(g.be, topology, dc.verts, uploaded, layout.stride,
+        draw_indices, n_draw, indexed, dc.vbuf, ic_buf);
     DL_MARK_DRAW1();
     DS_MARK(ns_draw);
 #undef DS_MARK
@@ -8379,6 +8952,8 @@ static void sink_end_body(void* user, const rsx_dispatch* r)
 /* (rnd1) PS3RECOMP_ENG_DELTA's counters: the time a draw takes on this thread. */
 static void sink_end(void* user, const rsx_dispatch* r)
 {
+    if (__builtin_expect(s_replay_capture_enabled < 0, 0)) eng_replay_capture_init();
+    if (s_replay_capture_enabled) rsx_replay_output_begin(&s_replay_output);
     if (__builtin_expect(g.shadow.sample_frame && g.ready, 0) && eng_is_shadow_caster(r)) {
         g.shadow.active = 1;
         g.shadow.waits = g.shadow.draw_start = 0;
@@ -8387,6 +8962,7 @@ static void sink_end(void* user, const rsx_dispatch* r)
         g.shadow.cpu_start = g.be->thread_cpu_ns ? g.be->thread_cpu_ns() : UINT64_MAX;
     }
     if (__builtin_expect(s_fd_on < 0, 0) && g.ready) fd_init();   /* (fastdraw) PS3RECOMP_ENG_FASTDRAW */
+    if (__builtin_expect(s_rr_on != 0, 0)) eng_rr_begin();         /* (rsx-replay) PS3RECOMP_RSX_REPLAY=2 */
     if (__builtin_expect(s_dl_stats != 0, 0)) {
         if (__builtin_expect(s_dl_cost != 0, 0)) {   /* (fastdraw) two marks back to back: one mark's own cost */
             const u64 c0 = dl_tsc(), c1 = dl_tsc();
@@ -8409,6 +8985,11 @@ static void sink_end(void* user, const rsx_dispatch* r)
         s_dlc.ticks += t1 - t0;
         s_dlc.timed++;
     } else sink_end_body(user, r);
+    if (__builtin_expect(s_rr_on > 0, 0)) {                         /* (rsx-replay) */
+        /* the delta engine's own test for "this draw's textures depend on state outside registers and memory" */
+        if (s_tex_volatile || s_dbz.unit || s_fbf.cand) rsx_replay_volatile();
+        rsx_replay_end();
+    }
     if (__builtin_expect(g.shadow.active, 0)) eng_shadow_finish();
     if (__builtin_expect(s_fdv.armed != 0, 0)) fdv_check();   /* (fastdraw) VERIFY: the tail against the plan */
 }
@@ -8470,6 +9051,7 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
                                   (u8)(zs & 0xFFu));
         g.zdepths[zslot].cleared = 1;
         if (mask & RSX_CLEAR_DEPTH) {
+            shprobe_rsx_depth_clear(sf.zeta_offset);
             /* A clear invalidates the older published depth image; the next
              * texture consumer resolves the newly written pass exactly once. */
             g.zdepths[zslot].had_write = 0;
@@ -8586,6 +9168,7 @@ static void eng_constlog_frame_end(void)
     s_cl_len = 0; s_cl_n = 0;
 }
 
+#include "hz_occl_eng.inc"      /* HZ_OCCL: the FIFO CALL hook and the flip tick of the main-pass occlusion cull */
 /* FPSLOG: where presents come from. 0 = the FIFO's flip (sink_flip), 1 = a
  * host call (rsx_draw_engine_present / _present_buffer). */
 static int s_present_src;
@@ -8786,11 +9369,14 @@ presented:;
           if (g.guest_draws > 2500 && ps3_ms_now() - t0 >= (unsigned long long)after * 1000ull) {
               done = 1; FILE* f = fopen(mark, "w"); if (f) fclose(f);
               fprintf(stderr, "[rsx engine] world mark: frame %u, %u draws -> %s\n", g.frames, g.guest_draws, mark); } } }
+    eng_occl_flip();
     g.frames++;
     if (__atomic_load_n(&s_fx_dof_mode, __ATOMIC_RELAXED) == 2) eng_fx_dof_frame();   /* (dofov) =play */
-    if (rsx_wt_mode()) rsx_wt_frame(g.frames);
+    if (rsx_wt_mode() || rsx_wt_tex_mode()) rsx_wt_frame(g.frames);
+    rsx_he_frame(g.frames);                    /* (rhash) frame boundary = sync epoch, 10 s stats */
     s_icon_gen = rsx_button_icons_frame();
     eng_shadow_frame_end();
+    shprobe_rsx_frame_end();
     eng_ds_frame_end(g.guest_draws);
     g.last_guest_draws = g.guest_draws;
     g.guest_draws = 0;
@@ -9039,6 +9625,7 @@ int rsx_draw_engine_write_back_to(int local, u32 offset, u32 pitch, int dst_loca
             g.be->submit_and_wait(g.be->user, RSX_BE_FLUSH_GUEST_REFERENCE);
             g.be->readback(g.be->user, sf->handle, 0, 0, sf->w, sf->h, g.tex_staging, sf->w * 4u);
             eng_rgba_to_guest_argb(dst, row, g.tex_staging, sf->w, sf->h);
+            rsx_wt_note_write((u32)(dst - vm_base), row * sf->h);   /* (rhash) PS3RECOMP_WTRACK stamps */
             sf->wb_stamp = sf->stamp;
             wrote = 1;
             if (log_on && logged < 40) { logged++;
@@ -9068,6 +9655,7 @@ int rsx_draw_engine_write_back_to(int local, u32 offset, u32 pitch, int dst_loca
         g.be->submit_and_wait(g.be->user, RSX_BE_FLUSH_GUEST_REFERENCE);
         g.be->readback(g.be->user, snap, 0, 0, z->w, z->h, g.tex_staging, z->w * 4u);
         eng_rgba_to_guest_argb(dst, row, g.tex_staging, z->w, z->h);
+        rsx_wt_note_write((u32)(dst - vm_base), row * z->h);   /* (rhash) */
         /* This decode served the write-back only: a texture consumer later in
          * the frame must resolve at its own point in the stream, after the
          * depth written in between, as it did before. */

@@ -501,10 +501,20 @@ static inline u128 spu_shufb(u128 a, u128 b, u128 c) {
 }
 #elif defined(__ARM_NEON)
 #include <arm_neon.h>
-/* NEON version: tbl over the 32-byte {a,b} concatenation. SPU byte P lives at
+/* NEON forms of shufb. SPU_SHUFB_FORM picks the one spu_shufb is (compile time: a runtime switch
+ * per call would cost more than it saves):
+ *   0  the old form: rev32 a, b and c into SPU order, tbl2, build the special bytes with three
+ *      masks, rev32 the result back (about 13 NEON ops);
+ *   1  (default) the lean form below: no byte reversal, six NEON ops;
+ *   2  the lean form with the OR folded into a TBX (five ops; same results).
+ * All three stay compiled in under their own names so tests/test_spu_shufb.c can compare them. */
+#ifndef SPU_SHUFB_FORM
+#define SPU_SHUFB_FORM 1
+#endif
+/* The old NEON version: tbl over the 32-byte {a,b} concatenation. SPU byte P lives at
  * host byte P^3 (each word's bytes reversed), so rev32 into SPU order,
  * select, and rev32 back. */
-static inline u128 spu_shufb(u128 a, u128 b, u128 c) {
+static inline u128 spu_shufb_neon_old(u128 a, u128 b, u128 c) {
     uint8x16x2_t t;
     t.val[0] = vrev32q_u8(vld1q_u8(a._u8));
     t.val[1] = vrev32q_u8(vld1q_u8(b._u8));
@@ -518,6 +528,82 @@ static inline u128 spu_shufb(u128 a, u128 b, u128 c) {
     r = vrev32q_u8(vbslq_u8(m80, special, r));
     u128 out; vst1q_u8(out._u8, r); return out;
 }
+/* Special bytes of shufb by the top three bits of the control byte (index = c >> 5): 100,101 -> 0x00,
+ * 110 -> 0xFF, 111 -> 0x80; indices 0-3 (bit 7 clear) are never used. 16 bytes: one TBL table register. */
+static const uint8_t spu__shufb_special[16] __attribute__((aligned(16))) =
+    { 0, 0, 0, 0, 0, 0, 0xFF, 0x80, 0, 0, 0, 0, 0, 0, 0, 0 };
+/* The lean form, in host byte order with no reversal (the idea and the 0x9F mask are
+ * erikomis/infamous2-recomp's spu_shufb_lean, MIT; the index transform below is derived for this
+ * file's register layout and proved against spu_shufb_ref, see tests/test_spu_shufb.c).
+ *
+ * Layout: SPU byte P of every u128 is host byte P^3 (SPU_W). So host byte h of the result is SPU
+ * byte h^3, whose control byte is SPU byte h^3 of c, i.e. host byte h of c: the control lane
+ * that belongs to output lane h is lane h of c itself. A control value s < 0x80 with bits 5-6
+ * clear names concat SPU byte s&0x1F, which is host byte (s&0x1F)^3 of the host-order table
+ * {a, b} (0..15 in a, 16..31 in b). So the table index of lane h is (c[h] & 0x9F) ^ 3:
+ *  - bit 7 clear: bits 5-6 are masked off (a control byte 0x40..0x7F, or 0x20..0x3F, selects by
+ *    its low five bits like 0x00..0x1F), and the index is below 32;
+ *  - bit 7 set: the index stays at 128 or more, and tbl returns 0 for any index past the table.
+ * The special selectors have bit 7 set, so tbl gave 0 there and the special byte is ORed in; it
+ * comes from a second one-register lookup on the top three bits of the control byte:
+ * 100,101 -> 0x00, 110 -> 0xFF, 111 -> 0x80; 0xxx -> 0 (those lanes took tbl's byte). */
+static inline u128 spu_shufb_neon_lean(u128 a, u128 b, u128 c) {
+    uint8x16x2_t t;
+    t.val[0] = vld1q_u8(a._u8);
+    t.val[1] = vld1q_u8(b._u8);
+    const uint8x16_t C = vld1q_u8(c._u8);
+    const uint8x16_t idx = veorq_u8(vandq_u8(C, vdupq_n_u8(0x9F)), vdupq_n_u8(3));
+    const uint8x16_t r = vorrq_u8(vqtbl2q_u8(t, idx),
+                                  vqtbl1q_u8(vld1q_u8(spu__shufb_special), vshrq_n_u8(C, 5)));
+    u128 out; vst1q_u8(out._u8, r); return out;
+}
+/* The same with TBX: a lane whose index is past the table keeps the destination byte, so the
+ * destination is the special byte and no OR is needed. */
+static inline u128 spu_shufb_neon_tbx(u128 a, u128 b, u128 c) {
+    uint8x16x2_t t;
+    t.val[0] = vld1q_u8(a._u8);
+    t.val[1] = vld1q_u8(b._u8);
+    const uint8x16_t C = vld1q_u8(c._u8);
+    const uint8x16_t idx = veorq_u8(vandq_u8(C, vdupq_n_u8(0x9F)), vdupq_n_u8(3));
+    const uint8x16_t r = vqtbx2q_u8(vqtbl1q_u8(vld1q_u8(spu__shufb_special), vshrq_n_u8(C, 5)), t, idx);
+    u128 out; vst1q_u8(out._u8, r); return out;
+}
+/* shufb with both sources the same register (spu_shufb(X, X, c): 42% of the 52,000 call sites of the lifted code, a
+ * permute of one register). The 32-byte concatenation is X twice, so a control byte's bit 4 selects nothing and a one-register
+ * lookup does: index (c & 0x8F) ^ 3 (bit 7 kept, so special selectors still land out of range). That drops the second
+ * operand, the pair of consecutive registers tbl2 needs (the compiler emitted a `mov` to build it) and the two-register
+ * lookup itself. Proved like the others (tests/test_spu_shufb.c, which feeds equal operands). */
+static inline u128 spu_shufb_neon_same_lean(u128 a, u128 c) {
+    const uint8x16_t C = vld1q_u8(c._u8);
+    const uint8x16_t idx = veorq_u8(vandq_u8(C, vdupq_n_u8(0x8F)), vdupq_n_u8(3));
+    const uint8x16_t r = vorrq_u8(vqtbl1q_u8(vld1q_u8(a._u8), idx),
+                                  vqtbl1q_u8(vld1q_u8(spu__shufb_special), vshrq_n_u8(C, 5)));
+    u128 out; vst1q_u8(out._u8, r); return out;
+}
+static inline u128 spu_shufb_neon_same_tbx(u128 a, u128 c) {
+    const uint8x16_t C = vld1q_u8(c._u8);
+    const uint8x16_t idx = veorq_u8(vandq_u8(C, vdupq_n_u8(0x8F)), vdupq_n_u8(3));
+    const uint8x16_t r = vqtbx1q_u8(vqtbl1q_u8(vld1q_u8(spu__shufb_special), vshrq_n_u8(C, 5)), vld1q_u8(a._u8), idx);
+    u128 out; vst1q_u8(out._u8, r); return out;
+}
+#if SPU_SHUFB_FORM == 0
+static inline u128 spu_shufb_fn(u128 a, u128 b, u128 c) { return spu_shufb_neon_old(a, b, c); }
+#elif SPU_SHUFB_FORM == 2
+static inline u128 spu_shufb_fn(u128 a, u128 b, u128 c) { return spu_shufb_neon_tbx(a, b, c); }
+#define spu__shufb_same spu_shufb_neon_same_tbx
+#else
+static inline u128 spu_shufb_fn(u128 a, u128 b, u128 c) { return spu_shufb_neon_lean(a, b, c); }
+#define spu__shufb_same spu_shufb_neon_same_lean
+#endif
+/* spu_shufb is a macro here so a call whose two source operands are the same expression (the lifted code writes
+ * spu_shufb(ctx->gpr[46], ctx->gpr[46], ...)) takes the one-register form: __builtin_strcmp of the two operands' text is
+ * a compile-time constant, so the dead branch is gone and each operand is still evaluated once. -DSPU_SHUFB_NOSAME keeps
+ * the plain function (and SPU_SHUFB_FORM 0 has no one-register form). Every call is spelled spu_shufb(a, b, c). */
+#if SPU_SHUFB_FORM != 0 && !defined(SPU_SHUFB_NOSAME)
+#define spu_shufb(a, b, c) (__builtin_strcmp(#a, #b) == 0 ? spu__shufb_same(a, c) : spu_shufb_fn(a, b, c))
+#else
+static inline u128 spu_shufb(u128 a, u128 b, u128 c) { return spu_shufb_fn(a, b, c); }
+#endif
 #endif
 #if defined(__SSE4_1__) || defined(__ARM_NEON)
 /* The byte loop stays as the reference (tests/test_spu_shufb.c checks both). */
@@ -570,13 +656,44 @@ static inline u128 spu_shufb(u128 a, u128 b, u128 c) {
 #endif
 
 /* ---- shift / rotate immediate (word lanes) ---- */
-static inline u128 spu_shli(u128 a, int sh)  { u128 r; sh&=0x3F; for(int i=0;i<4;i++) r._u32[i]=(sh>31)?0:(a._u32[i]<<sh); return r; }
-static inline u128 spu_shlhi(u128 a, int sh) { u128 r; sh&=0x1F; for(int i=0;i<8;i++) r._u16[i]=(sh>15)?0:(uint16_t)(a._u16[i]<<sh); return r; }
 static inline u128 spu_roti_ref(u128 a, int sh)  { u128 r; sh&=31; for(int i=0;i<4;i++) r._u32[i]= sh ? ((a._u32[i]<<sh)|(a._u32[i]>>(32-sh))) : a._u32[i]; return r; }
 static inline u128 spu_rothi_ref(u128 a, int sh) { u128 r; sh&=15; for(int i=0;i<8;i++) r._u16[i]=(uint16_t)((a._u16[i]<<sh)|(a._u16[i]>>(16-sh))); return r; }
-static inline u128 spu_rotmi(u128 a, int i7)  { u128 r; int sh=(0-i7)&0x3F; for(int i=0;i<4;i++) r._u32[i]=(sh>31)?0:(a._u32[i]>>sh); return r; }
 static inline u128 spu_rotmai_ref(u128 a, int i7) { u128 r; int sh=(0-i7)&0x3F; for(int i=0;i<4;i++) r._s32[i]=(sh>31)?(a._s32[i]>>31):(a._s32[i]>>sh); return r; }
+#if defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
+/* USHL zeroes lanes for out-of-range counts. Fold constant cases explicitly
+ * so a lifted instruction known to produce zero need not read its operand. */
+static inline u128 spu_shli(u128 a, int sh)
+{
+    sh &= 63;
+    if (__builtin_constant_p(sh) && sh >= 32) return spu_zero();
+    return spu__st(vshlq_u32(spu__ld(a), vdupq_n_s32(sh)));
+}
+static inline u128 spu_shlhi(u128 a, int sh)
+{
+    sh &= 31;
+    if (__builtin_constant_p(sh) && sh >= 16) return spu_zero();
+    const uint16x8_t result = vshlq_u16(vld1q_u16(a._u16), vdupq_n_s16((int16_t)sh));
+    return spu__st(vreinterpretq_u32_u16(result));
+}
+static inline u128 spu_rotmi(u128 a, int i7)
+{
+    const int sh = (int)((0u - (unsigned)i7) & 63u);
+    if (__builtin_constant_p(sh) && sh >= 32) return spu_zero();
+    return spu__st(vshlq_u32(spu__ld(a), vdupq_n_s32(-sh)));
+}
+static inline u128 spu_rotmhi(u128 a, int i7)
+{
+    const int sh = (int)((0u - (unsigned)i7) & 31u);
+    if (__builtin_constant_p(sh) && sh >= 16) return spu_zero();
+    const uint16x8_t result = vshlq_u16(vld1q_u16(a._u16), vdupq_n_s16((int16_t)-sh));
+    return spu__st(vreinterpretq_u32_u16(result));
+}
+#else
+static inline u128 spu_shli(u128 a, int sh)  { u128 r; sh&=0x3F; for(int i=0;i<4;i++) r._u32[i]=(sh>31)?0:(a._u32[i]<<sh); return r; }
+static inline u128 spu_shlhi(u128 a, int sh) { u128 r; sh&=0x1F; for(int i=0;i<8;i++) r._u16[i]=(sh>15)?0:(uint16_t)(a._u16[i]<<sh); return r; }
+static inline u128 spu_rotmi(u128 a, int i7)  { u128 r; int sh=(0-i7)&0x3F; for(int i=0;i<4;i++) r._u32[i]=(sh>31)?0:(a._u32[i]>>sh); return r; }
 static inline u128 spu_rotmhi(u128 a, int i7) { u128 r; int sh=(0-i7)&0x1F; for(int i=0;i<8;i++) r._u16[i]=(sh>15)?0:(uint16_t)(a._u16[i]>>sh); return r; }
+#endif
 static inline u128 spu_shlqbyi_ref(u128 a, int sh) { u128 r=spu_zero(); sh&=0x1F; for(int i=0;i<16;i++){ int s=i+sh; if(s<16) r._u8[SPU_W(i)]=a._u8[SPU_W(s)]; } return r; }
 #if defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
 static inline u128 spu_shlqbyi(u128 a, int sh) {

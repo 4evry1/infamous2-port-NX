@@ -109,6 +109,10 @@ int spu_coh_is_reserved(uint32_t addr);
  * Expects the lock-line lock held, so that the store this is reporting and the
  * reservation state it clears are seen by an SPU's PUTLLC as one transaction. */
 void spu_coh_notify_write(uint32_t ea);
+/* The same notify for a PUTLLC that committed the bytes the line already held (spu_channels.c, atom_putllc, with
+ * PS3_SPU_PUTLLC_SAME): every reservation, event and PPU-reservation effect is spu_coh_notify_write's; only the host
+ * wake of a parked peer may be left owed (PS3_SPU_WAKE_ELIDE, spu_coherency.c). Same locking contract. */
+void spu_coh_notify_write_same(uint32_t ea);
 /* Remove a context from the reserving set. MUST be called before a
  * transient (stack-allocated) spu_context goes out of scope. */
 void spu_coh_unregister(spu_context* ctx);
@@ -120,6 +124,9 @@ void spu_coh_notify_write_except(uint32_t ea, const void* self);
 /* A store by the current PPU thread: like spu_coh_notify_write, but leaves
  * that thread's own lwarx reservation alone. */
 void spu_coh_notify_write_from_ppu(uint32_t ea);
+/* PS3_SPU_COH_FILTER (spu_coherency.c): the PPU-store notifies that walked the contexts and those that skipped the walk, counted since the
+ * start (the calling thread's own tally is added first). Both stay 0 with the filter off. */
+void spu_coh_filter_stats(unsigned long* walked, unsigned long* skipped);
 
 /* PPU lwarx/ldarx reservations: the whole 128-byte granule, cleared by any
  * other agent's store to it (see spu_coherency.c). reserve/holds/drop expect

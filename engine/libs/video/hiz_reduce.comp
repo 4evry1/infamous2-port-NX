@@ -1,0 +1,43 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// (occl) hiz_reduce.comp: one invocation per grid cell. The cell holds the FARTHEST (largest) depth of
+// every pixel of the R32F depth copy that its span covers (vk_hiz.inc: the spans are worked out on the host,
+// cell by cell, so the host test can check the coverage rule). A cell with an empty span, or with a NaN pixel,
+// holds NaN: the core reads NaN as an empty cell, which never occludes (hz_occl.h rule 7).
+//
+// Build (embedded as vk_hiz_spv.h by build_spv.sh in the job's scratch dir):
+//   glslangValidator -V --target-env vulkan1.0 -S comp hiz_reduce.comp
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform texture2D depthCopy;
+// x spans of every column first, then y spans of every row: [first, end) in pixels of the depth copy
+layout(set = 0, binding = 1, std430) readonly buffer Spans { uint spans[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer Cells { float cells[]; };
+layout(push_constant) uniform Grid { uint gridW; uint gridH; } grid;
+
+const uint kAbsMask = 0x7FFFFFFFu;
+const uint kInfBits = 0x7F800000u;
+const uint kNanBits = 0x7FC00000u;
+const float kLowest = -3.4e38;
+
+void main()
+{
+    const uvec2 cell = gl_GlobalInvocationID.xy;
+    if (cell.x >= grid.gridW || cell.y >= grid.gridH) return;
+
+    const uint xFirst = spans[2u * cell.x];
+    const uint xEnd   = spans[2u * cell.x + 1u];
+    const uint yFirst = spans[2u * grid.gridW + 2u * cell.y];
+    const uint yEnd   = spans[2u * grid.gridW + 2u * cell.y + 1u];
+
+    bool unknown = xFirst >= xEnd || yFirst >= yEnd;
+    float farthest = kLowest;
+    for (uint y = yFirst; y < yEnd; y++) {
+        for (uint x = xFirst; x < xEnd; x++) {
+            const float depth = texelFetch(depthCopy, ivec2(int(x), int(y)), 0).r;
+            unknown = unknown || (floatBitsToUint(depth) & kAbsMask) > kInfBits;
+            farthest = max(farthest, depth);
+        }
+    }
+    cells[cell.y * grid.gridW + cell.x] = unknown ? uintBitsToFloat(kNanBits) : farthest;
+}

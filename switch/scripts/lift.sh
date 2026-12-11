@@ -38,12 +38,20 @@ fi
 # job210, job208, job209, job211, job218, job201 and job212 are Switch-only (switch/natives): the PC build compiles every natives/spu/*.c on its own.
 # aud_*_native.c (switch/natives/audio) are the audio SPURS group's natives: the reverb loop (relocmod_0090ce80), the biquad bank (00907980), the
 # four-state filter (008f4300), the channel gain curve (00905b00), the reverb's all-pass loops (0090ce80), a table-gain loop (008f7300) and the decoder's whole IMDCT / FFT function 0x3650 (008f7300, aud_dec_native.c);
+# aud_cbook_native.c: the codebook builder's tree walk and marker loop (relocmod_008ff380, image 315; off by default: PS3_NATIVE_AUD_CBOOK=1 turns it on, =2 is a check run).
 # lift_post.py puts their hooks into the lifted modules (switch/natives/audio/patch_lifted.py).
+# bink_spu_native.c (switch/natives/) is the Bink video frame decode of the RADG5 SPU thread (spu_0001_at_008BCE00, function 0xB490); it links
+# libbink_native.a + libavcodec.a + libavutil.a (work/bink-sdk-switch; codex-work/2026-11-26/bink/RESULT.md); PS3_NATIVE_BINK=0 in env.txt turns it off, =2 is a check run.
+# spurs_kernel_native.c (switch/natives/spurs_kernel/) is the SPURS kernel's idle select loop, libsre_body_21480 function 0xCC8 (lle_spu, not spu/): lift_post.py puts its
+# call at the head of that function (switch/natives/spurs_kernel/patch_hooks.py); PS3_NATIVE_SPURS_KSEL=0 in env.txt turns it off, =2 is a check run.
+# spurs_select290_native.c is the kernel image's workload select function, libsre_spu_20380 function 0x290, the same way (off by default: PS3_NATIVE_SPURS_SEL290=1 turns it on).
 for f in natives/spu/job204_native.c natives/spu/edge223_native.c natives/spu/job216_bsp_native.c \
          switch/natives/job210_native.c switch/natives/job208_native.c switch/natives/job209_native.c \
          switch/natives/job211_native.c switch/natives/job218_native.c switch/natives/job201_native.c \
+         switch/natives/job218_clip_native.c \
          switch/natives/job212_native.c switch/natives/job217_native.c switch/natives/job213_220_native.c switch/natives/audio/aud_fdn_native.c switch/natives/audio/aud_biquad_native.c \
-         switch/natives/audio/aud_flt4_native.c switch/natives/audio/aud_gain_native.c switch/natives/audio/aud_allpass_native.c switch/natives/audio/aud_tabmul_native.c switch/natives/audio/aud_dec_native.c; do
+         switch/natives/audio/aud_flt4_native.c switch/natives/audio/aud_gain_native.c switch/natives/audio/aud_allpass_native.c switch/natives/audio/aud_tabmul_native.c switch/natives/audio/aud_dec_native.c switch/natives/audio/aud_bits_native.c switch/natives/audio/aud_out_native.c switch/natives/audio/aud_cbook_native.c \
+         switch/natives/spurs_kernel_native.c switch/natives/spurs_select290_native.c switch/natives/bink_spu_native.c; do
     W="$P/spu/zz_native_$(basename "$f" .c)"
     mkdir -p "$W"
     printf '%s\n' '/* native SPU rewrite, built like the lifted SPU TUs */' "#include \"$R/$f\"" > "$W/spu_recomp.c"

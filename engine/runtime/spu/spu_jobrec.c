@@ -544,9 +544,19 @@ int spu_jobrec_job_call(spu_context* ctx)
     /* an iret dispatch (irq_saved until its restore) is never a job call */
     if (ctx->irq_saved || ctx->ls != ctx->ls_store || ctx->tramp_fn) return 0;
     if (pmn && !mode && !nat) {   /* PS3_SPURS_NATIVE_PM alone: no recorder state, just the job and then the native window loop */
-        if (!spurs_pm_native_enter()) return 0;   /* inside this wrapper's own job call, or the driver's: the dispatch goes on to the job */
+        if (!spurs_pm_native_enter()) {   /* inside this wrapper's own job call, or the driver's: the dispatch goes on to the job */
+            /* PS3_MAIN_JOBWAIT_WHO: most jobs start here, from the driver loop (spurs_pm_native_after_job -> pm_job_call), which
+             * notes their return (phase 3). For the wrapper's own job this repeats the note made below. */
+            PS3_JOBWAIT_NOTE_JOB(0, ctx->resident_ovl, 0);
+            return 0;
+        }
         const int32_t img = ctx->image_id;
+        const int who = PS3_JOBWAIT_WHO_ON();      /* PS3_MAIN_JOBWAIT_WHO (ps3_jobwait.h): which job this SPU thread runs */
+        const int who_ovl = ctx->resident_ovl;
+        const uint64_t who_q0 = who ? jr_qpc() : 0;
+        if (who) PS3_JOBWAIT_NOTE_JOB(0, who_ovl, 0);
         jr_call_job(ctx, s_ret_pc);
+        if (who) PS3_JOBWAIT_NOTE_JOB(1, who_ovl, jr_ns(jr_qpc() - who_q0));
         spurs_pm_native_after_job(ctx, img);
         spurs_pm_native_leave();
         return 1;
@@ -582,9 +592,11 @@ int spu_jobrec_job_call(spu_context* ctx)
     if (rec) { r0 = jr_qpc(); jr_rec_begin(t, ctx); r1 = jr_qpc(); }
     const uint64_t q0 = jr_qpc();
     if (nat) spurs_native_note_job_begin(ctx, ovl, ctx->ls, jr_ns(q0));
+    PS3_JOBWAIT_NOTE_JOB(0, ovl, 0);               /* PS3_MAIN_JOBWAIT_WHO (ps3_jobwait.h) */
     jr_call_job(ctx, s_ret_pc);
     const uint64_t q1 = jr_qpc();
     const uint64_t ns = jr_ns(q1 - q0);
+    PS3_JOBWAIT_NOTE_JOB(1, ovl, ns);
     if (nat) spurs_native_note_job_end(ctx, ovl, jr_ns(q1));
     if (PS3_FT_ON() && ns >= ps3_ft_min_ns())   /* PS3_FTRACE + PS3_JOBSTAT: the job timeline */
         ps3_ft_span(PS3_FT_SPU_JOB, ctx->spu_id, (uint32_t)ovl, pc, jr_ns(q0), jr_ns(q1));
@@ -610,6 +622,7 @@ int spu_jobrec_job_call(spu_context* ctx)
 void spu_jobrec_unwound(spu_context* ctx)
 {
     spurs_pm_native_leave();   /* a halt / restart unwound the native driver's host frames */
+    PS3_JOBWAIT_NOTE_JOB(2, 0, 0);   /* PS3_MAIN_JOBWAIT_WHO: no job runs on this thread any more */
     jr_tls* t = t_jr;
     if (t && t->pm && t->ctx == ctx) jr_pm_unwound(t);   /* a policy-module window cut short */
     if (t && t->active && t->ctx == ctx) {
@@ -1004,7 +1017,7 @@ static const jr_field s_end_fields[] = {
 /* ------------------------------------------------------------------------- */
 extern uint8_t* vm_base;
 static SRWLOCK s_guest_lock = SRWLOCK_INIT;
-#define JR_DEAD_MAX 16
+#define JR_DEAD_MAX 1024   /* (edge-gpu) the GPU skinning test declares up to eight ranges a segment, dozens of segments a job */
 static SPU_THREAD_LOCAL struct { uint32_t lo, hi; } t_dead[JR_DEAD_MAX];
 static SPU_THREAD_LOCAL unsigned t_dead_n;
 static SPU_THREAD_LOCAL struct { uint32_t ea, size; } t_primed[4096];
@@ -1015,7 +1028,12 @@ static SPU_THREAD_LOCAL unsigned t_chunks_n;
 
 void spu_native_dead_ls(uint32_t lo, uint32_t hi)
 {
-    if (!(g_spu_jobrec_mode & SPU_JOBREC_REPLAY) || t_dead_n >= JR_DEAD_MAX || hi <= lo) return;
+    if (!(g_spu_jobrec_mode & SPU_JOBREC_REPLAY) || hi <= lo) return;
+    if (t_dead_n >= JR_DEAD_MAX) {   /* a range not declared: the end compare reports it */
+        static int s_warned;
+        if (!__atomic_exchange_n(&s_warned, 1, __ATOMIC_RELAXED)) fprintf(stderr, "[jobrec] more than %d dead local-store ranges in a job\n", JR_DEAD_MAX);
+        return;
+    }
     t_dead[t_dead_n].lo = lo & ~15u; t_dead[t_dead_n].hi = (hi + 15u) & ~15u; t_dead_n++;
 }
 
@@ -1059,7 +1077,27 @@ static __attribute__((noinline, cold)) int spu_native_ea_leaf_init(void)
     return on;
 }
 
+static __attribute__((noinline)) int spu_native_ea_ok_slow(uint32_t ea, uint32_t size);
+
+/* The answer the leaf above already gave in the game, in a function with no call but a tail call: the range is inside
+ * the mapped 4 GB above the first 64 KB, the recorder is off, the leaf is switched on (decided by an earlier call),
+ * and both ends' 64 KB pages are marked committed. This returns 1 only where spu_native_ea_ok_slow (the previous body
+ * of this function, unchanged) returns 1 for the same arguments; every other case, including the first call, runs
+ * that body. It needs no stack frame, which the previous body did (its first-call initialisation is a call). */
 int spu_native_ea_ok(uint32_t ea, uint32_t size)
+{
+    if (__builtin_expect(g_spu_jobrec_mode == 0, 1) && size && ea >= 0x10000u && (uint64_t)ea + size <= 0xFFFFFFFFull &&
+        __builtin_expect(__atomic_load_n(&s_native_ea_leaf, __ATOMIC_RELAXED) > 0, 1) && vm_base) {
+        extern uint8_t g_vm_page_bitmap[65536 / 8];
+        const uint32_t p0 = ea >> 16, p1 = (ea + size - 1) >> 16;
+        if (((__atomic_load_n(&g_vm_page_bitmap[p0 >> 3], __ATOMIC_ACQUIRE) >> (p0 & 7)) & 1) &&
+            (p0 == p1 || ((__atomic_load_n(&g_vm_page_bitmap[p1 >> 3], __ATOMIC_ACQUIRE) >> (p1 & 7)) & 1)))
+            return 1;
+    }
+    return spu_native_ea_ok_slow(ea, size);
+}
+
+static int spu_native_ea_ok_slow(uint32_t ea, uint32_t size)
 {
     if (ea < 0x10000u || (uint64_t)ea + size > 0xFFFFFFFFull) return 0;
     if (__builtin_expect(g_spu_jobrec_mode == 0, 1) && size) {

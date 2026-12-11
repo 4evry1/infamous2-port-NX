@@ -3,6 +3,10 @@
 # A native that declines a call (an input it does not model) lets the lifted function run instead.
 #
 # image 204 (jobmod_3af9ed8fe0d4_e14ff0): the render-list builder, main 0x12C60 (natives/spu/job204_native.c).
+# PS3RECOMP_NATIVE_J204=0 in env.txt turns it off, =2 is a check run; PS3_NATIVE_J204_FAST=<mask> (default 3: bit 0 speculative float
+# routines, bit 1 prefetch of the next items' records, 0 = the hz-0.135 forms) only changes the time. It takes types 0 and 2 and declines the
+# rest: types 1, 3 and 4 (the fragment-program microcode builders and the instancing pass), the fragment-program upload cluster, stale material
+# reads, and slot 12 without 7C58's save of r112 (codex-work/2026-11-27/job204/RESULT.md has the decline breakdown).
 jobmod_3af9ed8fe0d4_e14ff0 0x12C60
 #
 # image 223 (jobmod_d0d15ec83992_ea2a0): Edge Geometry (natives/spu/edge223_native.c; on aarch64 its x86 intrinsics
@@ -11,7 +15,12 @@ jobmod_3af9ed8fe0d4_e14ff0 0x12C60
 #   vertex compression 0x99E8 (continues at 0x98B0), index decompression 0xC7B8.
 # On the Switch the compression chunk was 1.6% of all busy CPU lifted. The index kernel stays off unless
 # PS3_NATIVE_EDGE_IDX=1 (2 = a check run that compares it with the lifted code on every call).
-jobmod_d0d15ec83992_ea2a0 0xD0A8 0xA3C8 0xA798 0x4448 0x99E8:0x98B0 0xC7B8
+# 0x5740 is the job's per-segment driver, a generated native of the lifted statements with the small helpers it calls pasted in (natives/spu/edge223_rest/,
+# included by edge223_native.c; README.md there). PS3_NATIVE_EDGE_REST=0 in env.txt turns it off (2: it runs lifted, a function with channel access has no check run).
+# 0x4DF8 is the per-segment prefetch (a DMA of the segment's stream header, its decoding by the bit reader 0xE530 / 0x4030): the same generator, bit 1 of PS3_NATIVE_EDGE_REST_FN.
+# 0x9780 (the vertex output's jump on the format), 0x9950 (its float3 loop, continues at 0x98B0) and 0x41F8 (blend shapes) are the
+# GPU skinning's (PS3RECOMP_EDGE_GPUSKIN=1, natives/spu/edge223_gpu.h; codex-work/2026-12-05/edge-gpu): registered only when it is on.
+jobmod_d0d15ec83992_ea2a0 0xD0A8 0xA3C8 0xA798 0x4448 0x99E8:0x98B0 0xC7B8 0x5740 0x4DF8 0x9780 0x9950:0x98B0 0x41F8
 #
 # image 210 (jobmod_867e5d2348b3_e2898): the culling-tree walk, worker 0x4358 (switch/natives/job210_native.c,
 # from ThiagoFraga761/infamous2-pc jobbc11_native.c, MIT; NEON float layer).
@@ -38,8 +47,13 @@ jobmod_867e48f161e0_e10e8 0x4030
 jobmod_87926738de5c_e4640 0x45F8 0x40E8 0x54E8 0x5118 0x6EB8 0x7860 0x67A8
 #
 # image 216 (jobmod_9cb47b0cc0eb_e60c0): the BSP polygon clipper 0x68D8 (natives/spu/job216_bsp_native.c; it undoes
-# itself and lets the lifted code run on any input it cannot take). PS3_NATIVE_J220=0 in env.txt turns it off.
-jobmod_9cb47b0cc0eb_e60c0 0x68D8
+# itself and lets the lifted code run on any input it cannot take; a split that meets an exponent-255 operand or an overflow
+# is redone on the exact SPU float forms, so those calls are native too) and 0x4D80, the polygon list's selection sort (N^2/2
+# dot products for the lifted N^3/6). PS3_NATIVE_J220=0 in env.txt turns both off; PS3_NATIVE_J216_K=0 takes what hz-0.135
+# took (no exact retry, no 0x4D80) but is not the old native byte for byte (the pool and layout guards, the register reload
+# and the journal stay on), =2 is a check run against the lifted functions (a [j216] line per difference and
+# a total at exit), PS3_NATIVE_J216_K_FN=<hex mask> (bit 0 the exact retry, bit 1 0x4D80).
+jobmod_9cb47b0cc0eb_e60c0 0x68D8 0x4D80
 #
 # images 212 (jobmod_87c8e5f63136_e2f28) and 210 (above): the start-up clear of the module's data area, the first loop
 # of every job module (switch/natives/job212_native.c; 0x701C and 0x698C, each goes on at its constructors, 0x6F74 and
@@ -54,27 +68,57 @@ jobmod_87c8e5f63136_e2f28 0x701C:0x6F74
 # transform to every joint matrix (the job goes on at 0x5928); 0x13FC0 copies N quadwords (the pose copy: whole 48-byte joints);
 # 0x1A570 unpacks 15-bit smallest-three quaternions (6 bytes each) into the joints their slots name; 0x179C0 is the hierarchy pass
 # (world joints from local joints and parents, one skeleton level; with its software pipeline 0x17F1C / 0x17DB8 and its short loop
-# 0x18320 it was 1.8% of the busy worker samples lifted, run98 village). PS3_NATIVE_J218=0 in
-# env.txt turns all off, =2 is a check run against the lifted code.
-jobmod_ab654d30fd90_efe70 0x16320 0x17280 0x1C510 0x17780 0x18B80 0x5814:0x5928 0x13FC0 0x1A570 0x179C0
+# 0x18320 it was 1.8% of the busy worker samples lifted, run98 village); 0x19A20 and 0x1B5F0 are the keyframe samplers (a bitmap of the
+# frames with a keyframe per track, the two keyframes around the current frame decoded from 15-bit quaternions / from the track's own
+# sign-exponent-mantissa widths and blended; 1.9% of the busy worker samples lifted together, run98 village). They leave r2..r79 untouched where
+# the lifted code leaves its temporaries: switch/natives/job218_test/liveproof/ shows by whole-module liveness that none is read after either returns.
+# PS3_NATIVE_J218=0 in env.txt turns all off, =2 is a check run against the lifted code, PS3_NATIVE_J218_FN=<hex mask> picks functions
+# (bit 9 = 0x19A20, bit 10 = 0x1B5F0; 1FF = the nine kernels of hz-0.134 only).
+jobmod_ab654d30fd90_efe70 0x16320 0x17280 0x1C510 0x17780 0x18B80 0x5814:0x5928 0x13FC0 0x1A570 0x179C0 0x19A20 0x1B5F0
+#
+# image 218 again: the clip sampler, 0x18EC0 (switch/natives/job218_clip_native.c, from SamiEnazi/infamous2-port natives/spu/job218_clip_native.c, MIT; Edge Animation's
+# "evaluate" of one compressed clip at one time into the pose slots and float channels: the whole call, 0x18F08 and the decoders it calls, 0x1A570 0x19A20 0x1C510 0x1B5F0
+# 0x1D4D0 0x1CBB0). Upstream measured job 218 at about 7.5 ms a frame of pool time. It is OFF unless env.txt sets PS3_NATIVE_J218_CLIP=1; =2 is a check run against the
+# lifted function. A call it declines (a flags word, a count or an alignment it does not model) runs lifted, with the leaf natives above.
+jobmod_ab654d30fd90_efe70 0x18EC0
 #
 # image 201 (jobmod_14e77a6441c8_e6ce0): the job's sort, 0x6D28 (switch/natives/job201_native.c, written for this port): a
 # recursive quicksort of 36-byte records by squared distance from a point, the farthest first, with the partition 0x5DF8
 # in it; one native call does the whole sort (it is hooked at its entry, so the lifted code's own recursive calls are
 # offered to it again when it declines). 0.36% of the busy samples lifted (hz-0.52, gameplay idle at a dock), nearly all
 # of it in the partition. PS3_NATIVE_J201=0 in env.txt turns it off, =2 is a check run against the lifted code.
-jobmod_14e77a6441c8_e6ce0 0x6D28
+# The same image's effect-item loop: 0x7840 is the body of the loop over the job's 32-byte items (0x7830 its control block), a pipeline of 34
+# lifted blocks joined by tail jumps (time test and half-float decode, 0x58C0 with the job's random number generator, the type switch through
+# the jump table at LS 0x8C1C, the common tail 0x7FC8..0x8248); 76% of this module's remaining lifted samples (console runs 104 + 105). The
+# native (switch/natives/job201_native.c + job201_k_item.inc, generated by switch/natives/job201_tools/gen201.py) does one item per call:
+# `0x7840:0x7830` = hook at the head of 0x7840, the lifted code goes on at 0x7830 after it. 0x7830 itself is hooked for the check run only: the
+# native registers 0x7830 only when PS3_NATIVE_J201_K=2 (else the hook finds nothing); a failed registration turns the item native off. An existing
+# lift gets both hooks from switch/natives/job201_tools/patch_hook201.py (lift_post.py), which refuses a lift whose text is not the one the native was generated from.
+# PS3_NATIVE_J201_K=0 in env.txt turns it off, =2 is a check run against the lifted item.
+jobmod_14e77a6441c8_e6ce0 0x6D28 0x7840:0x7830 0x7830
 #
 # image 217 (jobmod_a8878f357356_e58a0, the job that runs only when enemies are on screen): its random number generator, 0x9A78
 # (switch/natives/job217_native.c, written for this port): a shuffled-table LCG, 54 call sites, 8.6% of the module's busy samples
 # in the village fight (run 94). The first call of a job (the table fill) takes 40 dependent multiply-adds and 32 read-modify-write
 # quads lifted; the native does the same in closed form. PS3_NATIVE_J217=0 in env.txt turns it off, =2 is a check run.
-jobmod_a8878f357356_e58a0 0x9A78
+# The same image's enemy kernels, 0x46D0 and 0x6740 (also switch/natives/job217_native.c; its generated .inc files come from switch/natives/enemy/gen217k.py):
+# the second and third stage of 0x84E0's per-element loop (0x5E58, 0x6740, 0x46D0 on each 112-byte element), 2.39% and 0.82% (with 0x4078 inside,
+# 0.58%) of the busy worker samples in the village fights (runs 91-94, 105), generated as register-promoted natives of the lifted statements with
+# the shuffle controls folded into lane shuffles and the sign of float zeros flushed only where it can be seen. PS3_NATIVE_J217_K=0 in env.txt
+# turns both off, =2 is a check run against the lifted functions, PS3_NATIVE_J217_K_FN=<hex mask> chooses them (1 0x46D0, 2 0x6740, 4 0x5E58).
+# 0x5E58, the first stage (0.9% of the busy worker samples in the run-105 fight, with 0x4150 and 0x9638 inlined in it), is the third kernel of the same kind.
+jobmod_a8878f357356_e58a0 0x9A78 0x46D0 0x6740 0x5E58
 #
 # images 213 (jobmod_8fd02a060da4_ef430) and 220 (jobmod_cbb4b5c85d75_e59f8), the collision-query library compiled twice: the culling loop of the tree walk
 # (0x103B8 / 0x6C64) is fast-forwarded by switch/natives/job213_220_native.c. Its hook is the loop head's label INSIDE the walk (0x105B8 / 0x6DA0), so it is not
 # a function start and no line of this file names it: switch/scripts/lift_post.py -> switch/natives/enemy/patch_cull.py puts it (and the check twin) in.
 # PS3_NATIVE_J213=0 / PS3_NATIVE_J220=0 in env.txt turn each module's off, =2 is a check run against the lifted loop.
+# The same two modules' ray-query function, 0x7470 (220) / 0x10C88 (213) (1.16% of the busy worker samples in console run 105; the tree walk's per-shape query: DMA of the
+# shape data, float tests, a sort with a game comparison callback): the same lifted statements with its eight leaf callees inlined (no call bracket), a few shuffle controls
+# folded, in switch/natives/job213_220_native.c (generated by switch/natives/enemy/gen220k.py into job220_k_7470.inc / job213_k_10C88.inc). Called once a job; the DMA wrapper,
+# the leaf test 0x5EE0 and the sort stay lifted calls. PS3_NATIVE_J220_K=0 in env.txt turns it off, =2 is a check run, PS3_NATIVE_J220_K_FN=<hex mask> (1 = 220, 2 = 213).
+jobmod_cbb4b5c85d75_e59f8 0x7470
+jobmod_8fd02a060da4_ef430 0x10C88
 #
 # The audio SPURS group's relocatable modules are hooked by text, not by this file (the lifter's hook is at a function start of
 # the unmerged lift; the reverb loop sits inside a merged body): switch/scripts/lift_post.py -> switch/natives/audio/
@@ -87,3 +131,28 @@ jobmod_a8878f357356_e58a0 0x9A78
 # function 0x2320 (aud_tabmul_native.c). PS3_NATIVE_AUD=0 in env.txt turns all six off,
 # =2 is a check run against the lifted code, PS3_NATIVE_AUD_<FDN|BQ|FLT4|GAIN|ALLPASS|TABMUL> sets one native's mode. Each prints a start-up
 # line, a first-native-run line and a stats line every 10 s on stderr ([aud-fdn] [aud-bq] [aud-flt4] [aud-gain] [aud-allpass] [aud-tabmul]).
+# relocmod_008f7300 (image 314), the decoder's codebook path, whole functions hooked at their heads (2026-11-27, aud-dec2): 0x1068 (the Huffman bit-stream
+# decoder), 0xEF0 (one vector's dequantiser), 0x1B78 and 0x1888 (the drivers: stack frame, 0x1068, then per symbol 0xEF0 and the add loop, inlined) in
+# aud_bits_native.c (PS3_NATIVE_AUD_BITS = the four, PS3_NATIVE_AUD_<BIT1068|BITEF0|BIT1B78|BIT1888> one; log tag [aud-bits]) and 0x4398 (float -> 16-bit samples
+# with the window overlap) in aud_out_native.c (PS3_NATIVE_AUD_OUT4398, [aud-out], straight-line part generated by gen_out.py); =2 is a check run, a few hundred bytes
+# of the store compared, not the whole 256 KB.
+# relocmod_008ff380 (image 315), the codebook builder, hooked at chunk heads (2026-12-07, audio2): the tree walk (chunks 0xC24 / 0xBD0) and the marker loop
+# (0xDF8 / 0xDD4) in aud_cbook_native.c. OFF by default (host-proven only): PS3_NATIVE_AUD_CBOOK=1 turns it on, =2 is a check run (the whole 256 KB store compared);
+# log tag [aud-cbook]. Proof: switch/natives/audio/test/run_test_cbook.sh (replay, mutants) and run_proof_cbook.sh (chunklanes.py).
+#
+# image 1 (spu_0000_at_007FA100, the SPURS task edgezlib_inflate_task.cpp): edgeZlibInflateRawData, 0x3D80 (switch/natives/edgezlib_native.c,
+# written for this port; portlibs zlib). r3 = output LS address, r4 = output size, r5 = input LS address, r6 = input size: a whole-buffer raw
+# inflate in local store, called for every queue element whose compressed and uncompressed sizes are both <= 64 KiB (all 64224 compressed
+# PSARC blocks of the game's archives). The native takes only a complete deflate stream that ends exactly at the output size; anything else
+# (corrupt data, short or long output, odd buffers) runs lifted. The streaming path for bigger elements (0x3740) is not hooked.
+# 5.1% of the SPU workers' busy time in console run 104, 4.4% of it in inflate_fast (0x8300). PS3_NATIVE_EDGEZLIB=0 in env.txt turns it off,
+# =2 is a check run against the lifted function.
+spu_0000_at_007FA100 0x3D80
+#
+# image 2 (spu_0001_at_008BCE00, the RADG5 SPU thread group = RAD Bink's video decoder, ps3_retail/bink.spu.elf): the frame decode, 0xB490
+# (switch/natives/bink_spu_native.c over engine/libs/video/bink_native.c = libavcodec's Bink decoder; written for this port). Called once per
+# video frame from the job entry (call site 0xA94) with r3 = the BINKFRAMEBUFFERS descriptor, the HBINK copy in r81; it reads the packet and
+# the previous picture from main memory and writes the new picture, returning the coded-block percentage in r3. The native takes a frame
+# only when its inputs are a movie it can follow (declines otherwise, per call); PS3_NATIVE_BINK=0 in env.txt turns it off, =2 is a check run
+# against the lifted function. The lift must be re-run for this entry (--only spu), the hook is at a function start of the existing lift.
+spu_0001_at_008BCE00 0xB490

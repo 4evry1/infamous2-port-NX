@@ -51,6 +51,29 @@
  *       memory so the engine's own translations of those shaders do not go to
  *       the disk either. A recipe not used for 32 runs is dropped.
  *       PS3RECOMP_VK_PIPE_RECIPES=0: neither recorded nor read.
+ *       (pipe-persist, 2026-11-27) Console runs 110-112 built 50-110 pipelines
+ *       per run at play although the recipe file already held them (1,239 ->
+ *       1,241 recipes over three runs, the run counter rising every run: the
+ *       file IS written). A recipe's prewarmed pipeline went to ONE engine
+ *       pipeline object, the first draw that asked; every other object that
+ *       names the same recipe (the engine's key and a recipe are not the same
+ *       identity: the key has inputs the Vulkan pipeline does not read) built
+ *       its own on a worker while its draws were skipped. Now the prewarm's
+ *       pipeline is SHARED: the recipe's entry keeps it, every pipeline object
+ *       that names the recipe borrows it (vk_pw_take: refs; vk_eng_pipe.pw_bor
+ *       marks the borrowed slots), and vk_eng_pipeline_release gives it back
+ *       (vk_pw_unborrow) instead of destroying it. The entry destroys it at
+ *       vk_pa_stop, or when the last borrower goes after that.
+ *       PS3RECOMP_VK_PIPE_SHARE=0: the old one-taker rule (the taker owns it).
+ *       The recipe file is bounded (PS3RECOMP_VK_PIPE_RECIPES_MAX, default
+ *       8192, 256..65536: the newest are kept, in the file and in memory up to
+ *       twice that), every record is range-checked when it is read, the header
+ *       is hashed as well as the records, and it is written through
+ *       pipelines.rcp.new and a rename (a leftover .new is adopted when it is
+ *       the newer whole file, else removed). New recipes are written within
+ *       VK_PW_SAVE_MAX_AGE_NS of the first one, not only after a quiet burst:
+ *       the game is usually ended by HOME, which runs no exit code. The
+ *       "recipes:" stats line tells what happened (new, known, shared, saved).
  *   PS3RECOMP_VK_PIPE_THREADS=<n>  workers (default: logical CPUs / 4, 1..4).
  *
  * Same pipelines either way: a worker, the prewarm and the draw thread build
@@ -119,6 +142,7 @@ typedef struct vk_pa_commit { struct vk_pa_commit* next; vk_sc_key key; u32 n; u
 static struct {
     int  cfg;                       /* switches read                                  */
     int  mode, xlate, prewarm, recipes;
+    int  share;                     /* PS3RECOMP_VK_PIPE_SHARE: prewarm pipelines are shared by every user of a recipe */
     u32  nthreads;
     u64  wait_ns;                   /* PS3RECOMP_VK_PIPE_WAIT_US                      */
     int  skipw;                     /* PS3RECOMP_VK_PIPE_SKIP_STENCIL                 */
@@ -139,7 +163,12 @@ static struct {
     vk_pa_commit* commits;
     /* stats: backend thread (plain) */
     unsigned long long wait_n, wait_ns_sum, wait_worst, skip_n, inline_n, pw_hit;
+    unsigned long long pw_share, pw_orphan;           /* prewarm pipelines a second user borrowed; handed back with no entry */
+    unsigned long long pw_miss[5];                    /* draw calls the prewarm could not answer: no prewarm, no keys, not a recipe yet, claimed while it ran, used up or failed */
     unsigned long long tex_last_ns, tex_frame_worst;
+    /* recipes noted by the builds of this run (any thread, atomic): new ones, ones the file already had, ones refused
+     * at the memory bound; records the file had that failed their range check */
+    unsigned long long rec_new, rec_known, rec_drop, rec_bad;
     /* stats: workers (atomic) */
     unsigned long long bg_pipes, bg_pipe_ns, bg_pipe_worst, bg_xl, bg_xl_ns;
     volatile u32 bg_pc_new;         /* worker pipelines the driver had to build (> 1 ms) */
@@ -150,6 +179,9 @@ static struct {
 #define VK_PW_VERSION   1u
 #define VK_PW_HEADER    48u
 #define VK_PW_KEEP_RUNS 32u
+#define VK_PW_MAX_RECIPES 8192u                 /* the file's and memory's bound (x2 in memory); PS3RECOMP_VK_PIPE_RECIPES_MAX */
+#define VK_PW_SAVE_MAX_AGE_NS 15000000000ull    /* a new recipe waits at most this long for its write */
+#define VK_PW_RETRY_NS  30000000000ull          /* after a failed write: not before this */
 typedef struct {
     vk_sc_key vs, fs;               /* the .spv files of the two modules (fs_neg's for neg) */
     rsx_be_render_state rs;
@@ -160,7 +192,8 @@ typedef struct {
 /* a recipe the prewarm builds: 0 queued, 1 being built, 2 ready, 3 failed or
  * its shaders are gone, 4 claimed by a draw (built there), 5 taken by a draw */
 enum { VK_PW_QUEUED = 0, VK_PW_BUILDING, VK_PW_READY, VK_PW_FAILED, VK_PW_CLAIMED, VK_PW_TAKEN };
-typedef struct { u64 h; VkPipeline pipe; volatile int st; u32 rec; } vk_pw_ent;
+/* refs: the engine pipeline objects that borrow `pipe` (PS3RECOMP_VK_PIPE_SHARE; backend thread, atomic for the stop) */
+typedef struct { u64 h; VkPipeline pipe; volatile int st; u32 rec; volatile u32 refs; } vk_pw_ent;
 typedef struct { vk_sc_key k; VkShaderModule m; u32* w; u32 n; volatile int st; } vk_pw_mod;  /* st 0 empty..3 */
 typedef struct { u64 h; u32 idx; u32 pad; } vk_pw_slot;     /* idx: rec index + 1, 0 = empty */
 
@@ -171,6 +204,13 @@ static struct {
     vk_pw_slot* set; u32 setcap, setn;                     /* recipe hash -> rec index + 1 */
     int        dirty;
     u64        last_new;
+    u32        cap;                 /* recipes kept in the file (0: VK_PW_MAX_RECIPES)  */
+    u32        fresh;               /* new recipes since the last good write           */
+    u64        first_unsaved;       /* when the first of them was noted                */
+    u64        not_before;          /* no write before this (after a failed one)       */
+    u32        file_n, file_bad;    /* records the file had; those that failed their check */
+    unsigned long long saves, save_fail, save_bytes, save_ns;
+    int        stopped;             /* vk_pa_stop ran: a borrowed pipeline dies with its last borrower */
     /* the prewarm (built at start, never resized) */
     vk_pw_ent* map; u32 mapcap;
     u32*       order; u32 npw;      /* map entries in build order                     */
@@ -183,6 +223,7 @@ static struct {
 } s_pw;
 
 static u64 vk_pw_mix(u64 h, const void* d, size_t n) { return vk_fnv1a64(d, n, h); }
+static u32 vk_pw_cap(void) { return s_pw.cap ? s_pw.cap : VK_PW_MAX_RECIPES; }
 
 /* What else decides how a recipe builds: features, switches, formats. */
 static u64 vk_pw_ctx(void)
@@ -256,7 +297,12 @@ static void vk_pw_add_locked(const vk_pw_rec* r, u64 h, int fresh)
     u32* slot = vk_pw_set_slot(h);
     if (*slot) {
         vk_pw_rec* o = &s_pw.rec[*slot - 1u];
+        if (fresh) __atomic_add_fetch(&s_pa.rec_known, 1ull, __ATOMIC_RELAXED);   /* a build the file already had a recipe for */
         if (fresh && o->last_run != s_pw.run) { o->last_run = s_pw.run; s_pw.dirty = 1; }
+        return;
+    }
+    if (fresh && s_pw.nrec >= 2u * vk_pw_cap()) {         /* the memory bound: what is already kept is enough */
+        __atomic_add_fetch(&s_pa.rec_drop, 1ull, __ATOMIC_RELAXED);
         return;
     }
     if (s_pw.nrec == s_pw.caprec) {
@@ -270,6 +316,8 @@ static void vk_pw_add_locked(const vk_pw_rec* r, u64 h, int fresh)
         s_pw.rec[s_pw.nrec].last_run = s_pw.run;
         s_pw.dirty = 1;
         s_pw.last_new = ps3_ft_now();
+        if (!s_pw.fresh++) s_pw.first_unsaved = s_pw.last_new;
+        __atomic_add_fetch(&s_pa.rec_new, 1ull, __ATOMIC_RELAXED);
     }
     *slot = ++s_pw.nrec;
     s_pw.setn++;
@@ -287,45 +335,151 @@ static void vk_pw_note(const vk_eng_pipe* P, u32 t, u32 k, int neg)
 }
 
 static int vk_pw_path(char* out, size_t cap) { return vk_sc_join(out, cap, s_sc.dir, "pipelines.rcp"); }
+/* where a write is made whole before it replaces the file (one writer at a time: the name is fixed) */
+static int vk_pw_path_new(char* out, size_t cap)
+{
+    if (vk_pw_path(out, cap) != 0 || strlen(out) + 5u > cap) return -1;
+    strcat(out, ".new");
+    return 0;
+}
 
-/* pipelines.rcp: VK_PW_MAGIC, u32 version, record size, render-state size,
- * count, run, 0, u64 hash of the records, u64 0 -- then the records. */
+/* A record the build can use: every field in the range vk_eng_variant_build takes, both shaders named. (last_run is
+ * not checked: a value from the future ages out at the next write, as it always did.) */
+static int vk_pw_rec_ok(const vk_pw_rec* r)
+{
+    return r->topo < VK_ENG_TOPOLOGIES && r->vk_idx <= 3u && r->neg <= 1u && r->sblend <= 3u &&
+           r->nslots <= VK_GUEST_ATTRS && r->rt_count >= 1u && r->rt_count <= RSX_BE_MAX_COLOR_TARGETS &&
+           r->stride >= 1u && r->stride <= 65536u && (r->vs.a || r->vs.b) && (r->fs.a || r->fs.b);
+}
+
+/* Which of n records (laid out as vk_pw_rec, `base`) to keep when `cap` is all that fits: the most recently used
+ * (age = run - last_run), the earlier of two equal ages. old_out: records of VK_PW_KEEP_RUNS runs ago or more are
+ * not kept at all (the write); else they are the oldest of the lot (the read, where they only age). keep[i] = 0 / 1;
+ * returns how many are kept. */
+static u32 vk_pw_pick(const vk_pw_rec* base, u32 n, u32 run, u32 cap, int old_out, u8* keep)
+{
+    enum { VK_PW_AGES = VK_PW_KEEP_RUNS + 2 };               /* ages 0..32; the rest in the last bucket */
+    u32 hist[VK_PW_AGES] = { 0 }, total = 0;
+    for (u32 i = 0; i < n; i++) {
+        const u32 age = run - base[i].last_run;
+        const u32 b = age < VK_PW_AGES - 1u ? age : VK_PW_AGES - 1u;
+        if (old_out && age >= VK_PW_KEEP_RUNS) continue;
+        hist[b]++; total++;
+    }
+    u32 limit = VK_PW_AGES;                                  /* buckets 0..limit-1 are kept whole */
+    u32 spare = 0;                                           /* of bucket `limit`, the first this many */
+    if (total > cap) {
+        u32 sum = 0;
+        for (limit = 0; limit < VK_PW_AGES && sum + hist[limit] <= cap; limit++) sum += hist[limit];
+        spare = cap - sum;                                   /* limit < VK_PW_AGES here: sum + hist[limit] > cap */
+    }
+    u32 kept = 0;
+    for (u32 i = 0; i < n; i++) {
+        const u32 age = run - base[i].last_run;
+        const u32 b = age < VK_PW_AGES - 1u ? age : VK_PW_AGES - 1u;
+        int k = !(old_out && age >= VK_PW_KEEP_RUNS) && (b < limit || (b == limit && spare && spare--));
+        keep[i] = (u8)k;
+        kept += (u32)k;
+    }
+    return kept;
+}
+
+/* pipelines.rcp: VK_PW_MAGIC, u32 version, record size, render-state size, count, run, 0, u64 hash of the
+ * records, u64 hash of these first 40 bytes (0 in a file written before it existed) -- then the records. */
+static const char* vk_pw_check(const u8* f, size_t size, u32* run, u32* n)
+{
+    *run = *n = 0;
+    if (!f) return "none yet";
+    if (size < VK_PW_HEADER || memcmp(f, VK_PW_MAGIC, 8) != 0) return "not a recipe file";
+    const u32 ver = vk_sc_le32(f + 8), rsz = vk_sc_le32(f + 12), ssz = vk_sc_le32(f + 16);
+    *n = vk_sc_le32(f + 20); *run = vk_sc_le32(f + 24);
+    if (ver != VK_PW_VERSION || rsz != (u32)sizeof(vk_pw_rec) || ssz != (u32)sizeof(rsx_be_render_state))
+        return "another version";
+    u64 h, hh;
+    memcpy(&h, f + 32, sizeof h); memcpy(&hh, f + 40, sizeof hh);
+    if ((u64)(size - VK_PW_HEADER) != (u64)*n * sizeof(vk_pw_rec) ||
+        vk_sc_blob_hash(f + VK_PW_HEADER, size - VK_PW_HEADER) != h ||
+        (hh && vk_sc_blob_hash(f, 40u) != hh))
+        return "damaged";
+    return NULL;
+}
+
+/* The recipes of the file (or of the whole <file>.new a killed write left: the newer one wins), up to the bound. */
 static void vk_pw_load(void)
 {
-    char path[VK_SC_PATH];
-    size_t size = 0;
+    char path[VK_SC_PATH], np[VK_SC_PATH];
     s_pw.run = 1;
-    if (vk_pw_path(path, sizeof path) != 0) return;
+    if (vk_pw_path(path, sizeof path) != 0 || vk_pw_path_new(np, sizeof np) != 0) return;
+    size_t size = 0, nsize = 0;
     u8* f = vk_sc_read_all(path, &size);
-    const char* why = NULL;
-    if (!f) why = "none yet";
-    else if (size < VK_PW_HEADER || memcmp(f, VK_PW_MAGIC, 8) != 0) why = "not a recipe file";
-    else {
-        const u32 ver = vk_sc_le32(f + 8), rsz = vk_sc_le32(f + 12), ssz = vk_sc_le32(f + 16);
-        const u32 n = vk_sc_le32(f + 20), run = vk_sc_le32(f + 24);
-        u64 h; memcpy(&h, f + 32, sizeof h);
-        if (ver != VK_PW_VERSION || rsz != (u32)sizeof(vk_pw_rec) || ssz != (u32)sizeof(rsx_be_render_state))
-            why = "another version";
-        else if ((size - VK_PW_HEADER) != (size_t)n * sizeof(vk_pw_rec) ||
-                 vk_sc_blob_hash(f + VK_PW_HEADER, size - VK_PW_HEADER) != h)
-            why = "damaged";
-        else {
-            s_pw.run = run + 1u;
+    u8* nf = vk_sc_read_all(np, &nsize);
+    u32 run = 0, n = 0, nrun = 0, nn = 0;
+    const char* why = vk_pw_check(f, size, &run, &n);
+    const char* nwhy = nf ? vk_pw_check(nf, nsize, &nrun, &nn) : "none";
+    const u8* use = why ? NULL : f;
+    int adopt = 0;
+    if (!nwhy && (!use || nrun > run)) { use = nf; run = nrun; n = nn; adopt = 1; why = NULL; }
+    u32 taken = 0, bad = 0;
+    if (use) {
+        s_pw.run = run + 1u;
+        s_pw.file_n = n;
+        const vk_pw_rec* recs = (const vk_pw_rec*)(const void*)(use + VK_PW_HEADER);
+        u8* keep = n ? (u8*)malloc(n) : NULL;
+        if (keep || !n) {
+            if (n) vk_pw_pick(recs, n, run + 1u, vk_pw_cap(), 0, keep);
             vk_pw_lock();
             for (u32 i = 0; i < n; i++) {
+                if (!keep[i]) continue;
                 vk_pw_rec r;
-                memcpy(&r, f + VK_PW_HEADER + (size_t)i * sizeof r, sizeof r);
+                memcpy(&r, use + VK_PW_HEADER + (size_t)i * sizeof r, sizeof r);
+                if (!vk_pw_rec_ok(&r)) { bad++; continue; }
                 vk_pw_add_locked(&r, vk_pw_hash(&r), 0);  /* not used by this run yet */
+                taken++;
             }
             vk_pw_unlock();
         }
+        free(keep);
+        s_pw.file_bad = bad;
+        __atomic_add_fetch(&s_pa.rec_bad, (unsigned long long)bad, __ATOMIC_RELAXED);
     }
     free(f);
+    free(nf);
+    if (adopt) { if (rename(np, path) != 0) remove(np); }     /* the newer whole .new takes the file's place */
+    else remove(np);                                          /* none, damaged or not newer: nothing of it is kept */
     if (why) VK_LOG("pipelines: recipes %s (%s)\n", why, path);
-    else     VK_LOG("pipelines: %u recipes from %s (run %u)\n", s_pw.nrec, path, s_pw.run);
+    else     VK_LOG("pipelines: %u recipes from %s (run %u)%s\n", s_pw.nrec, path, s_pw.run,
+                    adopt ? " [the file of a write that was cut short]" : "");
+    if (!why && (n > taken || bad))
+        VK_LOG("pipelines: the file had %u recipes: %u over the bound of %u, %u refused (a field out of range)\n",
+               n, n - taken - bad, vk_pw_cap(), bad);
 }
 
-/* The recipes used in the last VK_PW_KEEP_RUNS runs, through a temporary file. */
+/* head + body to <path>.new, then a rename over <path>: whole or not there (0 ok). The writer holds
+ * s_pw_save_mx, so the .new is the only leftover a kill can make: vk_pw_load adopts it or removes it. */
+static int vk_pw_write(const char* path, const void* head, size_t nhead, const void* body, size_t nbody)
+{
+    char tmp[VK_SC_PATH];
+    const int r = snprintf(tmp, sizeof tmp, "%s.new", path);
+    if (r < 0 || (size_t)r >= sizeof tmp) return -1;
+    FILE* f = fopen(tmp, "wb");
+    if (!f) return -1;
+    int ok = fwrite(head, 1, nhead, f) == nhead && (!nbody || fwrite(body, 1, nbody, f) == nbody);
+    if (fflush(f) != 0) ok = 0;
+#ifndef _WIN32
+    if (ok) (void)fsync(fileno(f));                     /* best effort: the bytes before the name */
+#endif
+    if (fclose(f) != 0) ok = 0;
+#ifdef _WIN32
+    if (ok && MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) return 0;
+#else
+    if (ok && rename(tmp, path) == 0) return 0;
+#endif
+    remove(tmp);
+    return -1;
+}
+
+/* The recipes used in the last VK_PW_KEEP_RUNS runs (the newest vk_pw_cap() of them), through pipelines.rcp.new. A
+ * write that fails leaves the file as it was and the recipes marked unsaved: tried again, not before VK_PW_RETRY_NS. */
 static void vk_pw_save(void)
 {
     if (!s_pa.recipes || !s_sc.on || !s_pw.dirty) return;
@@ -334,18 +488,28 @@ static void vk_pw_save(void)
 #else
     pthread_mutex_lock(&s_pw_save_mx);
 #endif
+    u8* buf = NULL;
+    u32 n = 0, fresh = 0, run = 0;
+    u64 first = 0;
+    int have = 0;
     vk_pw_lock();
-    u8* buf = s_pw.dirty && s_pw.nrec ? (u8*)malloc((size_t)s_pw.nrec * sizeof(vk_pw_rec)) : NULL;
-    u32 n = 0;
-    if (buf) {
-        for (u32 i = 0; i < s_pw.nrec; i++)
-            if (s_pw.run - s_pw.rec[i].last_run < VK_PW_KEEP_RUNS)
-                memcpy(buf + (size_t)n++ * sizeof(vk_pw_rec), &s_pw.rec[i], sizeof(vk_pw_rec));
-        s_pw.dirty = 0;
+    if (s_pw.dirty && s_pw.nrec) {
+        buf = (u8*)malloc((size_t)s_pw.nrec * sizeof(vk_pw_rec));
+        u8* keep = buf ? (u8*)malloc(s_pw.nrec) : NULL;
+        if (keep) {
+            vk_pw_pick(s_pw.rec, s_pw.nrec, s_pw.run, vk_pw_cap(), 1, keep);
+            for (u32 i = 0; i < s_pw.nrec; i++)
+                if (keep[i]) memcpy(buf + (size_t)n++ * sizeof(vk_pw_rec), &s_pw.rec[i], sizeof(vk_pw_rec));
+            s_pw.dirty = 0;
+            fresh = s_pw.fresh; first = s_pw.first_unsaved;
+            s_pw.fresh = 0; s_pw.first_unsaved = 0;
+            have = 1;
+        }
+        free(keep);
     }
-    const u32 run = s_pw.run;
+    run = s_pw.run;
     vk_pw_unlock();
-    if (buf) {
+    if (have) {
         u8 head[VK_PW_HEADER];
         memset(head, 0, sizeof head);
         memcpy(head, VK_PW_MAGIC, 8);
@@ -353,14 +517,30 @@ static void vk_pw_save(void)
         memcpy(head + 8, hv, sizeof hv);
         const u64 h = vk_sc_blob_hash(buf, (size_t)n * sizeof(vk_pw_rec));
         memcpy(head + 32, &h, sizeof h);
+        const u64 hh = vk_sc_blob_hash(head, 40u);
+        memcpy(head + 40, &hh, sizeof hh);
         char path[VK_SC_PATH];
-        if (vk_pw_path(path, sizeof path) != 0 ||
-            vk_sc_write_file(path, head, sizeof head, buf, (size_t)n * sizeof(vk_pw_rec)) != 0) {
+        const u64 t0 = ps3_ft_now();
+        const int failed = vk_pw_path(path, sizeof path) != 0 ||
+                           vk_pw_write(path, head, sizeof head, buf, (size_t)n * sizeof(vk_pw_rec)) != 0;
+        const u64 t1 = ps3_ft_now();
+        if (!failed) {
+            __atomic_add_fetch(&s_pw.saves, 1ull, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&s_pw.save_bytes, (unsigned long long)(sizeof head + (size_t)n * sizeof(vk_pw_rec)), __ATOMIC_RELAXED);
+            __atomic_add_fetch(&s_pw.save_ns, t1 - t0, __ATOMIC_RELAXED);
+        } else {
+            vk_pw_lock();                               /* still to be written: not lost with the failed attempt */
+            s_pw.dirty = 1;
+            s_pw.fresh += fresh;
+            if (!s_pw.first_unsaved || (first && first < s_pw.first_unsaved)) s_pw.first_unsaved = first ? first : t1;
+            s_pw.not_before = t1 + VK_PW_RETRY_NS;
+            vk_pw_unlock();
+            __atomic_add_fetch(&s_pw.save_fail, 1ull, __ATOMIC_RELAXED);
             if (!(s_sc.warned & 4u)) VK_LOG("pipelines: cannot write the recipes (%s)\n", path);
             s_sc.warned |= 4u;
         }
-        free(buf);
     }
+    free(buf);
 #ifdef _WIN32
     ReleaseSRWLockExclusive(&s_pw_save_mx);
 #else
@@ -372,18 +552,20 @@ static DWORD WINAPI vk_pw_save_thread(LPVOID u) { (void)u; vk_pw_save(); __atomi
 #else
 static void* vk_pw_save_thread(void* u) { (void)u; vk_pw_save(); __atomic_store_n(&s_pw.saving, 0, __ATOMIC_RELEASE); return NULL; }
 #endif
-static void vk_pw_save_async(void)
+/* 1 = a write was started (or made here), 0 = one is running already: the caller asks again later. */
+static int vk_pw_save_async(void)
 {
-    if (__atomic_exchange_n(&s_pw.saving, 1, __ATOMIC_ACQ_REL)) return;
+    if (__atomic_exchange_n(&s_pw.saving, 1, __ATOMIC_ACQ_REL)) return 0;
 #ifdef _WIN32
     HANDLE h = CreateThread(NULL, 0, vk_pw_save_thread, NULL, 0, NULL);
-    if (h) { CloseHandle(h); return; }
+    if (h) { CloseHandle(h); return 1; }
 #else
     pthread_t t;
-    if (pthread_create(&t, NULL, vk_pw_save_thread, NULL) == 0) { pthread_detach(t); return; }
+    if (pthread_create(&t, NULL, vk_pw_save_thread, NULL) == 0) { pthread_detach(t); return 1; }
 #endif
     vk_pw_save();
     __atomic_store_n(&s_pw.saving, 0, __ATOMIC_RELEASE);
+    return 1;
 }
 
 static vk_pw_ent* vk_pw_find(u64 h)
@@ -567,7 +749,7 @@ static void vk_pa_commit_push(vk_sc_key key, const u32* w, u32 n)
     memcpy(c->w, w, (size_t)n * 4u);
     vk_pa_lock();
     c->next = s_pa.commits;
-    s_pa.commits = c;
+    __atomic_store_n(&s_pa.commits, c, __ATOMIC_RELEASE);
     vk_pa_unlock();
 }
 
@@ -682,7 +864,7 @@ static void* vk_pa_worker(void* arg)
             vk_pw_build(j, spv);
             vk_pa_lock();
             if (--s_pw.busy == 0 && s_pw.next >= s_pw.npw && !s_pw.done) {
-                s_pw.done = 1;
+                __atomic_store_n(&s_pw.done, 1, __ATOMIC_RELEASE);
                 s_pw.t1 = ps3_ft_now();
                 vk_pa_unlock();
                 vk_pw_drop_modules();                     /* every prewarm pipeline is made */
@@ -714,6 +896,13 @@ static void vk_pa_cfg_read(void)
     s_pa.recipes = !(e && *e == '0');
     e = getenv("PS3RECOMP_VK_PIPE_PREWARM");
     s_pa.prewarm = s_pa.recipes && !(e && *e == '0');
+    e = getenv("PS3RECOMP_VK_PIPE_SHARE");
+    s_pa.share = !(e && *e == '0');
+    e = getenv("PS3RECOMP_VK_PIPE_RECIPES_MAX");
+    { long m = (e && *e) ? atol(e) : (long)VK_PW_MAX_RECIPES;
+      if (m < 256) m = 256;
+      if (m > 65536) m = 65536;
+      s_pw.cap = (u32)m; }
     e = getenv("PS3RECOMP_VK_PIPE_WAIT_US");
     s_pa.wait_ns = (u64)((e && *e) ? atoi(e) : 2000) * 1000ull;
     e = getenv("PS3RECOMP_VK_PIPE_SKIP_STENCIL");
@@ -895,11 +1084,11 @@ static void vk_pa_waited(u64 t0)
  * within the frame's budget, else -1 = skip it this frame). */
 static int vk_pw_take(vk_eng_pipe* P, u32 t, u32 k, int neg, u64 t0, VkPipeline* out)
 {
-    if (!s_pw.mapcap) return 0;
+    if (!s_pw.mapcap) { s_pa.pw_miss[0]++; return 0; }
     vk_pw_rec r;
-    if (!vk_pw_from(P, t, k, neg, &r)) return 0;
+    if (!vk_pw_from(P, t, k, neg, &r)) { s_pa.pw_miss[1]++; return 0; }
     vk_pw_ent* e = vk_pw_find(vk_pw_hash(&r));
-    if (!e) return 0;
+    if (!e) { s_pa.pw_miss[2]++; return 0; }
     vk_pw_lock();
     if (s_pw.rec[e->rec].last_run != s_pw.run) {          /* used by this run: kept another 32 */
         s_pw.rec[e->rec].last_run = s_pw.run;
@@ -909,8 +1098,10 @@ static int vk_pw_take(vk_eng_pipe* P, u32 t, u32 k, int neg, u64 t0, VkPipeline*
     vk_pw_unlock();
     int st = __atomic_load_n(&e->st, __ATOMIC_ACQUIRE);
     if (st == VK_PW_QUEUED &&
-        __atomic_compare_exchange_n(&e->st, &st, VK_PW_CLAIMED, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        __atomic_compare_exchange_n(&e->st, &st, VK_PW_CLAIMED, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        s_pa.pw_miss[3]++;
         return 0;                                          /* not started: built for the draw instead */
+    }
     if (st == VK_PW_BUILDING) {
         const int skippable = vk_pa_skippable(P, neg);
         while ((st = __atomic_load_n(&e->st, __ATOMIC_ACQUIRE)) == VK_PW_BUILDING) {
@@ -918,12 +1109,47 @@ static int vk_pw_take(vk_eng_pipe* P, u32 t, u32 k, int neg, u64 t0, VkPipeline*
             vk_pa_yield();
         }
     }
+    if (st == VK_PW_READY && s_pa.share) {
+        /* (pipe-persist) every engine pipeline object that names this recipe gets the one pipeline: the entry keeps it,
+         * P only borrows (pw_bor; vk_pw_unborrow at its release). The second user used to build its own. */
+        if (__atomic_fetch_add(&e->refs, 1u, __ATOMIC_ACQ_REL)) s_pa.pw_share++;
+        P->pw_bor |= 1ull << vk_pa_bit(t, k, neg);
+        *out = e->pipe;
+        return 1;
+    }
     if (st == VK_PW_READY &&
         __atomic_compare_exchange_n(&e->st, &st, VK_PW_TAKEN, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         *out = e->pipe;
         return 1;
     }
+    s_pa.pw_miss[st == VK_PW_CLAIMED ? 3 : 4]++;           /* claimed by an earlier draw, taken (SHARE=0) or failed */
     return 0;
+}
+
+static void vk_pw_destroy_ent(vk_pw_ent* e)
+{
+    pvkDestroyPipeline(s_vk.device, e->pipe, NULL);
+    e->pipe = VK_NULL_HANDLE;
+    __atomic_store_n(&e->st, VK_PW_FAILED, __ATOMIC_RELEASE);
+}
+/* vk_eng_pipeline_release, for each pipeline of P's: 1 = p was borrowed from the prewarm (P does not destroy it: the
+ * entry does, once nobody borrows it and vk_pa_stop ran), 0 = P owns it. Backend thread. */
+static int vk_pw_unborrow(vk_eng_pipe* P, u32 t, u32 k, int neg, VkPipeline p)
+{
+    const u64 bit = 1ull << vk_pa_bit(t, k, neg);
+    if (!(P->pw_bor & bit)) return 0;
+    P->pw_bor &= ~bit;
+    vk_pw_ent* e = NULL;
+    vk_pw_rec r;
+    if (vk_pw_from(P, t, k, neg, &r)) {
+        e = vk_pw_find(vk_pw_hash(&r));
+        if (e && e->pipe != p) e = NULL;
+    }
+    for (u32 i = 0; !e && i < s_pw.mapcap; i++)                 /* cannot happen; do not trust it */
+        if (s_pw.map[i].h && s_pw.map[i].pipe == p) e = &s_pw.map[i];
+    if (!e) { s_pa.pw_orphan++; return 1; }                      /* lose a pipeline rather than destroy one twice */
+    if (__atomic_sub_fetch(&e->refs, 1u, __ATOMIC_ACQ_REL) == 0 && s_pw.stopped) vk_pw_destroy_ent(e);
+    return 1;
 }
 
 /* Run a pipeline's queued job here (no worker took it). */
@@ -1059,7 +1285,7 @@ static void vk_pa_frame(void)
       s_pa.tex_last_ns = g_rsx_tstat.ns;
       if (d > s_pa.tex_frame_worst) s_pa.tex_frame_worst = d; }
     if (!s_pa.started) return;
-    if (s_pa.commits) vk_pa_store_commits();
+    if (__atomic_load_n(&s_pa.commits, __ATOMIC_ACQUIRE)) vk_pa_store_commits();
     const u32 nb = __atomic_exchange_n(&s_pa.bg_pc_new, 0u, __ATOMIC_ACQ_REL);
     if (nb) {                                            /* worker pipelines count towards a save */
         const u64 now = ps3_ft_now();
@@ -1070,15 +1296,27 @@ static void vk_pa_frame(void)
             vk_sc_maybe_stats("periodic");
         }
     }
-    if (s_pw.done && !s_pw.said && s_pw.npw) {
+    if (__atomic_load_n(&s_pw.done, __ATOMIC_ACQUIRE) && !s_pw.said && s_pw.npw) {
         s_pw.said = 1;
         VK_LOG("pipelines: prewarm built %llu of %u recipes in %.1f s (%.0f ms of worker time; %llu failed, %llu "
                "without their shaders)\n", s_pw.built, s_pw.npw, (double)(s_pw.t1 - s_pw.t0) / 1e9,
                (double)s_pw.built_ns / 1e6, s_pw.failed, s_pw.missing);
     }
-    if (s_pw.dirty && s_pw.last_new && ps3_ft_now() - s_pw.last_new >= VK_SC_IDLE_NS) {
-        s_pw.last_new = 0;                                /* a burst of new recipes ended */
-        vk_pw_save_async();
+    vk_pw_lock();                                         /* the workers note recipes meanwhile */
+    const int dirty = s_pw.dirty;
+    const u64 last_new = s_pw.last_new, first_unsaved = s_pw.fresh ? s_pw.first_unsaved : 0, not_before = s_pw.not_before;
+    vk_pw_unlock();
+    if (dirty) {
+        const u64 now = ps3_ft_now();
+        /* a burst of new recipes ended, or the oldest unwritten one has waited long enough: the game is usually ended
+         * by HOME, which runs nothing, so a burst that never goes quiet must not keep its recipes in memory */
+        const int idle = last_new && now - last_new >= VK_SC_IDLE_NS;
+        const int stale = first_unsaved && now - first_unsaved >= VK_PW_SAVE_MAX_AGE_NS;
+        if ((idle || stale) && now >= not_before && vk_pw_save_async()) {
+            vk_pw_lock();
+            s_pw.last_new = 0;
+            vk_pw_unlock();
+        }
     }
 }
 
@@ -1093,6 +1331,20 @@ static void vk_pa_stats(void)
            s_pa.bg_xl, (double)s_pa.bg_xl_ns / 1e6, s_pw.built, s_pw.npw, s_pa.pw_hit,
            g_rsx_tstat.n, (double)g_rsx_tstat.ns / 1e6, (double)g_rsx_tstat.worst_ns / 1e6,
            (double)s_pa.tex_frame_worst / 1e6);
+    if (s_pa.recipes && s_sc.on) {
+        vk_pw_lock();
+        const u32 nrec = s_pw.nrec;
+        vk_pw_unlock();
+        VK_LOG("pipelines: recipes: %u in memory (the file had %u, %u refused), %llu new this run, %llu builds for a "
+               "recipe the file already had, %llu refused at the bound of %u; prewarm pipelines shared with a second "
+               "user %llu (PS3RECOMP_VK_PIPE_SHARE=%d%s); file %llu writes (%llu KB, %.0f ms), %llu failed\n",
+               nrec, s_pw.file_n, s_pw.file_bad, s_pa.rec_new, s_pa.rec_known, s_pa.rec_drop, 2u * vk_pw_cap(),
+               s_pa.pw_share, s_pa.share, s_pa.pw_orphan ? ", ORPHANS" : "", s_pw.saves, s_pw.save_bytes / 1024ull,
+               (double)s_pw.save_ns / 1e6, s_pw.save_fail);
+        VK_LOG("pipelines: draw calls the prewarm could not answer (one per try: a draw that waits asks again): %llu no "
+               "prewarm, %llu no shader keys, %llu not a recipe yet, %llu claimed by a draw while it ran, %llu used up or failed\n",
+               s_pa.pw_miss[0], s_pa.pw_miss[1], s_pa.pw_miss[2], s_pa.pw_miss[3], s_pa.pw_miss[4]);
+    }
     if (s_pa.hold_frames)
         VK_LOG("pipelines: %llu frames not shown for a missing pass (%llu draws), in %llu holds of the picture "
                "(%.0f ms in all, longest %.1f ms); the draws: %llu opaque full-screen, %llu blended, %llu depth "
@@ -1136,11 +1388,14 @@ static void vk_pa_stop(void)
         return;
     }
     vk_pa_store_commits();
+    s_pw.stopped = 1;
     for (u32 i = 0; i < s_pw.mapcap; i++) {
-        if (s_pw.map[i].h && s_pw.map[i].st == VK_PW_READY && s_pw.map[i].pipe)
-            pvkDestroyPipeline(s_vk.device, s_pw.map[i].pipe, NULL);
-        s_pw.map[i].pipe = VK_NULL_HANDLE;
-        s_pw.map[i].st = VK_PW_FAILED;
+        vk_pw_ent* e = &s_pw.map[i];
+        if (e->h && e->st == VK_PW_READY && e->pipe && __atomic_load_n(&e->refs, __ATOMIC_ACQUIRE)) continue;   /* borrowed: dies with its last user */
+        if (e->h && e->st == VK_PW_READY && e->pipe)
+            pvkDestroyPipeline(s_vk.device, e->pipe, NULL);
+        e->pipe = VK_NULL_HANDLE;
+        e->st = VK_PW_FAILED;
     }
     vk_pw_drop_modules();
     for (u32 i = 0; i < s_pw.modcap; i++) { free(s_pw.mods[i].w); s_pw.mods[i].w = NULL; }

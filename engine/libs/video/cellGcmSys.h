@@ -16,6 +16,9 @@
 
 #include "ps3emu/ps3types.h"
 #include "ps3emu/error_codes.h"
+#ifdef __SWITCH__
+#include <stdbool.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -246,6 +249,9 @@ u32 cellGcmGetFlipStatus(void);
  * the same state the HLE path sets up. */
 u32  cellGcm_syscall_bringup(u32 local_size);   /* -> RSX local memory base */
 u32  cellGcm_control_guest_addr(void);          /* put/get/ref triple EA */
+#ifdef __SWITCH__
+bool cellGcm_ref_pending(void);
+#endif
 void cellGcm_syscall_iomap(u32 ea, u32 io, u32 size);
 void cellGcm_syscall_iounmap(u32 io, u32 size);
 void cellGcm_syscall_set_fifo(u32 put, u32 get);

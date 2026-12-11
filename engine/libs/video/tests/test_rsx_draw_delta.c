@@ -149,24 +149,28 @@ static void r_test_wait(void)
     *s_record_wait += ps3_ft_now() - start;
 }
 static void r_bind_pipeline(void* u, u32 p) { (void)u; s_st.pipe = p; }
-static void r_bind_vs(void* u, const void* d, u32 n) { (void)u; s_st.ranged = 0; s_st.vs_n = n; s_st.vs_h = h64(d, n); }
-static void r_bind_ps(void* u, const void* d, u32 n) { r_test_wait(); (void)u; s_st.ps_n = n; s_st.ps_h = h64(d, n); }
+static void r_bind_vs(void* u, const void* d, u32 n) { (void)u; s_st.ranged = 0; s_st.vs_n = n; s_st.vs_h = s_bench ? 0 : h64(d, n); }
+static void r_bind_ps(void* u, const void* d, u32 n) { r_test_wait(); (void)u; s_st.ps_n = n; s_st.ps_h = s_bench ? 0 : h64(d, n); }
 static void r_bind_vs_range(void* u, const void* rows, u32 first, u32 count, const void* tail, u32 tb, u32 total)
 {
     (void)u;
     s_st.ranged = 1; s_st.vs_first = first; s_st.vs_count = count; s_st.vs_total = total;
+    if (s_bench) return;   /* timing only: the hashes are what the log compares */
     s_st.vs_h = h64((const u8*)rows + (size_t)first * 16u, (size_t)count * 16u); s_st.vs_tail = h64(tail, tb);
 }
 static void r_vs_gen(void* u, u32 gen) { (void)u; s_st.gen = gen; }
+static int s_shadow_mode;   /* DELTA_SHADOW_STREAM: the shadow stream's programs, not the sparse test's */
 #ifdef __SWITCH__
 static u32 s_sparse_binds;
 static void r_bind_vs_sparse(void* u, const void* rows, u32 first, u32 count,
                              const void* tail, u32 tb, u32 total, const rsx_constant_plan* plan)
 {
     assert(rsx_constant_plan_valid(plan, first, count));
+    if (!s_shadow_mode) {
     assert(plan->count == 2 && plan->rows == 5);
     assert(plan->spans[0].first == 256 && plan->spans[0].count == 4);
     assert(plan->spans[1].first == 467 && plan->spans[1].count == 1);
+    }
     s_sparse_binds++;
     /* This recorder compares logical bindings; the Vulkan fixture tests copies. */
     r_bind_vs_range(u, rows, first, count, tail, tb, total);
@@ -178,7 +182,7 @@ static void r_bind_textures(void* u, const u32* t, const rsx_be_sampler_desc* s,
     for (u32 i = 0; i < RSX_BE_MAX_TEXTURES; i++) {
         const int on = (mask >> i) & 1u;
         s_st.tex[i] = on ? t[i] : 0u;
-        if (on && s) s_st.samp[i] = h64(&s[i], sizeof s[i]);
+        if (on && s && !s_bench) s_st.samp[i] = h64(&s[i], sizeof s[i]);
     }
     s_st.tmask = mask;
 }
@@ -188,7 +192,7 @@ static void r_bind_vtextures(void* u, const u32* t, const rsx_be_sampler_desc* s
     for (u32 i = 0; i < RSX_BE_MAX_VERTEX_TEXTURES; i++) {
         const int on = (mask >> i) & 1u;
         s_st.vtex[i] = (on && t) ? t[i] : 0u;
-        if (on && s) s_st.vsamp[i] = h64(&s[i], sizeof s[i]);
+        if (on && s && !s_bench) s_st.vsamp[i] = h64(&s[i], sizeof s[i]);
     }
     s_st.vmask = mask;
 }
@@ -363,6 +367,8 @@ extern u32 rsx_test_index_capacity(void);
 extern int rsx_test_refs_remapped(void);
 extern u32 rsx_test_remap_capacity(void);
 extern unsigned long long rsx_test_index_cache_bytes(void);
+/* (shadow-path) only a tree with the successor hints defines it (test_sparse_uploads.py appends it to the probed engine) */
+extern void rsx_test_poison_succ_hints(void) __attribute__((weak));
 #endif
 
 static void run(void)
@@ -563,6 +569,283 @@ static void run(void)
     rsx_draw_engine_shutdown();
 }
 
+/* ---- (shadow-path) profiling aid: -DDELTA_SAMPLER (x86-64 Linux, -D_GNU_SOURCE -no-pie -fno-omit-frame-pointer) ----
+ * perf is not available to this user, so a SIGPROF sampler records the interrupted PC and a frame-pointer
+ * walk of the callers; DELTA_SAMPLER_OUT=<file> gets the raw samples (tools/sampler_report.py reads them).
+ * Sampling starts at the shadow stream's frame DELTA_SAMPLER_AFTER (the caches warm by then). */
+#ifdef DELTA_SAMPLER
+#include <signal.h>
+#include <sys/time.h>
+#include <ucontext.h>
+#define SAMP_DEPTH 12
+#define SAMP_MAX   (1u << 20)
+static u64 (*s_samp)[SAMP_DEPTH];
+static u32 s_samp_n;
+static void samp_handler(int sig, siginfo_t* si, void* ucv)
+{
+    (void)sig; (void)si;
+    const ucontext_t* uc = (const ucontext_t*)ucv;
+    if (s_samp_n >= SAMP_MAX) return;
+    u64* s = s_samp[s_samp_n++];
+    const u64 rsp = (u64)uc->uc_mcontext.gregs[REG_RSP];
+    u64 fp = (u64)uc->uc_mcontext.gregs[REG_RBP];
+    u32 k = 0;
+    s[k++] = (u64)uc->uc_mcontext.gregs[REG_RIP];
+    s[k++] = *(const u64*)rsp;   /* a leaf without a frame (libc): the return address, if the PC is not in a framed function */
+    while (k < SAMP_DEPTH && fp > rsp && fp < rsp + (64u << 10) && !(fp & 7u)) {
+        const u64* f = (const u64*)fp;
+        s[k++] = f[1];
+        if (f[0] <= fp) break;
+        fp = f[0];
+    }
+    while (k < SAMP_DEPTH) s[k++] = 0;
+}
+static void samp_start(void)
+{
+    s_samp = (u64 (*)[SAMP_DEPTH])calloc(SAMP_MAX, sizeof *s_samp);
+    struct sigaction sa; memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = samp_handler; sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigaction(SIGPROF, &sa, NULL);
+    struct itimerval it = { { 0, 1000 }, { 0, 1000 } };
+    setitimer(ITIMER_PROF, &it, NULL);
+}
+static void samp_stop(void)
+{
+    struct itimerval it = { { 0, 0 }, { 0, 0 } };
+    setitimer(ITIMER_PROF, &it, NULL);
+    const char* out = getenv("DELTA_SAMPLER_OUT");
+    if (!out || !s_samp) return;
+    FILE* f = fopen(out, "wb");
+    if (!f) return;
+    const u32 n = s_samp_n;
+    fwrite(&n, 4, 1, f);
+    fwrite(s_samp, sizeof *s_samp, n, f);
+    fclose(f);
+}
+#else
+static void samp_start(void) {}
+static void samp_stop(void) {}
+#endif
+
+/* ---- (shadow-path) DELTA_SHADOW_STREAM=<frames>: city-like sun-shadow passes ----
+ * A frame draws ~1,500 casters into a depth-only zeta (0x0F2F0000, no colour
+ * target, colour mask 0) in three passes (cascades), then a main pass over a
+ * share of the same meshes. Casters are static meshes in guest memory (a
+ * float3 position in a 32-byte interleaved vertex, u16 triangle lists of up to
+ * three 256-index batches) drawn through two transform programs (opaque:
+ * v0 + c256..259; cutout: v0, v8 + c256..259 + c467, a texture-and-discard
+ * fragment program), one transform burst (c256..259) and the mesh's own vertex
+ * and index offsets per draw, so a draw changes only those; about 17 % of the
+ * draws repeat the draw before. DELTA_SHADOW_DYNAMIC=<percent> adds meshes that
+ * move to a new address every frame (skinned characters: never cached).
+ * With DELTA_BENCH=1 nothing is logged (timing only). */
+#define SH_VTX_BASE   0x00100000u
+#define SH_DYN_BASE   0x00580000u
+#define SH_IDX_BASE   0x00600000u
+#define SH_STRIDE     32u
+#define SH_MESHES     384u
+#define SH_DYN_MESHES 64u
+#define SH_ZETA       0x0F2F0000u
+#define SH_FP_OPAQUE  FP_A_LOCAL
+#define SH_FP_CUTOUT  FP_B_LOCAL
+#define SH_FP_MAIN    FP_C_LOCAL
+typedef struct { u32 voff, ioff, nv, nidx; int cutout; } sh_mesh;
+static sh_mesh s_shm[SH_MESHES + SH_DYN_MESHES];
+static u32 s_sh_dyn_pct;
+static u32 s_sh_dyn_frame;
+static u32 s_sh_scale = 100;
+
+static void sh_put_vertices(u32 off, u32 nv, u32 seed)
+{
+    for (u32 i = 0; i < nv; i++) {
+        float f[8];
+        for (u32 c = 0; c < 8; c++) f[c] = (float)((i * 7u + c * 5u + seed * 13u) % 61u) / 30.0f - 1.0f;
+        for (u32 c = 0; c < 8; c++) put_be32(vm_base + off + i * SH_STRIDE + c * 4u, f2u(f[c]));
+    }
+}
+static void sh_build(void)
+{
+    static const u32 sizes[] = { 24, 48, 96, 160, 256, 256 };
+    u32 vcur = SH_VTX_BASE, icur = SH_IDX_BASE;
+    for (u32 k = 0; k < SH_MESHES + SH_DYN_MESHES; k++) {
+        sh_mesh* sm = &s_shm[k];
+        const int dyn = k >= SH_MESHES;
+        sm->nv = dyn ? 64u : sizes[rnd(6)] * s_sh_scale / 100u;   /* DELTA_SHADOW_SCALE: meshes at that percent of their size */
+        if (sm->nv < 8u) sm->nv = 8u;
+        sm->nidx = sm->nv * 3u > 765u ? 765u : sm->nv * 3u;
+        sm->cutout = (rnd(100) < 38) ? 1 : 0;
+        if (!dyn) { sm->voff = vcur; vcur += sm->nv * SH_STRIDE; sh_put_vertices(sm->voff, sm->nv, k); }
+        else sm->voff = SH_DYN_BASE + (k - SH_MESHES) * 64u * SH_STRIDE;
+        sm->ioff = icur; icur += (sm->nidx * 2u + 15u) & ~15u;
+        for (u32 i = 0; i < sm->nidx; i++) {
+            u32 v = (i * 5u + i / 3u) % sm->nv;
+            if (i == 0) v = 0;
+            if (i == sm->nidx - 1u) v = sm->nv - 1u;
+            vm_base[sm->ioff + i * 2u] = (u8)(v >> 8); vm_base[sm->ioff + i * 2u + 1u] = (u8)v;
+        }
+    }
+    assert(vcur < SH_DYN_BASE && icur < GUEST_LOCAL_EA);
+}
+static void sh_dyn_frame(void)   /* characters: new vertex bytes at a new address every frame */
+{
+    s_sh_dyn_frame++;
+    for (u32 k = SH_MESHES; k < SH_MESHES + SH_DYN_MESHES; k++) {
+        sh_mesh* sm = &s_shm[k];
+        sm->voff = SH_DYN_BASE + (k - SH_MESHES) * 64u * SH_STRIDE + ((s_sh_dyn_frame & 1u) ? 64u * 64u * SH_STRIDE : 0u);
+        sh_put_vertices(sm->voff, sm->nv, k + s_sh_dyn_frame * 31u);
+    }
+}
+static void sh_state(u32 cutout)
+{
+    m(0x08E4, (cutout ? SH_FP_CUTOUT : SH_FP_OPAQUE) | 1u);
+    if (cutout) bind_tex(0, TEX0_MAIN, 4); else unbind_tex(0);
+    m(0x1EA0, cutout ? 32u : 16u);
+    m(0x0310, 0u); m(0x0324, 0u);
+    m(0x0A6C, 0x0201u); m(0x0A74, 1u); m(0x0A70, 1u);
+    m(0x183C, 1u); m(0x1830, 0x0404u);
+}
+/* a method header's data words as the FIFO walker hands them over: guest (big-endian) byte order */
+static void mbw(u32 method, int incr, const u32* w, u32 n)
+{
+    u32 t[80];
+    assert(n <= 80u);
+    for (u32 i = 0; i < n; i++) t[i] = __builtin_bswap32(w[i]);
+    rsx_draw_engine_burst(method, incr, t, n);
+}
+static void sh_constants(u32 base, u32 rows)
+{
+    u32 w[16];
+    mbw(0x1EFC, 0, &base, 1);
+    for (u32 i = 0; i < rows * 4u; i++) w[i] = f2u((float)(rnd(1000)) / 500.0f - 1.0f);
+    mbw(0x1F00, 1, w, rows * 4u);
+}
+static int s_sh_poison;   /* DELTA_SHADOW_POISON (a build with RSX_TEST_ENGINE_PROBES): the engine's successor hints are wild */
+static int s_sh_cold;     /* DELTA_SHADOW_COLD (x86 only): the bytes of the draw after next are flushed from the caches */
+static void sh_flush(const sh_mesh* sm)
+{
+#if defined(__x86_64__) || defined(__i386__)
+    for (u32 o = 0; o < sm->nv * SH_STRIDE; o += 64u) __builtin_ia32_clflush(vm_base + sm->voff + o);
+    for (u32 o = 0; o < sm->nidx * 2u; o += 64u) __builtin_ia32_clflush(vm_base + sm->ioff + o);
+    __builtin_ia32_mfence();
+#else
+    (void)sm;
+#endif
+}
+static void sh_draw_mesh(const sh_mesh* sm)
+{
+    u32 w[4];
+#ifdef RSX_TEST_ENGINE_PROBES
+    static u32 draws;
+    if (s_sh_poison && rsx_test_poison_succ_hints && (++draws & 63u) == 0) rsx_test_poison_succ_hints();
+#endif
+    w[0] = 0x80000000u | sm->voff; mbw(0x1680, 1, w, 1);
+    w[0] = sm->ioff;               mbw(0x181C, 1, w, 1);
+    sh_constants(256, 4);
+    if (sm->cutout) sh_constants(467, 1);
+    w[0] = RSX_PRIMITIVE_TRIANGLES; mbw(0x1808, 0, w, 1);
+    u32 nb = 0;
+    for (u32 first = 0; first < sm->nidx; first += 256u) {
+        const u32 n = sm->nidx - first > 256u ? 256u : sm->nidx - first;
+        w[nb++] = first | ((n - 1u) << 24);
+    }
+    mbw(0x1824, 0, w, nb);
+    w[0] = 0; mbw(0x1808, 0, w, 1);
+}
+static void run_shadow(u32 frames)
+{
+    rsx_draw_engine_set_backend(&g_rec);
+    if (rsx_draw_engine_init(1280, 720) != 0) { printf("[FAIL] engine init\n"); exit(2); }
+    sh_build();
+    /* v0 position; v8 uv (cutout). Opaque (slot 16): MOV o1,v0 + MOV o0,c256..c259 row per instruction;
+     * cutout (slot 32): the same plus MOV o2,v8 and c467 */
+    u8 vo[5 * 16], vc[7 * 16];
+    rsx_test_vp_mov_out(vo + 0, 0, RSX_TEST_VP_SWZ_IDENT, 1, 0);
+    for (u32 i = 0; i < 4; i++) {
+        u8* p = vo + (1u + i) * 16u;
+        rsx_test_vp_mov_out(p, 0, RSX_TEST_VP_SWZ_IDENT, 0, i == 3);
+        u32 d1, d2; memcpy(&d1, p + 4, 4); memcpy(&d2, p + 8, 4);
+        d1 = (d1 & ~(0x3FFu << 12)) | ((256u + i) << 12);
+        d2 = (d2 & ~(3u << 23)) | (3u << 23);
+        memcpy(p + 4, &d1, 4); memcpy(p + 8, &d2, 4);
+    }
+    rsx_test_vp_mov_out(vc + 0, 0, RSX_TEST_VP_SWZ_IDENT, 1, 0);
+    rsx_test_vp_mov_out(vc + 16, 8, RSX_TEST_VP_SWZ_IDENT, 3, 0);
+    for (u32 i = 0; i < 5; i++) {
+        u8* p = vc + (2u + i) * 16u;
+        rsx_test_vp_mov_out(p, 0, RSX_TEST_VP_SWZ_IDENT, 0, i == 4);
+        u32 d1, d2; memcpy(&d1, p + 4, 4); memcpy(&d2, p + 8, 4);
+        d1 = (d1 & ~(0x3FFu << 12)) | ((i == 4 ? 467u : 256u + i) << 12);
+        d2 = (d2 & ~(3u << 23)) | (3u << 23);
+        memcpy(p + 4, &d1, 4); memcpy(p + 8, &d2, 4);
+    }
+    upload_vp(16, vo, 5);
+    upload_vp(32, vc, 7);
+    m(0x1EA0, 16);
+    rsx_test_fp_mov_r0_col0(vm_base + GUEST_LOCAL_EA + FP_A_LOCAL, RSX_TEST_FP_SWZ_IDENT);
+    rsx_test_fp_tex_r0_tc0(vm_base + GUEST_LOCAL_EA + FP_B_LOCAL, 0);
+    rsx_test_fp_tex_r0_tc0(vm_base + GUEST_LOCAL_EA + FP_C_LOCAL, 0);
+    for (u32 i = 0; i < 4096u; i++) { vm_base[TEX0_MAIN + i] = (u8)(i * 13u); vm_base[TEX1_MAIN + i] = (u8)(i * 7u + 1u); }
+    /* position (attr 0, float3) and uv (attr 8, float2 at byte 12), both from the same 32-byte vertex */
+    m(0x1740 + 0 * 4u, 2u | (3u << 4) | (SH_STRIDE << 8));
+    m(0x1740 + 8 * 4u, 2u | (2u << 4) | (SH_STRIDE << 8));
+    m(0x1680 + 8 * 4u, 0x80000000u | (SH_VTX_BASE + 12u));
+    m(0x1820, 1u | (1u << 4));                          /* main, u16 */
+    surface(RT_A_LOCAL);
+    static u32 order[2048];
+    const u32 N = 1500u;
+    const char* sa = getenv("DELTA_SAMPLER_AFTER");
+    const u32 sample_after = sa ? (u32)atoi(sa) : ~0u;
+    for (u32 frame = 0; frame < frames; frame++) {
+        if (frame == sample_after) samp_start();
+        if (s_sh_dyn_pct) sh_dyn_frame();
+        /* the frame's caster list: ~17 % repeat the draw before, s_sh_dyn_pct percent are characters,
+         * opaque casters first, then the cutout ones (the game sorts a pass by pipeline) */
+        u32 n = 0, prev = 0;
+        for (int phase = 0; phase < 2; phase++) {
+            u32 m0 = 0;
+            for (u32 i = 0; i < N && m0 < N; i++) {
+                u32 id;
+                if (i && rnd(100) < 17) id = prev;
+                else if (rnd(100) < s_sh_dyn_pct) id = SH_MESHES + rnd(SH_DYN_MESHES);
+                else id = rnd(SH_MESHES);
+                prev = id; m0++;
+                if (s_shm[id].cutout == phase && n < 2048u) order[n++] = id;
+            }
+        }
+        static const u32 keep[3] = { 62, 82, 100 };
+        for (u32 pass = 0; pass < 3; pass++) {
+            m(0x0214, SH_ZETA); m(0x0220, 0);
+            /* each cascade has its own viewport: the surface part is taken whole at every pass (the viewport tail
+             * of the transform constants is made again), not only at the first */
+            m(0x0A20, f2u(128.0f - 8.0f * (float)pass)); m(0x0A24, f2u(128.0f - 4.0f * (float)pass));
+            m(0x0A30, f2u(128.0f - 8.0f * (float)pass)); m(0x0A34, f2u(-128.0f + 4.0f * (float)pass));
+            m(0x1D94, 0x03u);                           /* clear depth + stencil */
+            int cur = -1;
+            static u32 pl[2048];   /* the pass's draws: the casters its cascade keeps */
+            u32 pn = 0;
+            for (u32 i = 0; i < n; i++) if (rnd(100) < keep[pass]) pl[pn++] = order[i];
+            for (u32 i = 0; i < pn; i++) {
+                const sh_mesh* sm = &s_shm[pl[i]];
+                if (cur != sm->cutout) { cur = sm->cutout; sh_state((u32)cur); }
+                /* DELTA_SHADOW_COLD: the next draw's bytes are out of every cache when it comes, as they are on the
+                 * console where a frame streams 24 MB of guest bytes through a 2 MB L2 */
+                if (s_sh_cold && i + 1u < pn) sh_flush(&s_shm[pl[i + 1u]]);
+                sh_draw_mesh(sm);
+            }
+        }
+        /* the main pass: colour target again, the opaque meshes with the main fragment program */
+        surface(RT_A_LOCAL);
+        m(0x08E4, SH_FP_MAIN | 1u); bind_tex(0, TEX1_MAIN, 8);
+        m(0x0310, 0u); m(0x0324, 0x01010101u);
+        m(0x0A6C, 0x0203u); m(0x0A74, 1u); m(0x0A70, 1u);
+        m(0x1EA0, 32);
+        for (u32 i = 0; i < n; i += 3u) sh_draw_mesh(&s_shm[order[i]]);
+        rsx_draw_engine_present();
+    }
+    samp_stop();
+    rsx_draw_engine_shutdown();
+}
+
 int main(int argc, char** argv)
 {
     if (argc < 2) { printf("usage: test_rsx_draw_delta <log file> [seed]\n"); return 2; }
@@ -577,9 +860,20 @@ int main(int argc, char** argv)
 #endif
     if (!vm_base) { printf("[FAIL] guest memory\n"); return 2; }
     ppu_vm_size = GUEST_BYTES;
+    const char* shadow_stream = getenv("DELTA_SHADOW_STREAM");
+    if (shadow_stream && *shadow_stream && *shadow_stream != '0') {
+        { const char* d = getenv("DELTA_SHADOW_DYNAMIC"); s_sh_dyn_pct = d ? (u32)atoi(d) : 0u; }
+        { const char* d = getenv("DELTA_SHADOW_SCALE"); if (d && atoi(d) > 0) s_sh_scale = (u32)atoi(d); }
+        s_sh_poison = getenv("DELTA_SHADOW_POISON") != NULL;
+        s_sh_cold = getenv("DELTA_SHADOW_COLD") != NULL;
+        s_shadow_mode = 1;
+        run_shadow((u32)atoi(shadow_stream));
+    } else
     run();
     const char* texture_timing = getenv("PS3RECOMP_ENG_TEX_TIMING");
-    if (texture_timing && !strcmp(texture_timing, "0")) {
+    if (s_shadow_mode) {
+        /* the shadow stream only checks that the engine ran it */
+    } else if (texture_timing && !strcmp(texture_timing, "0")) {
         assert(g_rsx_tstat.n == 0 && g_rsx_tstat.ns == 0 && g_rsx_tstat.worst_ns == 0);
         assert(g_rsx_hattr.tex_new == 0 && g_rsx_hattr.tex_reup == 0);
         assert(g_rsx_hattr.tex_bytes == 0 && g_rsx_hattr.tex_ns == 0 && g_rsx_hattr.hash_ns == 0);

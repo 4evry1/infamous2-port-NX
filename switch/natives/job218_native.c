@@ -32,6 +32,17 @@
  * replaces the job's software pipeline 0x17F1C / 0x17DB8 and its one-group loop 0x18320 with the same statements on NEON registers,
  * four joints a group); each has its own model below. 0x179C0 alone was 1.8% of the village's busy worker samples lifted.
  *
+ * Two more (hz-0.135): the keyframe samplers 0x19A20 and 0x1B5F0, the job's two biggest remaining lifted functions (1.9% of the village's
+ * busy worker samples together). Each samples four animation tracks a pass: a bitmap of the frames that have a keyframe, the two keyframes
+ * round the current frame decoded (0x19A20: 15-bit quaternions, as 0x1A570; 0x1B5F0: fields of the widths a header word gives, as 0x1C510)
+ * and blended (a slerp for 0x19A20, a lerp or slerp for 0x1B5F0) into the joints their slots name. The formats are in the comments of the models
+ * (trk_ints, the TRK section); 70% of the 0x1B5F0 calls are empty (a count of 0: just the register spill).
+ * Registers of the two samplers: the lifted code leaves its temporaries in r2, r3, r14..r17 and r19..r79 (W, the 67 registers either function or
+ * anything it calls writes); the models leave them at their value on entry. switch/natives/job218_test/liveproof/ (liveproof.py, run on the lifted
+ * module, 8 call sites, whole-module backward liveness, with a selftest and negative controls) shows none of W is read after either function
+ * returns before it is written, so the difference cannot be seen; the check run and the host tests compare every other register, r0, r1, r4..r13,
+ * r18 and r80..r127, exactly (j218_dead_after). A host build with -DJ218_TEST_POISON fills W with garbage after each native call.
+ *
  * What it replaces. The hooks are at the functions' entries (natives-switch.txt). A call the model takes does what
  * the lifted function does: the local store (the destination, the weight bytes, and for 0x16320 the 30 quadwords
  * it spills r80..r109 into below the stack pointer, which the lifted code restores unchanged), and the registers
@@ -62,13 +73,14 @@
  *
  * PS3_NATIVE_J218: 1 (default) on, 0 off (the lifted code), 2 a check run: every call the model takes runs on a
  * copy of the local store, then the lifted function runs on the real one and the two stores are compared whole
- * (and r0, r1, r80..r127 against what the call found, and r3 for a function that returns a value, k_fn[].ret);
- * the lifted result is what stays. For the loop 0x5814 (the lifted function cannot be run on its own: it goes on
+ * (and r0, r1, r80..r127 against the model's registers, and r3 for a function that returns a value, k_fn[].ret; the two
+ * samplers every register outside their proven-dead set W);
+ * the lifted result is what stays (for the samplers, W then takes the model's values, as in mode 1). For the loop 0x5814 (the lifted function cannot be run on its own: it goes on
  * to the rest of the job) the model runs on a copy of the store and of all 128 registers, the loop's lifted
  * statements (loop5814_pass) run on the real context, and the stores and every register are compared. The check
  * run's copy of the store is one buffer a thread, kept for the thread's life (freed when the thread ends).
  * PS3_NATIVE_J218_FN=<hex mask> chooses the functions (bit 0 0x16320, 1 0x17280, 2 0x1C510, 3 0x17780, 4 0x18B80, 5 the loop 0x5814, 6 0x13FC0,
- * 7 0x1A570, 8 0x179C0; default 1FF all): a function off its bit runs lifted (an on-device A/B of one model needs no rebuild).
+ * 7 0x1A570, 8 0x179C0, 9 0x19A20, 10 0x1B5F0; default 7FF all): a function off its bit runs lifted (an on-device A/B of one model needs no rebuild).
  * PS3_SPU_NATIVE=0 turns every native rewrite off. The stats line (every 16384 calls) counts, per function, the
  * calls the model took and declined, the groups by form and, in the check run, the calls compared and the ones
  * that differ. */
@@ -170,6 +182,44 @@ ALW V fcgt_(V x, V y) { return W_(spu_fcgt_lean(U_(x), U_(y))); }
 ALW V sel_(V a, V b, V mask) { return vbslq_u32(mask, b, a); }              /* selb: mask ? b : a */
 ALW V recip_(V a, V est) { return W_(spu_fi(U_(a), U_(est))); }             /* fi(a, frest/frsqest(a)) */
 
+/* The SPU's reciprocal and reciprocal square root ESTIMATES (frest, frsqest) on four lanes. The helpers of spu_helpers.h do them a lane at a time
+ * (a scalar table lookup each); here the exponent is arithmetic on the words and the 23-bit fraction comes from the same tables (32 entries a function
+ * of bits 22..18 for frest, 64 entries of bits 23..18 for frsqest), looked up as three byte planes with TBL. Bit for bit equal to spu_frest and
+ * spu_frsqest on every input: job218_test/est_test.c runs all 2^32 words through both. */
+static const uint8_t k_frest_hi[32] = { 0x7F, 0x7F, 0x70, 0x70, 0x63, 0x63, 0x57, 0x57, 0x4C, 0x4C, 0x43, 0x42, 0x3A, 0x39, 0x32, 0x31, 0x2A, 0x2A, 0x23, 0x23, 0x1D, 0x1D, 0x17, 0x17, 0x12, 0x12, 0x0D, 0x0D, 0x08, 0x08, 0x04, 0x04 };
+static const uint8_t k_frest_mid[32] = { 0xFB, 0x87, 0xEF, 0x8B, 0x8B, 0x3A, 0x92, 0x4A, 0xCA, 0x92, 0x0A, 0xD6, 0x2E, 0xFD, 0x15, 0xF1, 0xA9, 0x85, 0xD5, 0xBD, 0x85, 0x85, 0xAD, 0xAD, 0x45, 0x45, 0x39, 0x39, 0x85, 0x85, 0x1D, 0x1D };
+static const uint8_t k_frest_lo[32] = { 0xE0, 0xA6, 0x72, 0x40, 0x12, 0xEA, 0xC4, 0xA0, 0x7E, 0x62, 0x44, 0x2A, 0x12, 0xFA, 0xE4, 0xD2, 0xBE, 0xAC, 0x9A, 0x8E, 0x76, 0x76, 0x5A, 0x5A, 0x43, 0x43, 0x2D, 0x2D, 0x1A, 0x1A, 0x07, 0x07 };
+static const uint8_t k_frsqest_hi[64] = { 0x35, 0x34, 0x2F, 0x2F, 0x2A, 0x2A, 0x26, 0x26, 0x21, 0x21, 0x1E, 0x1E, 0x1A, 0x1A, 0x16, 0x16, 0x13, 0x13, 0x10, 0x10, 0x0E, 0x0E, 0x0B, 0x0B, 0x08, 0x08, 0x06, 0x06, 0x04, 0x04, 0x02, 0x02, 0x7F, 0x7F, 0x78, 0x78, 0x71, 0x71, 0x6A, 0x6A, 0x64, 0x64, 0x5F, 0x5F, 0x5A, 0x5A, 0x55, 0x55, 0x51, 0x51, 0x4C, 0x4C, 0x48, 0x48, 0x45, 0x45, 0x41, 0x41, 0x3E, 0x3E, 0x3A, 0x3A, 0x37, 0x37 };
+static const uint8_t k_frsqest_mid[64] = { 0x01, 0xE9, 0x99, 0x99, 0xA5, 0xA5, 0x19, 0x19, 0xE4, 0xE4, 0x00, 0x00, 0x5C, 0x5C, 0xF8, 0xF8, 0xCC, 0xCC, 0xCC, 0xCC, 0x00, 0x00, 0x58, 0x58, 0xD4, 0xD4, 0x74, 0x74, 0x30, 0x30, 0x0C, 0x0C, 0xFD, 0xD1, 0x59, 0x3D, 0x55, 0x55, 0xE5, 0xE5, 0xF5, 0xF5, 0x71, 0x71, 0x4D, 0x4D, 0x81, 0x81, 0x05, 0x05, 0xC8, 0xC8, 0xD0, 0xD0, 0x10, 0x10, 0x80, 0x80, 0x24, 0x24, 0xF4, 0xF4, 0xE8, 0xE8 };
+static const uint8_t k_frsqest_lo[64] = { 0x60, 0x54, 0x3D, 0x3D, 0x23, 0x23, 0x0D, 0x0D, 0xF9, 0xF9, 0xE9, 0xE9, 0xD9, 0xD9, 0xCB, 0xCB, 0xC0, 0xC0, 0xB3, 0xB3, 0xAA, 0xAA, 0xA1, 0xA1, 0x98, 0x98, 0x91, 0x91, 0x89, 0x89, 0x83, 0x83, 0xF4, 0xDE, 0xC8, 0xBA, 0x9C, 0x9C, 0x7C, 0x7C, 0x61, 0x61, 0x49, 0x49, 0x33, 0x33, 0x1F, 0x1F, 0x0F, 0x0F, 0xFE, 0xFE, 0xF0, 0xF0, 0xE4, 0xE4, 0xD7, 0xD7, 0xCC, 0xCC, 0xC3, 0xC3, 0xBA, 0xBA };
+
+ALW V frest_(V x)
+{
+    const V e = vandq_u32(vshrq_n_u32(x, 23), K_(0xFFu));
+    const uint8x16_t ix = vreinterpretq_u8_u32(vandq_u32(vshrq_n_u32(x, 18), K_(0x1Fu)));        /* the index in each lane's low byte, the other bytes name entry 0 */
+    const uint8x16x2_t th = { { vld1q_u8(k_frest_hi), vld1q_u8(k_frest_hi + 16) } }, tm = { { vld1q_u8(k_frest_mid), vld1q_u8(k_frest_mid + 16) } },
+                       tl = { { vld1q_u8(k_frest_lo), vld1q_u8(k_frest_lo + 16) } };
+    const V hi = vandq_u32(vreinterpretq_u32_u8(vqtbl2q_u8(th, ix)), K_(0xFFu)), mid = vandq_u32(vreinterpretq_u32_u8(vqtbl2q_u8(tm, ix)), K_(0xFFu)),
+            lo = vandq_u32(vreinterpretq_u32_u8(vqtbl2q_u8(tl, ix)), K_(0xFFu));
+    const V frac = vorrq_u32(vorrq_u32(vshlq_n_u32(hi, 16), vshlq_n_u32(mid, 8)), lo);
+    /* the result's exponent: 255 for a zero (or denormal) operand, 0 from exponent 253 up, else 253 - e */
+    const V rexp = vbslq_u32(vceqzq_u32(e), K_(255u), vbicq_u32(vsubq_u32(K_(253u), e), vcgeq_u32(e, K_(253u))));
+    return vorrq_u32(vandq_u32(x, K_(0x80000000u)), vorrq_u32(vshlq_n_u32(rexp, 23), frac));
+}
+ALW V frsqest_(V x)
+{
+    const V e = vandq_u32(vshrq_n_u32(x, 23), K_(0xFFu));
+    const uint8x16_t ix = vreinterpretq_u8_u32(vandq_u32(vshrq_n_u32(x, 18), K_(0x3Fu)));
+    const uint8x16x4_t th = { { vld1q_u8(k_frsqest_hi), vld1q_u8(k_frsqest_hi + 16), vld1q_u8(k_frsqest_hi + 32), vld1q_u8(k_frsqest_hi + 48) } },
+                       tm = { { vld1q_u8(k_frsqest_mid), vld1q_u8(k_frsqest_mid + 16), vld1q_u8(k_frsqest_mid + 32), vld1q_u8(k_frsqest_mid + 48) } },
+                       tl = { { vld1q_u8(k_frsqest_lo), vld1q_u8(k_frsqest_lo + 16), vld1q_u8(k_frsqest_lo + 32), vld1q_u8(k_frsqest_lo + 48) } };
+    const V hi = vandq_u32(vreinterpretq_u32_u8(vqtbl4q_u8(th, ix)), K_(0xFFu)), mid = vandq_u32(vreinterpretq_u32_u8(vqtbl4q_u8(tm, ix)), K_(0xFFu)),
+            lo = vandq_u32(vreinterpretq_u32_u8(vqtbl4q_u8(tl, ix)), K_(0xFFu));
+    const V frac = vorrq_u32(vorrq_u32(vshlq_n_u32(hi, 16), vshlq_n_u32(mid, 8)), lo);
+    const V rexp = vbslq_u32(vceqzq_u32(e), K_(255u), vsubq_u32(K_(190u), vshrq_n_u32(vaddq_u32(e, K_(1u)), 1)));      /* 255 for a zero operand, else 190 - (e + 1) / 2 */
+    return vorrq_u32(vshlq_n_u32(rexp, 23), frac);
+}
+
 /* sin(angle) polynomial: fma(fma(fma(fma(s7, y, s5), y, s3), y, s1), y, 1) */
 ALW V sinp_(int m, spu_spec_acc* c, V y)
 {
@@ -199,7 +249,7 @@ ALW void weights_(const int m, spu_spec_acc* c, uint32_t wa4, uint32_t wb4, V tt
     const V mx = sel_(wa, wb, gt);                                            /* max(wa, wb) */
     /* both weights zero: the factor is +0 whatever the reciprocal is (its numerator is +0), so take 1/1 */
     const V mp = sel_(mx, one, vceqzq_u32(vandq_u32(mx, K_(0x7F800000u))));
-    const V e0 = recip_(mp, W_(spu_frest(U_(mp))));
+    const V e0 = recip_(mp, frest_(mp));
     const V e1 = FMA(FNMS(mp, e0, one), e0, e0);                              /* one Newton step */
     const V num = sel_(FM(tt, wb), FS(FMA(tt, wa, wb), wa), gt);
     const V s = FM(num, e1);                                                  /* the blend factor of each joint */
@@ -239,7 +289,7 @@ ALW void blend_group(const int m, spu_spec_acc* c, const V* a, const V* b, uint3
     const V par = fcgt_(x, K_(F_PARA));                                       /* nearly parallel */
     const V xs = sel_(x, K_(F_HALF), par);                                    /* a parallel joint's angle chain is discarded */
     const V u = FS(one, xs);
-    const V rs = recip_(u, W_(spu_frsqest(U_(u))));                           /* 1/sqrt(1 - |dot|) */
+    const V rs = recip_(u, frsqest_(u));                           /* 1/sqrt(1 - |dot|) */
     V ac = FM(xs, K_(F_AC3));
     ac = FNMS(xs, ac, K_(F_AC2));
     ac = FNMS(xs, ac, K_(F_AC1));
@@ -248,7 +298,7 @@ ALW void blend_group(const int m, spu_spec_acc* c, const V* a, const V* b, uint3
     const V om = FS(one, s);
     const V sth = FM(s, th), omt = FM(om, th);
     const V sn = FM(sinp_(m, c, FM(th, th)), th);                             /* sin(angle) */
-    const V rc = recip_(sn, W_(spu_frest(U_(sn))));
+    const V rc = recip_(sn, frest_(sn));
     const V kb = sel_(FM(FM(sinp_(m, c, FM(sth, sth)), sth), rc), s, par);    /* weight of B */
     const V ka = sel_(FM(FM(sinp_(m, c, FM(omt, omt)), omt), rc), om, par);   /* weight of A */
     /* joints */
@@ -425,7 +475,7 @@ ALW V q3_w(const int m, spu_spec_acc* acc, V a, V b, V cc, uint32_t flag)
         zl = vorrq_u32(vceqzq_u32(vandq_u32(t, K_(0x7F800000u))), vcgeq_u32(mx, K_(0x40000000u)));
         t = sel_(t, one, zl);
     }
-    const V r = recip_(t, W_(spu_frsqest(U_(t))));
+    const V r = recip_(t, frsqest_(t));
     const V p = fm_(m, acc, t, r), h = fm_(m, acc, r, K_(F_HALF));
     const V g = fma_(m, acc, h, fnms_(m, acc, p, r, one), r);
     return vbicq_u32(fm_(m, acc, g, t), zl);
@@ -615,21 +665,59 @@ static const uint32_t k_loop_pat[3][4] = {      /* r17, r19, r20 as the job hold
 
 /* ---------------------------------------------------------------------------------- the calls */
 enum { DECL_NONE = 0, DECL_ARGS, DECL_OVERLAP, DECL_FPCR, DECL_SHORT, DECL_N };   /* short: a loop of one pass */
-enum { FN_BLEND = 0, FN_CHAN, FN_Q3, FN_XFORM, FN_MATMUL, FN_LOOP, FN_COPY, FN_Q15, FN_HIER, FN_N };
+enum { FN_BLEND = 0, FN_CHAN, FN_Q3, FN_XFORM, FN_MATMUL, FN_LOOP, FN_COPY, FN_Q15, FN_HIER, FN_T15, FN_TRKG, FN_N };
 typedef struct {
     unsigned long long calls, native, declined[DECL_N], groups, spec, exact, cmp, bad, regbad, map;
 } Stat;                                                    /* groups: all; on the spec form; redone exact */
-static Stat s_st[FN_N];
+/* The statistics are kept a thread (no atomic read-modify-write per call: the workers run these natives thousands of times a frame and one shared counter line
+ * would bounce between their cores); the blocks of all threads are summed when the stats line is made. */
+typedef struct StatBlk { Stat st[FN_N]; unsigned long long calls; struct StatBlk* next; } StatBlk;
+static StatBlk* s_blks;                                    /* every thread's block (pushed once, never freed) */
+static _Thread_local StatBlk* t_blk;
+static StatBlk s_blk_fallback;                             /* when no block can be had: shared and racy, only counts are wrong */
+static StatBlk* blk_get(void)
+{
+    StatBlk* b = t_blk;
+    if (__builtin_expect(!b, 0)) {
+        b = (StatBlk*)calloc(1, sizeof *b);
+        if (!b) b = &s_blk_fallback;
+        else {
+            StatBlk* h = __atomic_load_n(&s_blks, __ATOMIC_RELAXED);
+            do { b->next = h; } while (!__atomic_compare_exchange_n(&s_blks, &h, b, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        }
+        t_blk = b;
+    }
+    return b;
+}
+#define s_st (blk_get()->st)
+static Stat stat_total(int f)                              /* the sum over the threads of function f's counters */
+{
+    Stat t;
+    memset(&t, 0, sizeof t);
+    for (const StatBlk* b = __atomic_load_n(&s_blks, __ATOMIC_ACQUIRE); b; b = b->next) {
+        const Stat* s = &b->st[f];
+        t.calls += s->calls; t.native += s->native; t.groups += s->groups; t.spec += s->spec; t.exact += s->exact; t.cmp += s->cmp; t.bad += s->bad;
+        t.regbad += s->regbad; t.map += s->map;
+        for (int d = 0; d < DECL_N; d++) t.declined[d] += s->declined[d];
+    }
+    return t;
+}
+static unsigned long long stat_calls(void)
+{
+    unsigned long long n = 0;
+    for (const StatBlk* b = __atomic_load_n(&s_blks, __ATOMIC_ACQUIRE); b; b = b->next) n += b->calls;
+    return n;
+}
 /* ret: returns a value in r3. xr: registers r2..r79 of the volatile set that a caller can still read after the call (the
  * static liveness over every call site of the job found none for the others) and that the native therefore sets as the
  * lifted function does: the check run compares them (copy: r13..r16, the shift count and the copies of its arguments). */
 static const struct { const char* name; uint32_t addr; int ret; uint8_t xr[4]; } k_fn[FN_N] = {
     { "blend", 0x16320u, 0, {0} }, { "channel", 0x17280u, 0, {0} }, { "quat3", 0x1C510u, 0, {0} }, { "xform", 0x17780u, 0, {0} },
     { "matmul", 0x18B80u, 0, {0} }, { "xloop", 0x5814u, 0, {0} }, { "copy", 0x13FC0u, 0, { 13, 14, 15, 16 } },
-    { "quat15", 0x1A570u, 0, {0} }, { "hier", 0x179C0u, 0, {0} } };
+    { "quat15", 0x1A570u, 0, {0} }, { "hier", 0x179C0u, 0, {0} }, { "track15", 0x19A20u, 0, {0} }, { "trackg", 0x1B5F0u, 0, {0} } };
 
 #define OVL(l1, h1, l2, h2) ((l1) < (h2) && (l2) < (h1))
-#define ADD(f, n) do { if (n) __atomic_fetch_add(&(f), (n), __ATOMIC_RELAXED); } while (0)
+#define ADD(f, n) do { if (n) (f) += (n); } while (0)       /* the counters are the calling thread's own (s_st) */
 
 /* the weights and flags of group k: the four bytes at p + 4k, or 255 each (flags: 0) where the array is absent */
 static inline uint32_t grp4(const uint8_t* ls, uint32_t p, uint32_t k, uint32_t absent)
@@ -733,6 +821,11 @@ static J218_FN_ATTR int j218_chan(const u128* gpr, uint8_t* ls, int* why)
 /* the stack frame's spills of r80..r(80+cnt-1) (below sp, the first thing the job's code does) */
 static void spill_regs(const u128* gpr, uint8_t* ls, uint32_t sp, int cnt)
 {
+    if (__builtin_expect(sp >= 0x10u * (uint32_t)cnt && sp <= SPU_LS_SIZE && !(sp & 15u), 1)) {   /* no wrap, quadword aligned: the area is one run, r80 at the top */
+        uint8_t* const base = ls + sp - 0x10u * (uint32_t)cnt;
+        for (int i = 0; i < cnt; i++) vst1q_u8(base + 0x10u * (uint32_t)(cnt - 1 - i), vrev32q_u8(vreinterpretq_u8_u32(vld1q_u32(gpr[80 + i]._u32))));
+        return;
+    }
     for (int i = 0; i < cnt; i++) SQ(ls, (sp - 0x10u * (uint32_t)(i + 1)) & (SPU_LS_MASK & ~0xFu), W_(gpr[80 + i]));
 }
 
@@ -964,7 +1057,7 @@ ALW void q15_set(const int m, spu_spec_acc* c, V h, V w, V* a_, V* b_, V* c_, V*
     V t = fnms_(m, c, a, a, one);
     t = fnms_(m, c, b, b, t);
     t = fnms_(m, c, cc, cc, t);
-    const V r = recip_(t, W_(spu_frsqest(U_(t))));
+    const V r = recip_(t, frsqest_(t));
     const V p = fm_(m, c, t, r), hh = fm_(m, c, r, K_(F_HALF));
     const V g = fma_(m, c, hh, fnms_(m, c, p, r, one), r);
     *a_ = a; *b_ = b; *c_ = cc; *t_ = t;
@@ -1093,8 +1186,8 @@ ALW V fa_(int m, spu_spec_acc* c, V x, V y)
     if (m == M_RAW) { float32x4_t f = FV_(x); OPAQUE_(f); return UV_(vaddq_f32(f, FV_(y))); }
     return m == M_SPEC ? W_(spu_fa_spec(U_(x), U_(y), c)) : W_(spu_fa_lean(U_(x), U_(y)));
 }
-ALW V est_(V x) { return W_(spu_frest(U_(x))); }
-ALW V rsqest_(V x) { return W_(spu_frsqest(U_(x))); }
+ALW V est_(V x) { return frest_(x); }
+ALW V rsqest_(V x) { return frsqest_(x); }
 
 /* One group of four joints (lane = joint). pq0 / pt / pps: the parents' rotation, translation, scale quadwords; qps: the parents'
  * local scale (reciprocated); lq0 / lt / lsc: the joints' own local rotation, translation, scale; flag: the inverse-scale masks.
@@ -1344,6 +1437,518 @@ static J218_FN_ATTR int j218_hier(const u128* gpr, uint8_t* ls, int* why)
     return 1;
 }
 
+/* ---------------------------------------------------------------------------------- 0x19A20, 0x1B5F0: keyframe tracks */
+/* What 0x19A20 does. It samples rotation tracks. A track (an "item") is a bitmap of the frames that have a keyframe, in the stream r3 points
+ * at (a BIT position, one for each of the four lanes of r3: item k starts at bit r3[k]; the next pass of four starts 4 * r20 bits on), and
+ * the keyframes themselves, 48-bit records (see 0x1A570: a halfword and a word, three 15-bit components of a unit quaternion and the index
+ * of the one that is rebuilt), in three arrays: r14 = the stream of the keyframes of all items one after the other, r15 = a first
+ * record for each item and r16 = a last record for each item (lane k of r14, r15, r16 = a byte address; the passes advance r15 and r16
+ * by 24 and r14 by 6 * the keyframes of the items just done). The call samples every item at one time:
+ *     r4..r7 = the four words of a mask A, r8..r11 = the words of a mask B (lane k = item k's; the lifted code ANDs them with the item's
+ *     128-bit window of the bitmap)   r12 = the current frame (a number a lane)   r13 = the fraction of a frame (a float a lane)
+ *     r17 = the number of items   r18 = the joint array (a joint is 48 bytes; the quaternion its first quadword)
+ *     r19 = the slot array (a halfword each: the joint number)   r20 = the item's width in bits
+ * With nA = popcount(window & A) keyframes in the item and nB = popcount(window & B) of them at or before the frame, the previous keyframe
+ * is record nB - 1 of the item's run in r14 (r15's record when nB = 0) and the next one record nB (r16's when nB = nA); the time between them
+ * comes from the positions of the last set bit of window & B and the first of window & A & ~B (counted by clz over the four words, the
+ * lifted code's own sums: the code below is those sums), t = (r13 + frames since the previous) / (frames between). The two quaternions
+ * (each three decoded components and the rebuilt one placed by the index, as 0x1A570 does) are blended along the shorter arc by the
+ * job's arccos / sine polynomials, the same code as 0x16320 (blend_group), and stored to the joint each slot names. Four items a pass,
+ * the last pass in full (the padding items are decoded and stored like the others, from whatever the stream and the slot array hold).
+ * It spills r80..r111 below the stack pointer and restores them, and leaves r2..r79 to the caller (none is read after: live.py over
+ * the call sites in 0x1996C and 0x18F08).
+ * The lifted function is a software pipeline: the data of the next pass (bitmap windows, records, slots) is read BEFORE the stores of the
+ * pass before. The model reads everything of the call first and stores last, in the lifted order (pass by pass, items 3 0 2 1), and
+ * declines when a store could land on anything the call reads (the bitmaps, the records, the slots) or on the spilled registers.
+ * Floats: the raw form when each rebuilt component's radicand is a normal number of either sign in [2^-100, 2^100] in magnitude (the
+ * estimates are then fed a number whose reciprocal root and every product below it are normal numbers: a radicand below zero comes
+ * from a decoded record whose three components are more than a unit long, and is not clamped here), |t| <= 8 and the time quantities in
+ * range; otherwise the speculative form, then the exact one (as 0x16320). */
+#define TRK_MAXN 1024u                                     /* items a call (the model keeps the results of a call until its stores: a buffer a thread, made on first use) */
+static const PoolQ k_pool_t15[] = {
+    PQ(0x1E140u, 0x10111213u, 0x14151617u, 0x18191A1Bu, 0x1C1D1E1Fu), PQ(0x1E150u, 0x0C0D0E0Fu, 0x1C1D1E1Fu, 0x08090A0Bu, 0x18191A1Bu),
+    PQ(0x1E170u, 0x08090A0Bu, 0x18191A1Bu, 0x0C0D0E0Fu, 0x1C1D1E1Fu), PQ(0x1E180u, 0x08090A0Bu, 0x0C0D0E0Fu, 0x10111213u, 0x14151617u),
+    PQ(0x1E1A0u, 0x04050607u, 0x14151617u, 0x00010203u, 0x10111213u), PQ(0x1E1C0u, 0x03070B0Fu, 0x03070B0Fu, 0x03070B0Fu, 0x03070B0Fu),
+    PQ(0x1E1D0u, 0x00010203u, 0x10111213u, 0x04050607u, 0x14151617u), PQ(0x1E1E0u, 0x00010203u, 0x04050607u, 0x18191A1Bu, 0x1C1D1E1Fu),
+    PQ(0x1E1F0u, 0x00010203u, 0x04050607u, 0x08090A0Bu, 0x0C0D0E0Fu), PQ(0x1E200u, 0x00010203u, 0x00010203u, 0x00010203u, 0x00010203u),
+    PQ(0x1E340u, 0xE0000000u, 0xE0000000u, 0xE0000000u, 0xE0000000u), PQ(0x1E350u, 0xBE2AAAABu, 0xBE2AAAABu, 0xBE2AAAABu, 0xBE2AAAABu),
+    PQ(0x1E360u, 0xB9500C03u, 0xB9500C03u, 0xB9500C03u, 0xB9500C03u), PQ(0x1E370u, 0x80808080u, 0x80808080u, 0x80800001u, 0x80801011u),
+    PQ(0x1E380u, 0x80808080u, 0x80808080u, 0x02030405u, 0x12131415u), PQ(0x1E390u, 0x80800001u, 0x80801011u, 0x80808080u, 0x80808080u),
+    PQ(0x1E3A0u, 0x80800001u, 0x80800203u, 0x80800405u, 0x80800607u), PQ(0x1E3B0u, 0x3FC90FDAu, 0x3FC90FDAu, 0x3FC90FDAu, 0x3FC90FDAu),
+    PQ(0x1E3C0u, 0x3E5BBFCAu, 0x3E5BBFCAu, 0x3E5BBFCAu, 0x3E5BBFCAu), PQ(0x1E3D0u, 0x3DB63A9Eu, 0x3DB63A9Eu, 0x3DB63A9Eu, 0x3DB63A9Eu),
+    PQ(0x1E3E0u, 0x3D4D8392u, 0x3D4D8392u, 0x3D4D8392u, 0x3D4D8392u), PQ(0x1E3F0u, 0x3C088887u, 0x3C088887u, 0x3C088887u, 0x3C088887u),
+    PQ(0x1E400u, 0x3638B94Fu, 0x3638B94Fu, 0x3638B94Fu, 0x3638B94Fu), PQ(0x1E410u, 0x13808080u, 0x03178080u, 0x03071B80u, 0x03070B1Fu),
+    PQ(0x1E420u, 0x02030405u, 0x12131415u, 0x80808080u, 0x80808080u),
+};
+static inline uint64_t be64_(const uint8_t* p) { uint64_t v; memcpy(&v, p, 8); return __builtin_bswap64(v); }
+
+typedef struct { uint32_t A[4][4], B[4][4]; } TrkMask;     /* [lane][word]: mask words r4..r7 (A) and r8..r11 (B) */
+typedef struct { uint32_t nA, nB, y1, y2; } TrkInt;
+
+static inline void trk_masks(const u128* g, TrkMask* m)
+{
+    for (int k = 0; k < 4; k++) for (int w = 0; w < 4; w++) { m->A[k][w] = g[4 + w]._u32[k]; m->B[k][w] = g[8 + w]._u32[k]; }
+}
+
+/* One item of a pass: the 128 bits of the bitmap that start at bit pos (the lifted code's two quadword loads, byte-rotated and bit-
+ * rotated), the keyframe counts under the two masks, and the two position sums. y1 = 127 - (the stream index of the last set bit of
+ * window & B) and y2 = the stream index of the first set bit of window & A & ~B (128 + for none, a position outside A counts as set):
+ * the lifted code's sums over the four words (c[w] = 31 - the index inside the word, or 32 for a word without one; cl[w] = the index inside
+ * the word). The four words go through NEON together (a popcount of the masked window, a clz of the isolated lowest set bit and of the
+ * first candidate), the sums are then made from the lanes. */
+ALW TrkInt trk_ints(const uint8_t* ls, uint32_t pos, const uint32_t* Am, const uint32_t* Bm)
+{
+    const uint8_t* p = ls + (pos >> 3);
+    uint64_t hi = be64_(p), lo = be64_(p + 8);
+    const unsigned s = pos & 7u;
+    if (s) { const uint64_t ext = p[16]; hi = (hi << s) | (lo >> (64 - s)); lo = (lo << s) | (ext >> (8 - s)); }
+    const V W = vcombine_u32(vcreate_u32((hi >> 32) | (hi << 32)), vcreate_u32((lo >> 32) | (lo << 32)));      /* words 0..3 in lanes 0..3 */
+    const V A = vld1q_u32(Am), B = vld1q_u32(Bm);
+    const V a = vandq_u32(W, A), b = vandq_u32(W, B);
+    TrkInt o;
+    o.nA = vaddvq_u8(vcntq_u8(vreinterpretq_u8_u32(a)));
+    o.nB = vaddvq_u8(vcntq_u8(vreinterpretq_u8_u32(b)));
+    const V lb = vclzq_u32(vandq_u32(b, vsubq_u32(K_(0), b)));                  /* the stream index of the word's last set bit of window & B, 32 for none */
+    const V cl = vclzq_u32(vorrq_u32(vbicq_u32(a, B), vmvnq_u32(A)));           /* the index of the first set bit of window & A & ~B or outside A, 32 for none */
+    const V e = vceqq_u32(lb, K_(32)), f = vceqq_u32(cl, K_(32));
+    const V c = vbslq_u32(e, K_(32), vsubq_u32(K_(31), lb));
+    uint32_t cv[4], ev[4], clv[4], fv[4];
+    vst1q_u32(cv, c); vst1q_u32(ev, e); vst1q_u32(clv, cl); vst1q_u32(fv, f);
+    o.y1 = cv[3] + (ev[3] & cv[2]) + (ev[3] & ev[2] & cv[1]) + (ev[3] & ev[2] & ev[1] & cv[0]);
+    o.y2 = clv[0] + (fv[0] & clv[1]) + (fv[0] & fv[1] & clv[2]) + (fv[0] & fv[1] & fv[2] & clv[3]);
+    return o;
+}
+
+/* cuflt(u, 155): an unsigned integer as a float, truncated (exact below 2^24) */
+ALW V u2f_(V u) { return vmaxvq_u32(u) < 0x1000000u ? UV_(vcvtq_f32_u32(u)) : W_(spu_cuflt(U_(u), 155)); }
+
+/* a rebuilt quaternion's four components in their places: the stored components a b c in order, the rebuilt one w at index i (lane word) */
+ALW void trk_place(V idx, V a, V b, V c, V w, V* o)
+{
+    const V m1 = vcgtq_u32(idx, K_(0)), m2 = vcgtq_u32(idx, K_(1)), m3 = vcgtq_u32(idx, K_(2));
+    const V n180 = sel_(a, w, m1), n194 = sel_(b, n180, m2);
+    o[0] = sel_(w, a, m1);
+    o[1] = sel_(n180, b, m2);
+    o[2] = sel_(n194, c, m3);
+    o[3] = sel_(c, n194, m3);
+}
+
+/* the blend of two quaternions X and Y (four lanes) by the fraction s along the shorter arc: 0x16320's rotation code (blend_group) */
+ALW void trk_slerp(const int m, spu_spec_acc* c, const V* X, const V* Y, V s, V* out)
+{
+#define FM(x, y)       fm_(m, c, (x), (y))
+#define FS(x, y)       fs_(m, c, (x), (y))
+#define FMA(x, y, z)   fma_(m, c, (x), (y), (z))
+#define FNMS(x, y, z)  fnms_(m, c, (x), (y), (z))
+    const V one = K_(F_ONE);
+    const V dot = FMA(X[3], Y[3], FMA(X[2], Y[2], FMA(X[1], Y[1], FM(X[0], Y[0]))));
+    const V sg = sel_(one, K_(F_NEG1), fcgt_(W_(spu_zero()), dot));           /* -1 where dot < 0: the shorter arc */
+    const V x = FM(dot, sg);
+    const V par = fcgt_(x, K_(F_PARA));                                       /* nearly parallel: the factors are 1 - s and s */
+    const V xs = sel_(x, K_(F_HALF), par);                                    /* a parallel lane's angle chain is discarded */
+    const V u = FS(one, xs);
+    const V rs = recip_(u, frsqest_(u));
+    V ac = FM(xs, K_(F_AC3));
+    ac = FNMS(xs, ac, K_(F_AC2));
+    ac = FNMS(xs, ac, K_(F_AC1));
+    ac = FNMS(xs, ac, K_(F_AC0));
+    const V th = FM(ac, FNMS(rs, xs, rs));
+    const V om = FS(one, s);
+    const V sth = FM(s, th), omt = FM(om, th);
+    const V sn = FM(sinp_(m, c, FM(th, th)), th);
+    const V rc = recip_(sn, frest_(sn));
+    const V kb = sel_(FM(FM(sinp_(m, c, FM(sth, sth)), sth), rc), s, par);
+    const V ka = sel_(FM(FM(sinp_(m, c, FM(omt, omt)), omt), rc), om, par);
+    for (int j = 0; j < 4; j++) out[j] = flush_(m, FMA(FM(Y[j], sg), kb, FM(X[j], ka)));
+#undef FM
+#undef FS
+#undef FMA
+#undef FNMS
+}
+
+/* one pass of 0x19A20 on form m (the four items' previous / next records hX, wX / hY, wY; the times n150 and f2; r13). Gives the four
+ * blended components (lane = item) and, for the raw form's bounds, the radicands, n210 and t. */
+ALW void trk15_float(const int m, spu_spec_acc* c, V hX, V wX, V hY, V wY, V r13, V n150, V f2, V* out, V* tx_, V* ty_, V* n210_, V* s_)
+{
+    const V one = K_(F_ONE);
+    V xa, xb, xc, xw, ya, yb, yc, yw;
+    q15_set(m, c, hX, wX, &xa, &xb, &xc, &xw, tx_);
+    q15_set(m, c, hY, wY, &ya, &yb, &yc, &yw, ty_);
+    V X[4], Y[4];
+    trk_place(vandq_u32(wX, K_(3)), xa, xb, xc, xw, X);
+    trk_place(vandq_u32(wY, K_(3)), ya, yb, yc, yw, Y);
+    const V n210 = fa_(m, c, n150, f2);                                       /* frames between the two keyframes */
+    const V e0 = recip_(n210, frest_(n210));
+    const V e1 = fma_(m, c, fnms_(m, c, n210, e0, one), e0, e0);
+    const V s = fm_(m, c, fa_(m, c, r13, n150), e1);                          /* t */
+    *n210_ = n210; *s_ = s;
+    trk_slerp(m, c, X, Y, s, out);
+}
+
+typedef struct { V outq[TRK_MAXN / 4][4]; uint32_t at[TRK_MAXN / 4][4]; } TrkBuf;
+static _Thread_local TrkBuf* t_trk;                        /* 20 KB a thread, made on first use (a thread's static TLS stays small; never freed, like t_hmap) */
+static TrkBuf* trk_buf(void)
+{
+    if (!t_trk) {
+        void* const raw = malloc(sizeof(TrkBuf) + 16u);
+        if (raw) t_trk = (TrkBuf*)(((uintptr_t)raw + 15u) & ~(uintptr_t)15u);
+    }
+    return t_trk;
+}
+
+#define TRK_UNROLL _Pragma("clang loop unroll(full)")          /* the four lanes of a pass: straight-line code */
+#ifndef TRK_PASS_ATTR
+#define TRK_PASS_ATTR static inline                        /* (an analysis build: -DTRK_PASS_ATTR='static __attribute__((noinline))' makes a pass a function of its own) */
+#endif
+/* what a call has read so far (byte ranges, for the hazard check) and the running sums of its passes */
+typedef struct {
+    uint32_t cum;                                          /* 0x19A20: the keyframes of the items of the passes before (r14 advances 6 bytes each) */
+    uint32_t p14, p15, p16;                                /* 0x1B5F0: the bit positions of the three arrays at this pass */
+    uint32_t bLo, bHi, k14Lo, k14Hi, k15Lo, k15Hi, k16Lo, k16Hi;
+    unsigned nspec, nexact;
+} TrkAcc;
+static inline void trk_acc_init(TrkAcc* a)
+{
+    memset(a, 0, sizeof *a);
+    a->bLo = a->k14Lo = a->k15Lo = a->k16Lo = ~0u;
+}
+#define TRK_NOTE(lo, hi, a0, a1) do { if ((a0) < (lo)) (lo) = (a0); if ((a1) > (hi)) (hi) = (a1); } while (0)
+/* the call's arguments */
+typedef struct {
+    TrkMask M;
+    V r13;
+    uint32_t r3l[4], r12l[4], r14l[4], r15l[4], r16l[4];
+    uint32_t stride, slp, dst, hdp;
+    int slerp;
+} TrkCtx;
+
+/* one pass of 0x19A20: the four items' counts and keyframe addresses, the blended quaternions (oq, items' quadwords) and the store addresses (at) */
+TRK_PASS_ATTR int trk15_pass(const uint8_t* ls, const TrkCtx* c, TrkAcc* a, uint32_t g, V* oq, uint32_t* at, int* why)
+{
+    const uint64_t lim = SPU_LS_SIZE;
+    const uint32_t QM = SPU_LS_MASK & ~15u;
+    TrkInt ti[4];
+    uint32_t pv[4], nx[4], u1[4], u2[4], tot = 0, cum_k = 0;
+    TRK_UNROLL
+    for (int k = 0; k < 4; k++) {
+        const uint32_t pos = c->r3l[k] + g * 4u * c->stride;
+        if (pos >= (uint32_t)(lim - 24u) * 8u) { *why = DECL_ARGS; return 0; }
+        ti[k] = trk_ints(ls, pos, c->M.A[k], c->M.B[k]);
+        TRK_NOTE(a->bLo, a->bHi, pos >> 3, (pos >> 3) + 17u);
+        tot += ti[k].nA;
+    }
+    TRK_UNROLL
+    for (int k = 0; k < 4; k++) {
+        const uint32_t idx = cum_k + ti[k].nB;             /* the keyframes of the items before + those of this item up to the frame */
+        cum_k += ti[k].nA;
+        const uint32_t base = c->r14l[k] + 6u * (a->cum + idx);
+        const int from14p = ti[k].nB != 0, from14n = ti[k].nB != ti[k].nA;
+        pv[k] = from14p ? base - 6u : c->r15l[k] + 24u * g;
+        nx[k] = from14n ? base : c->r16l[k] + 24u * g;
+        if (pv[k] + 8ull > lim || nx[k] + 8ull > lim) { *why = DECL_ARGS; return 0; }
+        if (from14p) TRK_NOTE(a->k14Lo, a->k14Hi, pv[k], pv[k] + 6u); else TRK_NOTE(a->k15Lo, a->k15Hi, pv[k], pv[k] + 6u);
+        if (from14n) TRK_NOTE(a->k14Lo, a->k14Hi, nx[k], nx[k] + 6u); else TRK_NOTE(a->k16Lo, a->k16Hi, nx[k], nx[k] + 6u);
+        u1[k] = ti[k].y1 + c->r12l[k] - 128u;              /* frames since the previous keyframe, less one: y1 - (128 - r12) */
+        u2[k] = ti[k].y2 + 1u - c->r12l[k];                /* the next keyframe's frame + 1 - r12 */
+    }
+    a->cum += tot;
+    uint32_t hX[4], wX[4], hY[4], wY[4];
+    TRK_UNROLL
+    for (int k = 0; k < 4; k++) {
+        hX[k] = be16(ls + pv[k]); wX[k] = be32(ls + pv[k] + 2);
+        hY[k] = be16(ls + nx[k]); wY[k] = be32(ls + nx[k] + 2);
+    }
+    const V vhX = vld1q_u32(hX), vwX = vld1q_u32(wX), vhY = vld1q_u32(hY), vwY = vld1q_u32(wY);
+    const V vu1 = vld1q_u32(u1), vu2 = vld1q_u32(u2);
+    const V n150 = u2f_(vu1), f2 = u2f_(vu2), r13 = c->r13;
+    V o[4], tx, ty, n210, s;
+    spu_spec_acc acc = SPU_SPEC_INIT();
+    int raw = vmaxvq_u32(vmaxq_u32(vu1, vu2)) < 0x1000000u && vmaxvq_u32(vandq_u32(r13, K_(0x7FFFFFFFu))) < 0x7F800000u;
+    if (raw) {
+        trk15_float(M_RAW, &acc, vhX, vwX, vhY, vwY, r13, n150, f2, o, &tx, &ty, &n210, &s);
+        raw = vmaxvq_u32(vsubq_u32(vandq_u32(tx, K_(0x7FFFFFFFu)), K_(0x0D800000u))) < (201u << 23) &&
+              vmaxvq_u32(vsubq_u32(vandq_u32(ty, K_(0x7FFFFFFFu)), K_(0x0D800000u))) < (201u << 23) &&
+              vmaxvq_u32(vsubq_u32(n210, K_(0x33800000u))) < 0x18000000u && vmaxvq_u32(vandq_u32(s, K_(0x7FFFFFFFu))) <= RAW_TMAX;
+    }
+    if (!raw) {
+        a->nspec++;
+        trk15_float(M_SPEC, &acc, vhX, vwX, vhY, vwY, r13, n150, f2, o, &tx, &ty, &n210, &s);
+        if (__builtin_expect(!SPU_SPEC_OK(acc), 0)) { trk15_float(M_EXACT, &acc, vhX, vwX, vhY, vwY, r13, n150, f2, o, &tx, &ty, &n210, &s); a->nexact++; }
+    }
+    tr4(o[0], o[1], o[2], o[3], &oq[0], &oq[1], &oq[2], &oq[3]);
+    /* the slots: four halfwords from the slot array's quadword, rotated left by the address's low bits (they wrap inside it) */
+    const uint32_t sa = c->slp + 8u * g;
+    const uint8_t* sq = ls + (sa & QM);
+    TRK_UNROLL
+    for (int k = 0; k < 4; k++) at[k] = (c->dst + 48u * be16(sq + ((sa + 2u * (uint32_t)k) & 15u))) & QM;
+    return 1;
+}
+
+/* the hazards of a call, common to both samplers: the lifted code reads a pass's data before the stores of the pass before; the model reads all first and
+ * stores last, so any store that could land on a byte the call reads (or, for the spilled registers, restores) is declined. rd: the extra range (the headers) */
+static int trk_hazard(const TrkAcc* a, uint32_t P, uint32_t slp, uint32_t sp, uint32_t spill, uint32_t hLo, uint32_t hHi, int pool, const uint32_t (*at)[4])
+{
+    const uint32_t QM = SPU_LS_MASK & ~15u;
+    const uint32_t sLo = slp & QM, sHi = ((slp + 8u * (P - 1u)) & QM) + 16u;
+    const uint64_t spLo = sp - spill, spHi = sp;
+    const uint64_t rd[8][2] = { { a->bLo, a->bHi }, { a->k14Lo, a->k14Hi }, { a->k15Lo, a->k15Hi }, { a->k16Lo, a->k16Hi }, { sLo, sHi }, { hLo, hHi },
+                                { 0x1E100ull, pool ? 0x1E500ull : 0x1E100ull }, { spLo, spHi } };
+    uint32_t w0 = ~0u, w1 = 0;
+    for (uint32_t g = 0; g < P; g++) for (int k = 0; k < 4; k++) { w0 = at[g][k] < w0 ? at[g][k] : w0; w1 = at[g][k] + 16u > w1 ? at[g][k] + 16u : w1; }
+    for (int i = 0; i < 7; i++)                            /* what it reads must not be what it spills over (the spill is written first) */
+        if (OVL(spLo, spHi, rd[i][0], rd[i][1])) return 0;
+    if (OVL(spLo, spHi, 0x1E100ull, 0x1E500ull)) return 0;                 /* nor the pool (read after the spills, by the prologue) */
+    int any = 0;
+    for (int i = 0; i < 8; i++) any |= OVL(rd[i][0], rd[i][1], (uint64_t)w0, (uint64_t)w1);
+    if (!any) return 1;
+    for (uint32_t g = 0; g < P; g++) for (int k = 0; k < 4; k++) {
+        const uint64_t lo = at[g][k], hi = lo + 16;
+        for (int i = 0; i < 8; i++) if (OVL(rd[i][0], rd[i][1], lo, hi)) return 0;
+    }
+    return 1;
+}
+
+static J218_FN_ATTR int j218_trk15(const u128* gpr, uint8_t* ls, int* why)
+{
+    const uint32_t sp = gpr[1]._u32[0], n = gpr[17]._u32[0];
+    const uint64_t lim = SPU_LS_SIZE;
+    if (!n) { spill_regs(gpr, ls, sp, 32); return 1; }
+    TrkCtx c;
+    c.stride = gpr[20]._u32[0]; c.slp = gpr[19]._u32[0]; c.dst = gpr[18]._u32[0]; c.hdp = 0; c.slerp = 0;
+    /* hz-0.138 (review): an odd slot pointer (the lifted rotqby wraps inside the quadword, the model's 16-bit read would not) and
+     * an unaligned stack pointer (the spill range of the overlap check assumes 16) decline */
+    if (sp < 0x210u || sp > lim || (sp & 15u) || (c.slp & 1u) || n > TRK_MAXN || c.stride > 0xFFFFu || c.slp + 8ull * ((n + 3) >> 2) > lim ||
+        !pool_ok(ls, k_pool_t15, (int)(sizeof k_pool_t15 / sizeof k_pool_t15[0]))) { *why = DECL_ARGS; return 0; }
+    const uint32_t P = (n + 3) >> 2;
+    trk_masks(gpr, &c.M);
+    c.r13 = W_(gpr[13]);
+    for (int k = 0; k < 4; k++) { c.r3l[k] = gpr[3]._u32[k]; c.r12l[k] = gpr[12]._u32[k]; c.r14l[k] = gpr[14]._u32[k]; c.r15l[k] = gpr[15]._u32[k]; c.r16l[k] = gpr[16]._u32[k]; }
+    TrkBuf* const tb = trk_buf();
+    if (!tb) { *why = DECL_ARGS; return 0; }
+    TrkAcc a;
+    trk_acc_init(&a);
+    for (uint32_t g = 0; g < P; g++) if (!trk15_pass(ls, &c, &a, g, tb->outq[g], tb->at[g], why)) return 0;
+    if (!trk_hazard(&a, P, c.slp, sp, 0x200u, 0u, 0u, 0, (const uint32_t (*)[4])tb->at)) { *why = DECL_OVERLAP; return 0; }
+    spill_regs(gpr, ls, sp, 32);
+    for (uint32_t g = 0; g < P; g++) { SQ(ls, tb->at[g][3], tb->outq[g][3]); SQ(ls, tb->at[g][0], tb->outq[g][0]); SQ(ls, tb->at[g][2], tb->outq[g][2]); SQ(ls, tb->at[g][1], tb->outq[g][1]); }
+    ADD(s_st[FN_T15].groups, P); ADD(s_st[FN_T15].spec, a.nspec); ADD(s_st[FN_T15].exact, a.nexact);
+    return 1;
+}
+
+/* What 0x1B5F0 does. The same sampler as 0x19A20 (same bitmap, masks, counts, times, slots and stores) for tracks whose keyframes are not
+ * 15-bit quaternions but three fields of widths the track's header gives: r21 = the headers, one word an item (four to a pass, 16 bytes a
+ * pass), each word the three components' (sign width s, exponent width e, mantissa width m) as 0x1C510's header (bits 31, 30..27, 26..22 for
+ * the first, 21, 20..17, 16..12 for the second, 11, 10..7, 6..2 for the third; bits 1..0 = where the rebuilt fourth component goes). A
+ * keyframe is the three fields one after the other (s + e + m bits each, wtot bits in all), the keyframes of an item one after the other, and
+ * r14 / r15 / r16 (lane 0, BIT positions here: byte address * 8) are the same three arrays: all items' keyframes in order (item k's run
+ * starts after the nA * wtot bits of the items before it), one first and one last keyframe a track in order (wtot bits each). Each component
+ * is decoded as 0x1C510 does (a word of the stream through three rotates by s, e, m: a float of the sign, exponent and mantissa fields when
+ * e > 0, a signed integer over 2^m - 1 when e = 0) but with each lane's own widths; the rebuilt fourth component sqrt(max(1 - a*a - b*b - c*c, 0))
+ * in the job's estimate form (q3_w). The two keyframes' four components (rebuilt one placed by the header's low bits) are then blended
+ * with t: where r22 bit 0 is clear the first three components linearly, a - a*t + b*t, and the fourth is 1.0 (vectors: positions, scales);
+ * where it is set all four along the shorter arc (trk_slerp, as 0x19A20). The real calls (60 recordings) are all vectors.
+ * Spills r80..r123 below the stack pointer; the hazards are those of 0x19A20 plus the headers and the job's pool (the loop reads
+ * quadwords of it every pass). The raw float form needs every decoded component below 2^56 in magnitude and the time quantities in range. */
+static const PoolQ k_pool_tg[] = {
+    PQ(0x1E140u, 0x10111213u, 0x14151617u, 0x18191A1Bu, 0x1C1D1E1Fu), PQ(0x1E160u, 0x0C0D0E0Fu, 0x0C0D0E0Fu, 0x0C0D0E0Fu, 0x0C0D0E0Fu),
+    PQ(0x1E170u, 0x08090A0Bu, 0x18191A1Bu, 0x0C0D0E0Fu, 0x1C1D1E1Fu), PQ(0x1E180u, 0x08090A0Bu, 0x0C0D0E0Fu, 0x10111213u, 0x14151617u),
+    PQ(0x1E1D0u, 0x00010203u, 0x10111213u, 0x04050607u, 0x14151617u), PQ(0x1E1E0u, 0x00010203u, 0x04050607u, 0x18191A1Bu, 0x1C1D1E1Fu),
+    PQ(0x1E1F0u, 0x00010203u, 0x04050607u, 0x08090A0Bu, 0x0C0D0E0Fu), PQ(0x1E200u, 0x00010203u, 0x00010203u, 0x00010203u, 0x00010203u),
+    PQ(0x1E340u, 0xE0000000u, 0xE0000000u, 0xE0000000u, 0xE0000000u), PQ(0x1E350u, 0xBE2AAAABu, 0xBE2AAAABu, 0xBE2AAAABu, 0xBE2AAAABu),
+    PQ(0x1E360u, 0xB9500C03u, 0xB9500C03u, 0xB9500C03u, 0xB9500C03u), PQ(0x1E3A0u, 0x80800001u, 0x80800203u, 0x80800405u, 0x80800607u),
+    PQ(0x1E3B0u, 0x3FC90FDAu, 0x3FC90FDAu, 0x3FC90FDAu, 0x3FC90FDAu), PQ(0x1E3C0u, 0x3E5BBFCAu, 0x3E5BBFCAu, 0x3E5BBFCAu, 0x3E5BBFCAu),
+    PQ(0x1E3D0u, 0x3DB63A9Eu, 0x3DB63A9Eu, 0x3DB63A9Eu, 0x3DB63A9Eu), PQ(0x1E3E0u, 0x3D4D8392u, 0x3D4D8392u, 0x3D4D8392u, 0x3D4D8392u),
+    PQ(0x1E3F0u, 0x3C088887u, 0x3C088887u, 0x3C088887u, 0x3C088887u), PQ(0x1E400u, 0x3638B94Fu, 0x3638B94Fu, 0x3638B94Fu, 0x3638B94Fu),
+    PQ(0x1E490u, 0xBF800000u, 0xBF800000u, 0xBF800000u, 0xBF800000u), PQ(0x1E4A0u, 0x7FFFFFFFu, 0x7FFFFFFFu, 0x7FFFFFFFu, 0x7FFFFFFFu),
+    PQ(0x1E4B0u, 0x3F7FBE77u, 0x3F7FBE77u, 0x3F7FBE77u, 0x3F7FBE77u), PQ(0x1E4C0u, 0x00010203u, 0x10111213u, 0x80808080u, 0x80808080u),
+    PQ(0x1E4D0u, 0x00000001u, 0x00000001u, 0x00000001u, 0x00000001u),
+};
+
+typedef struct { V s, e, m, smask, emask, mmask, bias, mshift, rcp, mlow, isint; } Q3V;
+/* per-lane parameters of one component (lane k: sign / exponent / mantissa width s, e, m) */
+static void q3v_init(Q3V* q, const uint32_t* s, const uint32_t* e, const uint32_t* m)
+{
+    uint32_t sm[4], em[4], mm[4], bi[4], ms[4], rc[4], ml[4], ii[4];
+    TRK_UNROLL
+    for (int k = 0; k < 4; k++) {
+        sm[k] = s[k] ? 1u : 0u; em[k] = e[k] ? (1u << e[k]) - 1u : 0u; mm[k] = m[k] ? 0xFFFFFFFFu >> (32 - m[k]) : 0u;
+        bi[k] = 128u - (e[k] ? 1u << (e[k] - 1) : 0u); ms[k] = (23u - m[k]) & 63u; rc[k] = q3_rcp(m[k]); ml[k] = 0xFFFFFFFFu << m[k];
+        ii[k] = e[k] ? 0u : 0xFFFFFFFFu;
+    }
+    q->s = vld1q_u32(s); q->e = vld1q_u32(e); q->m = vld1q_u32(m);
+    q->smask = vld1q_u32(sm); q->emask = vld1q_u32(em); q->mmask = vld1q_u32(mm); q->bias = vld1q_u32(bi); q->mshift = vld1q_u32(ms);
+    q->rcp = vld1q_u32(rc); q->mlow = vld1q_u32(ml); q->isint = vld1q_u32(ii);
+}
+ALW V rotv_(V w, V n)                                      /* each word rotated left by its lane's count (0..31) */
+{
+    return vorrq_u32(vshlq_u32(w, vreinterpretq_s32_u32(n)), vshlq_u32(w, vreinterpretq_s32_u32(vsubq_u32(n, K_(32)))));
+}
+/* one component of four items (words w: the stream at the component's first bit), each with its own widths: q3_comp with a lane's parameters */
+ALW V q3v_comp(const int m, spu_spec_acc* acc, const Q3V* c, V w)
+{
+    const V w1 = rotv_(w, c->s);
+    const V sg = vandq_u32(w1, c->smask);
+    const V w2 = rotv_(w1, c->e);
+    const V w3 = rotv_(w2, c->m);
+    const V mt = vandq_u32(w3, c->mmask);
+    const V ex = vshlq_n_u32(vaddq_u32(vandq_u32(w2, c->emask), c->bias), 23);
+    const V mn = vshlq_u32(mt, vreinterpretq_s32_u32(c->mshift));
+    const V fl = vorrq_u32(vorrq_u32(ex, mn), vshlq_n_u32(sg, 31));
+    const V ng = vtstq_u32(sg, sg);
+    const V si = vorrq_u32(mt, vandq_u32(ng, c->mlow));
+    const V f = UV_(vcvtq_f32_s32(vreinterpretq_s32_u32(si)));
+    const V iv = flush_(m, fm_(m, acc, f, c->rcp));
+    return sel_(fl, iv, c->isint);
+}
+
+/* the two keyframes' components (lanes = items) of a pass, X from the words xa, xb, xc and Y from ya, yb, yc, with the headers' parameters: blended with s */
+ALW void trkg_float(const int m, spu_spec_acc* c, const Q3V* qa, const Q3V* qb, const Q3V* qc, V idx, V xa, V xb, V xc, V ya, V yb, V yc, V r13,
+                    V n150, V f2, int slerp, V* out, V* mx_, V* n210_, V* s_, V* t2_)
+{
+    const V one = K_(F_ONE);
+    const V a1 = q3v_comp(m, c, qa, xa), b1 = q3v_comp(m, c, qb, xb), c1 = q3v_comp(m, c, qc, xc);
+    const V a2 = q3v_comp(m, c, qa, ya), b2 = q3v_comp(m, c, qb, yb), c2 = q3v_comp(m, c, qc, yc);
+    /* the first keyframe's rebuilt component is clamped (q3_w: a negative radicand gives +0), the second's is not (the lifted code uses its radicand as it
+     * is: a negative one goes through the estimates, the job's own asymmetry) */
+    const V w1 = q3_w(m, c, a1, b1, c1, 1u);
+    V t2 = fnms_(m, c, a2, a2, one);
+    t2 = fnms_(m, c, b2, b2, t2);
+    t2 = fnms_(m, c, c2, c2, t2);
+    const V r2 = recip_(t2, frsqest_(t2));
+    const V p2 = fm_(m, c, t2, r2), h2 = fm_(m, c, r2, K_(F_HALF));
+    const V w2 = fm_(m, c, fma_(m, c, h2, fnms_(m, c, p2, r2, one), r2), t2);
+    *t2_ = t2;
+#ifdef J218_TRK_DEBUG
+    { uint32_t d[6][4]; vst1q_u32(d[0], a1); vst1q_u32(d[1], b1); vst1q_u32(d[2], c1); vst1q_u32(d[3], a2); vst1q_u32(d[4], b2); vst1q_u32(d[5], c2);
+      uint32_t ww[8]; vst1q_u32(ww, w1); vst1q_u32(ww + 4, w2);
+      for (int k = 0; k < 4; k++) fprintf(stderr, "[trkg]   form %d lane %d: X %08X %08X %08X w %08X  Y %08X %08X %08X w %08X\n", m, k, d[0][k], d[1][k], d[2][k], ww[k], d[3][k], d[4][k], d[5][k], ww[4 + k]); }
+#endif
+    const V msk = K_(0x7FFFFFFFu);
+    *mx_ = vmaxq_u32(vmaxq_u32(vmaxq_u32(vandq_u32(a1, msk), vandq_u32(b1, msk)), vmaxq_u32(vandq_u32(c1, msk), vandq_u32(a2, msk))),
+                     vmaxq_u32(vandq_u32(b2, msk), vandq_u32(c2, msk)));
+    V X[4], Y[4];
+    trk_place(idx, a1, b1, c1, w1, X);
+    trk_place(idx, a2, b2, c2, w2, Y);
+    const V n210 = fa_(m, c, n150, f2);
+    const V e0 = recip_(n210, frest_(n210));
+    const V e1 = fma_(m, c, fnms_(m, c, n210, e0, one), e0, e0);
+    const V s = fm_(m, c, fa_(m, c, r13, n150), e1);
+    *n210_ = n210; *s_ = s;
+    if (slerp) { trk_slerp(m, c, X, Y, s, out); return; }
+    for (int j = 0; j < 3; j++) out[j] = flush_(m, fnms_(m, c, X[j], s, fma_(m, c, Y[j], s, X[j])));      /* a - a*t + b*t */
+    out[3] = one;
+}
+
+/* one pass of 0x1B5F0 (the arguments of trk15_pass; the headers, the three arrays' bit positions and the lerp / slerp flag are in c and a) */
+TRK_PASS_ATTR int trkg_pass(const uint8_t* ls, const TrkCtx* c, TrkAcc* a, uint32_t g, V* oq, uint32_t* at, int* why)
+{
+    const uint64_t lim = SPU_LS_SIZE, bitlim = (lim - 16u) * 8u;
+    const uint32_t QM = SPU_LS_MASK & ~15u;
+    TrkInt ti[4];
+    uint32_t H[4], sw[3][4], ew[3][4], mw[3][4], wt[4], wA[4], wB[4], pvp[4], nxp[4], u1[4], u2[4], idxv[4];
+    uint32_t exW = 0, exD = 0;
+    TRK_UNROLL
+    for (int k = 0; k < 4; k++) {
+        H[k] = be32(ls + c->hdp + 16u * g + 4u * (uint32_t)k);
+        sw[0][k] = H[k] >> 31; ew[0][k] = (H[k] >> 27) & 15u; mw[0][k] = (H[k] >> 22) & 31u;
+        sw[1][k] = (H[k] >> 21) & 1u; ew[1][k] = (H[k] >> 17) & 15u; mw[1][k] = (H[k] >> 12) & 31u;
+        sw[2][k] = (H[k] >> 11) & 1u; ew[2][k] = (H[k] >> 7) & 15u; mw[2][k] = (H[k] >> 2) & 31u;
+        wA[k] = sw[0][k] + ew[0][k] + mw[0][k]; wB[k] = sw[1][k] + ew[1][k] + mw[1][k];
+        wt[k] = wA[k] + wB[k] + sw[2][k] + ew[2][k] + mw[2][k];
+        idxv[k] = H[k] & 3u;
+        const uint32_t pos = c->r3l[k] + g * 4u * c->stride;
+        if (pos >= (uint32_t)(lim - 24u) * 8u) { *why = DECL_ARGS; return 0; }
+        ti[k] = trk_ints(ls, pos, c->M.A[k], c->M.B[k]);
+        TRK_NOTE(a->bLo, a->bHi, pos >> 3, (pos >> 3) + 17u);
+    }
+    TRK_UNROLL
+    for (int k = 0; k < 4; k++) {
+        const uint32_t at14 = a->p14 + exD + ti[k].nB * wt[k];                 /* the item's nB-th keyframe in the r14 run */
+        const int fromP = ti[k].nB != 0, fromN = ti[k].nB != ti[k].nA;
+        pvp[k] = fromP ? at14 - wt[k] : a->p15 + exW;
+        nxp[k] = fromN ? at14 : a->p16 + exW;
+        if ((uint64_t)pvp[k] + wt[k] + 40u > bitlim || (uint64_t)nxp[k] + wt[k] + 40u > bitlim) { *why = DECL_ARGS; return 0; }
+        {
+            const uint32_t b0 = pvp[k] >> 3, b1 = ((pvp[k] + wt[k] + 7u) >> 3) + 4u;
+            if (fromP) TRK_NOTE(a->k14Lo, a->k14Hi, b0, b1); else TRK_NOTE(a->k15Lo, a->k15Hi, b0, b1);
+        }
+        {
+            const uint32_t b0 = nxp[k] >> 3, b1 = ((nxp[k] + wt[k] + 7u) >> 3) + 4u;
+            if (fromN) TRK_NOTE(a->k14Lo, a->k14Hi, b0, b1); else TRK_NOTE(a->k16Lo, a->k16Hi, b0, b1);
+        }
+        exW += wt[k]; exD += ti[k].nA * wt[k];
+        u1[k] = ti[k].y1 + c->r12l[k] - 128u;
+        u2[k] = ti[k].y2 + 1u - c->r12l[k];
+    }
+    a->p14 += exD; a->p15 += exW; a->p16 += exW;                              /* the arrays' positions at the next pass */
+    uint32_t xw[3][4], yw[3][4];
+    TRK_UNROLL
+    for (int k = 0; k < 4; k++) {
+        xw[0][k] = bits32(ls, pvp[k]); xw[1][k] = bits32(ls, pvp[k] + wA[k]); xw[2][k] = bits32(ls, pvp[k] + wA[k] + wB[k]);
+        yw[0][k] = bits32(ls, nxp[k]); yw[1][k] = bits32(ls, nxp[k] + wA[k]); yw[2][k] = bits32(ls, nxp[k] + wA[k] + wB[k]);
+    }
+    Q3V qa, qb, qc;
+    q3v_init(&qa, sw[0], ew[0], mw[0]); q3v_init(&qb, sw[1], ew[1], mw[1]); q3v_init(&qc, sw[2], ew[2], mw[2]);
+    const V idx = vld1q_u32(idxv), r13 = c->r13;
+    const V vu1 = vld1q_u32(u1), vu2 = vld1q_u32(u2);
+    const V n150 = u2f_(vu1), f2 = u2f_(vu2);
+    const V vxa = vld1q_u32(xw[0]), vxb = vld1q_u32(xw[1]), vxc = vld1q_u32(xw[2]), vya = vld1q_u32(yw[0]), vyb = vld1q_u32(yw[1]), vyc = vld1q_u32(yw[2]);
+    V o[4], mx, n210, s, t2;
+    spu_spec_acc acc = SPU_SPEC_INIT();
+#ifdef J218_TRK_DEBUG
+    TRK_UNROLL
+    for (int k = 0; k < 4; k++)
+        fprintf(stderr, "[trkg] pass %u item %d: H %08X wt %u (%u %u) nA %u nB %u y1 %u y2 %u pv %u nx %u xw %08X %08X %08X yw %08X %08X %08X\n", g, k, H[k], wt[k], wA[k], wB[k],
+                ti[k].nA, ti[k].nB, ti[k].y1, ti[k].y2, pvp[k], nxp[k], xw[0][k], xw[1][k], xw[2][k], yw[0][k], yw[1][k], yw[2][k]);
+#endif
+    int raw = vmaxvq_u32(vmaxq_u32(vu1, vu2)) < 0x1000000u && vmaxvq_u32(vandq_u32(r13, K_(0x7FFFFFFFu))) < 0x7F800000u;
+    if (raw) {
+        trkg_float(M_RAW, &acc, &qa, &qb, &qc, idx, vxa, vxb, vxc, vya, vyb, vyc, r13, n150, f2, c->slerp, o, &mx, &n210, &s, &t2);
+        raw = vmaxvq_u32(mx) < RAW_VMAX && vmaxvq_u32(vsubq_u32(vandq_u32(t2, K_(0x7FFFFFFFu)), K_(0x0D800000u))) < (201u << 23) &&
+              vmaxvq_u32(vsubq_u32(n210, K_(0x33800000u))) < 0x18000000u &&
+              vmaxvq_u32(vandq_u32(s, K_(0x7FFFFFFFu))) <= RAW_TMAX;
+    }
+    if (!raw) {
+        a->nspec++;
+        trkg_float(M_SPEC, &acc, &qa, &qb, &qc, idx, vxa, vxb, vxc, vya, vyb, vyc, r13, n150, f2, c->slerp, o, &mx, &n210, &s, &t2);
+        if (__builtin_expect(!SPU_SPEC_OK(acc), 0)) {
+            trkg_float(M_EXACT, &acc, &qa, &qb, &qc, idx, vxa, vxb, vxc, vya, vyb, vyc, r13, n150, f2, c->slerp, o, &mx, &n210, &s, &t2); a->nexact++;
+        }
+    }
+    tr4(o[0], o[1], o[2], o[3], &oq[0], &oq[1], &oq[2], &oq[3]);
+    const uint32_t sa = c->slp + 8u * g;
+    const uint8_t* sq = ls + (sa & QM);
+    TRK_UNROLL
+    for (int k = 0; k < 4; k++) at[k] = (c->dst + 48u * be16(sq + ((sa + 2u * (uint32_t)k) & 15u))) & QM;
+    return 1;
+}
+
+static J218_FN_ATTR int j218_trkg(const u128* gpr, uint8_t* ls, int* why)
+{
+    const uint32_t sp = gpr[1]._u32[0], n = gpr[17]._u32[0];
+    const uint64_t lim = SPU_LS_SIZE;
+    if (!n) { spill_regs(gpr, ls, sp, 44); return 1; }
+    TrkCtx c;
+    c.stride = gpr[20]._u32[0]; c.slp = gpr[19]._u32[0]; c.dst = gpr[18]._u32[0]; c.hdp = gpr[21]._u32[0]; c.slerp = (int)(gpr[22]._u32[0] & 1u);
+    if (sp < 0x2D0u || sp > lim || (sp & 15u) || n > TRK_MAXN || c.stride > 0xFFFFu || c.slp + 8ull * ((n + 3) >> 2) > lim || c.hdp + 16ull * ((n + 3) >> 2) > lim ||
+        !pool_ok(ls, k_pool_tg, (int)(sizeof k_pool_tg / sizeof k_pool_tg[0]))) { *why = DECL_ARGS; return 0; }
+    const uint32_t P = (n + 3) >> 2;
+    trk_masks(gpr, &c.M);
+    c.r13 = W_(gpr[13]);
+    for (int k = 0; k < 4; k++) { c.r3l[k] = gpr[3]._u32[k]; c.r12l[k] = gpr[12]._u32[k]; }
+    TrkBuf* const tb = trk_buf();
+    if (!tb) { *why = DECL_ARGS; return 0; }
+    TrkAcc a;
+    trk_acc_init(&a);
+    a.p14 = gpr[14]._u32[0] << 3; a.p15 = gpr[15]._u32[0] << 3; a.p16 = gpr[16]._u32[0] << 3;     /* bit positions of the three arrays, pass by pass */
+    for (uint32_t g = 0; g < P; g++) if (!trkg_pass(ls, &c, &a, g, tb->outq[g], tb->at[g], why)) return 0;
+    if (!trk_hazard(&a, P, c.slp, sp, 0x2C0u, c.hdp, c.hdp + 16u * P + 16u, 1, (const uint32_t (*)[4])tb->at)) { *why = DECL_OVERLAP; return 0; }
+    spill_regs(gpr, ls, sp, 44);
+    for (uint32_t g = 0; g < P; g++) { SQ(ls, tb->at[g][0], tb->outq[g][0]); SQ(ls, tb->at[g][2], tb->outq[g][2]); SQ(ls, tb->at[g][1], tb->outq[g][1]); SQ(ls, tb->at[g][3], tb->outq[g][3]); }
+    ADD(s_st[FN_TRKG].groups, P); ADD(s_st[FN_TRKG].spec, a.nspec); ADD(s_st[FN_TRKG].exact, a.nexact);
+    return 1;
+}
+
 static int j218_core(int fn, u128* gpr, uint8_t* ls, int* why)
 {
     switch (fn) {
@@ -1355,14 +1960,15 @@ static int j218_core(int fn, u128* gpr, uint8_t* ls, int* why)
     case FN_COPY:  return j218_copy(gpr, ls, why);
     case FN_Q15:   return j218_q15(gpr, ls, why);
     case FN_HIER:  return j218_hier(gpr, ls, why);
+    case FN_T15:   return j218_trk15(gpr, ls, why);
+    case FN_TRKG:  return j218_trkg(gpr, ls, why);
     default:       return j218_q3(gpr, ls, why);
     }
 }
 
 /* ---------------------------------------------------------------------------------- entry, check run, stats */
 static int s_mode = -1;                                    /* PS3_NATIVE_J218 */
-static unsigned s_fnmask = (1u << FN_N) - 1u;              /* PS3_NATIVE_J218_FN: the functions that may run natively, bit = FN_ index (default all) */
-static unsigned long long s_calls;
+static unsigned s_fnmask = (1u << FN_N) - 1u;              /* PS3_NATIVE_J218_FN: the functions that may run natively, bit = FN_ index (default all; 1FF = without the two samplers) */
 static _Thread_local uint8_t* t_ls;                        /* the check run's copy of the store: one a thread */
 static _Thread_local int t_bypass;                         /* the lifted function runs inside a check run */
 static pthread_key_t s_ls_key;
@@ -1386,7 +1992,8 @@ static void stats(unsigned long long n)
 {
     fprintf(stderr, "[j218] %llu calls", n);
     for (int f = 0; f < FN_N; f++) {
-        const Stat* t = &s_st[f];
+        const Stat tot = stat_total(f);
+        const Stat* t = &tot;
         fprintf(stderr, "; %s 0x%X: native %llu, declined %llu (args %llu, overlap %llu, fpcr %llu, short %llu), groups %llu "
                 "(%llu not raw, %llu of those redone exact)", k_fn[f].name, k_fn[f].addr, t->native,
                 t->declined[DECL_ARGS] + t->declined[DECL_OVERLAP] + t->declined[DECL_FPCR] + t->declined[DECL_SHORT],
@@ -1398,9 +2005,25 @@ static void stats(unsigned long long n)
     fputc('\n', stderr);
 }
 
+/* The keyframe samplers 0x19A20 / 0x1B5F0 leave r2..r79 as the lifted code's temporaries; the model does not compute them (it leaves each at its value
+ * on entry). W = {r2, r3, r14..r17, r19..r79} is every register of r2..r79 that either lifted function (or anything it calls) writes (the 'W' line
+ * of tools/liveproof.py); the proof (codex-work/2026-11-26/spu-natives/tools/liveproof.py, run on the lifted module, 6 call sites of 0x1B5F0 and
+ * 2 of 0x19A20, whole-module liveness) finds none of them live after any return: each is written before it is read on every path that follows.
+ * So a difference in them is not an observable difference, and the check run (and a poisoned test build) treat them as dead. Every other register
+ * (r0, r1, r4..r13, r18, r80..r127) is compared exactly.
+ * hz-0.138 (review): the proof closes under two premises that no tool checks: (a) the module's 11 unresolved jump-table branches reach only
+ * the 62 function starts it found (all 14 other targets seen were return continuations), and (b) the policy-module services 0x1760 / 0x2EB0
+ * read only r3..r10: they also read r76..r79, the interrupt handler's register saves, which go through its own LS slots (0x3F9C0..0x3FEBF,
+ * 0x1520) and are restored; counted as reads, the proof does not close. Those slots therefore hold different dead bytes in mode 1. */
+static inline int j218_dead_after(int fn, int r)
+{
+    return (fn == FN_T15 || fn == FN_TRKG) && (r == 2 || r == 3 || (r >= 14 && r <= 17) || (r >= 19 && r <= 79));
+}
+
 /* mode 2: the model on a copy, the lifted function on the real store, then the comparison. The registers a caller can
  * rely on are compared: r0, r1, the callee-saved r80..r127 and, for a function that returns a value, r3 (none of
- * these do: each returns void, and the callers never read r2..r79 after the call). */
+ * these do: each returns void, and the callers never read r2..r79 after the call); the two samplers compare every register but the
+ * proven-dead ones above. */
 static int j218_check(spu_context* ctx, int fn)
 {
     Stat* st = &s_st[fn];
@@ -1454,7 +2077,8 @@ static int j218_check(spu_context* ctx, int fn)
     }
     int reg = -1;
     for (int r = 0; r < 128 && reg < 0; r++)
-        if ((r < 2 || r >= 80 || (r == 3 && k_fn[fn].ret)) && memcmp(&ctx->gpr[r], &g[r], 16)) reg = r;
+        if (!j218_dead_after(fn, r) && (fn == FN_T15 || fn == FN_TRKG || r < 2 || r >= 80 || (r == 3 && k_fn[fn].ret)) &&
+            memcmp(&ctx->gpr[r], &gn[r], 16)) reg = r;
     for (int k = 0; k < 4 && reg < 0; k++) {               /* the registers the model sets the way the lifted code does */
         const int r = k_fn[fn].xr[k];
         if (r && memcmp(&ctx->gpr[r], &gn[r], 16)) reg = r;
@@ -1469,6 +2093,11 @@ static int j218_check(spu_context* ctx, int fn)
                     g[3]._u32[0], g[4]._u32[0], g[5]._u32[0], g[6]._u32[0], g[7]._u32[0], g[8]._u32[0], g[9]._u32[0],
                     bytes, first, last, bytes ? ctx->ls[first] : 0, bytes ? cp[first] : 0, reg);
     }
+    /* hz-0.138 (review): the job goes on with the model's values in the proven-dead registers, as it does in mode 1, so a check
+     * run also exercises the liveness proof (with the lifted values left there it could never show a wrong "dead" register) */
+    if (fn == FN_T15 || fn == FN_TRKG)
+        for (int r = 2; r < 80; r++)
+            if (j218_dead_after(fn, r)) ctx->gpr[r] = gn[r];
     ctx->pc = ctx->gpr[0]._u32[0];
     return 1;
 }
@@ -1486,10 +2115,10 @@ static int j218_entry(spu_context* ctx, int fn)
         __atomic_store_n(&s_mode, m, __ATOMIC_RELEASE);
     }
     if (!s_mode || !((__atomic_load_n(&s_fnmask, __ATOMIC_RELAXED) >> fn) & 1u)) return 0;
-    Stat* st = &s_st[fn];
-    const unsigned long long n = __atomic_add_fetch(&s_calls, 1, __ATOMIC_RELAXED);
-    if (!(n & 0x3FFF)) stats(n);
-    __atomic_fetch_add(&st->calls, 1, __ATOMIC_RELAXED);
+    StatBlk* const blk = blk_get();
+    Stat* st = &blk->st[fn];
+    if (!(++blk->calls & 0x3FFF)) stats(stat_calls());
+    st->calls++;
 #if SPU_A64_FPCR
     /* the helpers of this TU assume the SPU run's FPCR (RZ + FZ): any other, the lifted code decides */
     if ((spu__fpcr_get() & SPU_FPCR_RZFZ) != SPU_FPCR_RZFZ) { ADD(st->declined[DECL_FPCR], 1); return 0; }
@@ -1504,6 +2133,16 @@ static int j218_entry(spu_context* ctx, int fn)
     }
     int why = DECL_NONE;
     if (!j218_core(fn, ctx->gpr, ctx->ls, &why)) { ADD(st->declined[why], 1); return 0; }
+#ifdef J218_TEST_POISON
+    /* host test only: every register the liveness proof calls dead is filled with garbage after a native sampler call; a replay that still passes
+     * shows (for the executions it covers) that nothing reads them */
+#ifndef J218_POISON_ALSO
+#define J218_POISON_ALSO                                   /* a control: -DJ218_POISON_ALSO='|| r == 13' poisons a register that is live, the replay must then fail */
+#endif
+    for (int r = 0; r < 128; r++)
+        if (j218_dead_after(fn, r) J218_POISON_ALSO)
+            for (int k = 0; k < 4; k++) ctx->gpr[r]._u32[k] = 0xA5000000u ^ ((uint32_t)r << 16) ^ (0x1234u * (uint32_t)(k + 1)) ^ (uint32_t)(st->calls & 0xFFFF);
+#endif
     ADD(st->native, 1);
     return 1;
 }
@@ -1516,6 +2155,8 @@ static int j218_entry_loop(spu_context* ctx) { return j218_entry(ctx, FN_LOOP); 
 static int j218_entry_copy(spu_context* ctx) { return j218_entry(ctx, FN_COPY); }
 static int j218_entry_q15(spu_context* ctx) { return j218_entry(ctx, FN_Q15); }
 static int j218_entry_hier(spu_context* ctx) { return j218_entry(ctx, FN_HIER); }
+static int j218_entry_t15(spu_context* ctx) { return j218_entry(ctx, FN_T15); }
+static int j218_entry_trkg(spu_context* ctx) { return j218_entry(ctx, FN_TRKG); }
 
 __attribute__((constructor)) static void j218_register(void)
 {
@@ -1528,10 +2169,12 @@ __attribute__((constructor)) static void j218_register(void)
     spu_native_register(J218_IMAGE, k_fn[FN_COPY].addr, j218_entry_copy);
     spu_native_register(J218_IMAGE, k_fn[FN_Q15].addr, j218_entry_q15);
     spu_native_register(J218_IMAGE, k_fn[FN_HIER].addr, j218_entry_hier);
+    spu_native_register(J218_IMAGE, k_fn[FN_T15].addr, j218_entry_t15);
+    spu_native_register(J218_IMAGE, k_fn[FN_TRKG].addr, j218_entry_trkg);
 }
 
 /* the stats line at the end of a run too (a check run on a host: its counts are what the test reads) */
 __attribute__((destructor)) static void j218_at_exit(void)
 {
-    if (s_mode == 2 || (s_mode > 0 && getenv("PS3_NATIVE_J218_STATS"))) stats(__atomic_load_n(&s_calls, __ATOMIC_RELAXED));
+    if (s_mode == 2 || (s_mode > 0 && getenv("PS3_NATIVE_J218_STATS"))) stats(stat_calls());
 }

@@ -53,6 +53,8 @@ int  ppu_hook_exists(uint32_t addr);
 int  ppu_hook_set(uint32_t addr, ppu_hook_fn fn);                    /* 0: no such slot (yet: a call made
                                                                         before main is kept for the lift's
                                                                         registration, which runs in linker order) */
+ppu_hook_fn ppu_hook_get(uint32_t addr);                             /* what the slot holds now (NULL: empty, or no
+                                                                        such slot): a second hook owner chains to it */
 int  ppu_patch_lifted(int slot);
 void ppu_patch_set(int slot, int alternative);
 void ppu_hook_call(struct ppu_context* ctx, ppu_hook_body body);    /* the body and its trampoline drain */

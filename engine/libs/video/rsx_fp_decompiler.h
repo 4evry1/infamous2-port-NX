@@ -209,6 +209,26 @@ int rsx_fp_collect_constants_lean(
  * malformed input. */
 u64 rsx_fp_structural_hash(const u8* ucode, u32 max_bytes, u64 seed);
 
+/* (rsx-state) PS3RECOMP_ENG_STATE_FAST (default 1; 0 = every function below as it was; PS3RECOMP_ENG_STATE_VERIFY=1 also
+ * runs the old walk and compares). The engine's program memo asks one microcode six questions in a row -- the structural
+ * hash, the constant payloads, the texture mask, the sampled / gamma / expand unit sets -- and each used to be its own
+ * walk. rsx_fp_structural_hash now makes one walk (rsx_fp_scan_fused) and keeps its answers, with a copy of the bytes
+ * they are for, in a per-thread cache; the other five calls on the same bytes (compared in full, so a patched program or
+ * another buffer never gets an old answer) are served from it. Programs the walks do not agree on (a branch instruction,
+ * a constant slot past the end, no end flag within the size) are never cached and take the walks. */
+typedef struct rsx_fp_scan {
+    u64 structural;
+    u32 tex_mask, sampled_units, gamma_cand, expand_cand;
+    u32 n_payload;
+    u16 payload_blk[RSX_FP_MAX_INLINE_CONSTANTS];   /* the 16-byte blocks that hold the payloads, in program order */
+} rsx_fp_scan;
+/* One walk over ucode[0..size): 1 and `out` filled when the walks agree, else 0 and `out` untouched, no side effect. */
+int rsx_fp_scan_fused(const u8* ucode, u32 size, u64 seed, rsx_fp_scan* out);
+/* tests: the switch and verify mode, as the environment variables would set them */
+void rsx_fp_set_state_fast(int fast, int verify);
+/* scans made, calls served from the cache, calls compared (VERIFY), differences */
+extern unsigned long long g_rsx_fp_state[4];
+
 /* Hash the exact legacy HLSL literal spellings (%g) for a program while also
  * retaining structural identity. This is intended for aggregate diagnostics;
  * PSO identity should use rsx_fp_structural_hash in buffered mode. */

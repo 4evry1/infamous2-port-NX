@@ -57,6 +57,7 @@ static inline int aud_stats_due(AudLog* l, unsigned long long calls)
 /* 1 exactly once per AudLog: the first call that did the work natively */
 static inline int aud_first_run(AudLog* l)
 {
+    if (__builtin_expect(__atomic_load_n(&l->first_run_done, __ATOMIC_RELAXED), 1)) return 0;   /* audio-fight 2026-11-27: no LL/SC loop on every call */
     int zero = 0;
     return __atomic_compare_exchange_n(&l->first_run_done, &zero, 1, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
 }

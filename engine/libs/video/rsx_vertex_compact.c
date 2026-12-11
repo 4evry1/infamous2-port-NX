@@ -950,6 +950,48 @@ int rsx_vertex_fetch_all_ex(
     return 1;
 }
 
+/* (edge-gpu) rsx_vertex_fetch_all_ex with the slots in skip_slots (bit = slot) left unwritten: a compute dispatch fills them
+ * (PS3RECOMP_EDGE_GPUSKIN). skip_slots == 0 is rsx_vertex_fetch_all_ex itself. */
+int rsx_vertex_fetch_all_ex2(
+    const rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs, u32 count,
+    u8* out, int consecutive, u32 skip_slots)
+{
+    if (!skip_slots)
+        return rsx_vertex_fetch_all_ex(plan, refs, count, out, consecutive);
+    if (!plan || (!refs && count))
+        return 0;
+    if (!count)
+        return 1;
+    if (!out && plan->layout.stride)
+        return 0;
+    const int fast = consecutive && refs && plan->layout.stride && out && !plan->inline_data;
+    const u32 e0 = fast ? rsx_vertex_element_index(refs[0].vertex_id, refs[0].base_index, 0, 0) : 0;
+    const int run = fast && (u64)e0 + count - 1u <= 0x000FFFFFu;
+    for (u32 slot = 0; slot < plan->layout.count; slot++) {
+        if ((skip_slots >> slot) & 1u) continue;
+        if (run && rsx_vertex_fetch_slot_fast(plan, slot, e0, count, out)) continue;
+        const u32 attr = plan->layout.attrs[slot];
+        if (run && plan->attr[attr].desc.frequency > 1 &&
+            !(plan->divider_mask & (1u << attr))) {
+            if (!rsx_vertex_fetch_consecutive_fallback(plan, slot, refs, count, out)) return 0;
+        } else if (!rsx_vertex_fetch_slot(plan, slot, refs, count, out)) return 0;
+    }
+    return 1;
+}
+
+/* (edge-gpu) the cmp32 decode as a table, made with the decoder itself: [0, 2048) the 11-bit x / y component's float bits,
+ * [2048, 3072) the 10-bit z's (edge_slots.comp decodes with it, so the GPU's slots equal the CPU fetch's bit for bit) */
+void rsx_vertex_cmp32_lut(u32 out[3072])
+{
+    for (u32 i = 0; i < 3072u; i++) {
+        const u32 w = i < 2048u ? i : (i - 2048u) << 22;
+        const u8 b[4] = { (u8)(w >> 24), (u8)(w >> 16), (u8)(w >> 8), (u8)w };
+        u32 d[4];
+        rsx_decode_cmp32(b, d);
+        out[i] = i < 2048u ? d[0] : d[2];
+    }
+}
+
 static u64 rsx_vertex_remap_hash(u64 value)
 {
     value ^= value >> 33;

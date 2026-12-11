@@ -11,6 +11,11 @@ extern "C" {
 const func_entry function_table[] = { { 0, 0, 0 } };
 const uint64_t function_table_count = 0;
 
+// (fp3 major1) the WWS runner is not linked: the polled sites never ask it
+volatile int wws_runner_polls = 0;
+int wws_runner_poll_notyet(uint32_t, uint32_t, uint32_t) { return 0; }
+void wws_runner_install(void) {}
+
 const char* g_hle_inflight[64];
 uint32_t g_spu_image_ls_start, g_spu_image_span, g_spu_image_src_ea;
 uint32_t g_ydkj_real_spurs_ea, g_ydkj_real_taskid, g_ydkj_real_taskset_ea;

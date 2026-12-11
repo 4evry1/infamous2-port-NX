@@ -6,3 +6,9 @@
 00032F24   # job object status (1 running / 2 done): token at +0x610, count at +0x66C; calls 0038ABF8; r3 object
 00323D8C   # status of an entity's job (virtual call or 00032F24 on +0x190); returns 2 = done -> completion calls
 0029A8EC   # drain: walks the pending-token list at obj+0x40144 until it is empty (a busy wait; it never sleeps)
+# The WWS job manager's flush and its three waits, for the native job runner (engine/libs/spurs/wws_runner.c, PS3_WWS_NATIVE;
+# codex-work/2026-12-06/fps-par/wws/RESULT.md). Without these slots PS3_WWS_NATIVE=1 logs one line and changes nothing.
+0038AC78   # job manager flush (r3 manager): tells SPURS the ready count (cellSpursReadyCountStore); the runner takes ownership here
+0038B43C   # token wait (r3 manager, r4 -> token): polls with 1 ms yields until the token's index is done
+0038AA14   # array wait (r3 manager, r4 array 0/1): polls until that array is drained (also reached from the swap 0038AE0C and reset 0038BA78)
+0038AAB8   # arena wait (r3 manager, r4 -> token): the token done and, for the current generation, the other array drained

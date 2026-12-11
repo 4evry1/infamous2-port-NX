@@ -40,7 +40,7 @@ import sys
 if "if (spu_native_entry(ctx, 0x9A78u)) { SPU_RET(ctx); }" not in open(sys.argv[1]).read(): sys.exit("the hook is not in the lifted function")
 print("hook present in the lifted function")
 PYEOF
-cp "$R/switch/natives/job217_native.c" "$OUT/job217_native.c"
+cp "$R/switch/natives/job217_native.c" "$R/switch/natives/job217_k_46D0.inc" "$R/switch/natives/job217_k_6740.inc" "$OUT/"
 if [ -n "${MUTATE:-}" ]; then
     sed -i 's/#define LCG_C 1013904223u/#define LCG_C 1013904224u/' "$OUT/job217_native.c"
     cmp -s "$R/switch/natives/job217_native.c" "$OUT/job217_native.c" && { echo "mutation did not change the source"; exit 1; }

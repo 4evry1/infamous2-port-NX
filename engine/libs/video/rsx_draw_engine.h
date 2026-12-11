@@ -215,6 +215,13 @@ extern volatile long g_rsx_hudlog_key;
 
 /* ---- the backend interface ---------------------------------------------- */
 
+/* (edge-gpu) one Edge item's slots in the next draw() call's vertices: the item header at ring word `hdr`, the draw's vertices
+ * [v0, v0 + count) (the item's vertex numbers), their rows from `row0` (the byte offset of v0's row in the draw's vertex data,
+ * relative to the first row the engine passes), spec[i] = slot << 8 | kind << 4 | word (kind 0 = unused; edge_slots.comp). */
+typedef struct rsx_be_edge_job { u32 hdr, v0, count, row0; u32 spec[3]; } rsx_be_edge_job;
+/* (edge-gpu) the engine's counts, one line on stderr (the backend's PS3RECOMP_EDGE_GPUSKIN_LOG report) */
+void rsx_draw_engine_egpu_report(void);
+
 typedef struct rsx_draw_backend {
     void* user;
 
@@ -456,6 +463,11 @@ typedef struct rsx_draw_backend {
      * to the supplied nanosecond counter until detached with NULL. */
     void (*set_wait_counter)(void* user, u64* nanoseconds);
     void (*tag_depth_offset)(void* user, u32 handle, u32 location, u32 offset);
+    /* Optional (edge-gpu, PS3RECOMP_EDGE_GPUSKIN). Some slots of the vertices the next draw() call gets were left unfilled:
+     * these jobs name them, and a compute dispatch the backend records before that draw fills them (edge_slots.comp, from
+     * the Edge items the SPUs deferred: engine/runtime/spu/spu_edge_gpu.h). jobs NULL: a query, 1 = the backend can fill a
+     * draw() call's slots now. Returns 1 = taken (0: the engine fetches the slots itself). */
+    int (*edge_jobs)(void* user, const struct rsx_be_edge_job* jobs, u32 n);
 } rsx_draw_backend;
 
 /* The light pass's constants, as the backend's shader reads them. */
@@ -605,6 +617,11 @@ void rsx_draw_engine_write_topology_indices(u32 primitive, u32 source_refs,
  * replaced so far, whether a dump runs). */
 const char* rsx_texpack_dir(void);
 void rsx_texpack_status(unsigned* packs, unsigned* files, unsigned* applied, int* dumping);
+void rsx_draw_engine_occl_call(uint32_t target_ea, int split);
+uint32_t rsx_draw_engine_occl_marker(void);
+void rsx_draw_engine_occl_main_snapshot_begin(void);
+void rsx_draw_engine_occl_main_snapshot_end(void);
+int rsx_draw_engine_occl_snapshot_is_main(void);
 
 #ifdef __cplusplus
 }

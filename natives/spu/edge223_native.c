@@ -248,6 +248,13 @@ static unsigned long long g_dec_exact, g_enc_exact;
 #define INV255 0x3B808080u
 #define likely(x) __builtin_expect(!!(x), 1)
 #define unlikely(x) __builtin_expect(!!(x), 0)
+/* 2026-11-27 (edge-views): an exact input-keyed memo of the two decompression stages, 0x4448 and 0xC7B8 (edge223_memo.h).
+ * PS3_EDGE_DEC_MEMO 0 (default: the stages as before) / 1 on / 2 check / 3 probe. */
+#define EM_TICKS() ((uint64_t)__rdtsc())
+#include "edge223_memo.h"
+#ifdef EDGE_MEMO_TEST
+#  include "edge223_memo_test.h"
+#endif
 
 /* ------------------------------------------------------------------ exact per-quad helpers */
 typedef u128 Q;
@@ -545,6 +552,17 @@ static inline void ysoa(Y v01, Y v23, Y v45, Y v67, Y* X, Y* Yc, Y* Zc)
     const Y t2 = _mm256_unpacklo_epi32(v45, v67), t3 = _mm256_unpackhi_epi32(v45, v67);
     *X = _mm256_unpacklo_epi64(t0, t2); *Yc = _mm256_unpackhi_epi64(t0, t2); *Zc = _mm256_unpacklo_epi64(t1, t3);
 }
+/* aarch64: NEON-native forms of norm_group8 and of the unit-vector decode (edge223_neon.h); the AVX2 forms below are the PC build's and the reference of
+ * the host proof. EDGE_NEON_TEST: the same on x86 over a NEON-on-SSE header (the harness passes it with -include), to run the Switch's code on the host. */
+#if defined(__aarch64__) || defined(EDGE_NEON_TEST)
+#  define EDGE_USE_NEON 1
+#  if defined(__aarch64__)
+#    include <arm_neon.h>
+#  endif
+#  include "edge223_neon.h"
+#else
+#  define EDGE_USE_NEON 0
+#endif
 /* norm_group16 on eight vectors at a */
 static NOINL int norm_group8(uint8_t* ls, uint32_t a)
 {
@@ -567,7 +585,12 @@ static NOINL int norm_group8(uint8_t* ls, uint32_t a)
 static void normalize_ls_y(uint8_t* ls, uint32_t p, uint32_t from, uint32_t n8, uint32_t csr)
 {
     for (uint32_t k = from; k < n8; k += 8) {
+#if EDGE_USE_NEON
+        if (likely(edge_neon_on() ? norm_group8_n(ls, p + 16 * k) : norm_group8(ls, p + 16 * k))) continue;
+#else
         if (likely(norm_group8(ls, p + 16 * k))) continue;
+#endif
+        EDGE_STAT(5);
         _mm_setcsr(csr);
         for (uint32_t j = 0; j < 8; j++) sq(ls, p + 16 * (k + j), norm_q(lq(ls, p + 16 * (k + j))));
         _mm_setcsr(CSR_FAST);
@@ -613,8 +636,14 @@ typedef struct {
     int nst, multi, r105, renorm;
     uint32_t maxi;
     const uint8_t* okm;   /* matrix m may take the fast path */
+    int allok;            /* okm[m] for every m in 0..maxi: a vertex only names those with a nonzero weight, the rest read okm[256 + ..] = 1, so the test of okm per batch cannot fail */
+    int pf;               /* the NEON skinning batch's prefetch mode of this call: 0 none, 1 L1, two batches ahead, 2 L2, eight batches ahead (edge223_skin_neon.h) */
     const Z* pal;         /* matrix m in host order, quad 3 zero; 256..511 all zero */
 } Skin;
+/* edge-gpu: the GPU skinning (edge223_gpu.h, included after the kernel table) */
+static _Thread_local uint8_t* t_eg_side;
+static _Thread_local int t_eg_cull_none;   /* the cull kept no triangle: the segment is never output */
+static int eg_skin_defer(uint8_t* ls, const Skin* k, uint32_t S, uint32_t numv, uint32_t n4, uint32_t IW, uint32_t chunk, uint32_t sp2, int neon);
 
 /* one vertex, exactly: blend (or pick) the matrix, write it to the scratch,
  * transform the position and the streams */
@@ -766,7 +795,8 @@ static inline __attribute__((always_inline)) int skin_batch4_y(uint8_t* ls, cons
     if (MULTI) {
         const uint8_t* b = ls + (iw & LSQ) + 8 * v;
 #define EIX(w, i) ((unsigned)(i) | (unsigned)((w) == 0) << 8)
-        if (!(k->okm[EIX(b[0], b[1])] & k->okm[EIX(b[2], b[3])] & k->okm[EIX(b[4], b[5])] & k->okm[EIX(b[6], b[7])] &
+        if (!k->allok &&
+            !(k->okm[EIX(b[0], b[1])] & k->okm[EIX(b[2], b[3])] & k->okm[EIX(b[4], b[5])] & k->okm[EIX(b[6], b[7])] &
               k->okm[EIX(b[8], b[9])] & k->okm[EIX(b[10], b[11])] & k->okm[EIX(b[12], b[13])] & k->okm[EIX(b[14], b[15])] &
               k->okm[EIX(b[16], b[17])] & k->okm[EIX(b[18], b[19])] & k->okm[EIX(b[20], b[21])] & k->okm[EIX(b[22], b[23])] &
               k->okm[EIX(b[24], b[25])] & k->okm[EIX(b[26], b[27])] & k->okm[EIX(b[28], b[29])] & k->okm[EIX(b[30], b[31])])) return 0;
@@ -856,6 +886,95 @@ static const SkinRun k_skin_run_y[2][2][2][4] = {
     { { SKIN_ROW_Y(1, 0, 0), SKIN_ROW_Y(1, 0, 0) }, { SKIN_ROW_Y(1, 1, 0), SKIN_ROW_Y(1, 1, 1) } },
 };
 
+/* 1 when okm[m] holds for every matrix 0..maxi (see Skin.allok) */
+static inline int skin_allok(const uint8_t* okm, uint32_t maxi)
+{
+    unsigned all = 1;
+    for (uint32_t m = 0; m <= maxi; m++) all &= okm[m];
+    return (int)all;
+}
+/* the highest matrix index named with a nonzero weight: the odd bytes of the n bytes of (weight, index) pairs at p, where the weight before them is not zero (n a multiple of 32) */
+static uint32_t skin_maxi_multi_y(const uint8_t* p, uint32_t n)
+{
+    __m256i m = _mm256_setzero_si256();
+    for (uint32_t i = 0; i < n; i += 32) {
+        const __m256i h = _mm256_loadu_si256((const __m256i*)(p + i));
+        m = cpu_mm256_mask_max_epu16(m, cpu_mm256_test_epi16_mask(h, _mm256_set1_epi16(0xFF)), m, _mm256_and_si256(h, _mm256_set1_epi16((short)0xFF00)));
+    }
+    uint16_t t[16]; _mm256_storeu_si256((__m256i*)t, m);
+    uint32_t maxi = 0;
+    for (int i = 0; i < 16; i++) maxi = t[i] > maxi ? t[i] : maxi;
+    return maxi >> 8;
+}
+/* the palette for skin_batch4_y: matrices 0..maxi of the job's layout at M, in host order (64 bytes a matrix: rows 0..2, then a zero quad), and which of them the fast path
+ * may take (okm). Slots 256.. are zero. (edge_skin_core's own loop, moved here to be shared with the NEON gate's self-test.) */
+static void skin_pal_build_y(const uint8_t* ls, uint32_t M, uint32_t maxi, Z* pal, uint8_t* okm)
+{
+    Y* py = (Y*)pal;
+    for (uint32_t m = 0; m <= maxi; m++) {
+        const uint8_t* src = ls + M + 48 * m;
+        const Y lo = ybswap(_mm256_loadu_si256((const __m256i*)src));
+        const Y hi = _mm256_zextsi128_si256(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(src + 32)),
+                                                             _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12)));
+        _mm256_store_si256(py + 2 * m, lo); _mm256_store_si256(py + 2 * m + 1, hi);
+        okm[m] = !yany(yge(_mm256_max_epu32(yabs(lo), yabs(hi)), B_IN));
+    }
+}
+#if EDGE_USE_NEON
+#  include "edge223_skin_neon.h"   /* the NEON-native skinning batch (multi-matrix kinds) and its palette */
+/* 1 once the gate's self-test found the skinning batch and the palette scan equal to the SIMDe forms (and PS3_EDGE_NEON_SKIN is not 0): the skinning NEON forms are on only with the rest of
+ * the NEON kernels (edge_neon_on) AND this; a difference here keeps the skinning on SIMDe and leaves the other NEON kernels on. Written before edge_neon_on() publishes its verdict. */
+static int g_edge_neon_skin;
+#endif
+/* the skinning's CPU run, after the palette conversion and the stack table (edge-gpu: a function of its own) */
+static void skin_cpu_run(uint8_t* ls_run, Skin k, uint32_t S, uint32_t n4, uint32_t chunk, uint32_t IW, int neon)
+{
+    (void)neon;
+        /* the palette in host order for the fast path, and which matrices it may take */
+        /* 256..511 stay zero. On the heap, 64-byte aligned: Windows does not promise a
+         * thread-local block more than 16 (cpu agent) */
+        static _Thread_local Z* pal;
+        if (unlikely(!pal)) {
+            if (!(pal = (Z*)_aligned_malloc(512 * sizeof(Z), 64))) abort();   /* LS already written: no decline here */
+            memset(pal, 0, 512 * sizeof(Z));
+        }
+        uint8_t okm[512];
+        memset(okm + 256, 1, 256);
+        const uint32_t csr = _mm_getcsr();
+        _mm_setcsr(CSR_FAST);
+#if EDGE_USE_NEON
+        if (neon) {
+            skin_pal_build_n(ls_run, k.M, k.maxi, (uint8_t*)pal);       /* (row0, row1, row2, T) a matrix, bad matrices marked in T.w: no okm */
+            k.okm = okm; k.pal = pal; k.allok = 0;
+            k.pf = esn_pf_mode(&k);
+        } else
+#endif
+        {
+        if (g_avx2) {
+            skin_pal_build_y(ls_run, k.M, k.maxi, pal, okm);            /* the same 64 bytes per matrix: rows 0..2 in host order, then a zero quad */
+        } else
+        for (uint32_t m = 0; m <= k.maxi; m++) {
+            Chk ck; chk_init(&ck);
+            pal[m] = chk(ld12(ls_run + k.M + 48 * m), &ck);
+            okm[m] = !chk_bad(&ck);
+        }
+        k.okm = okm; k.pal = pal;
+        k.allok = skin_allok(okm, k.maxi);
+        }
+#if EDGE_USE_NEON
+        if (neon) { k_skin_run_n[k.r105][k.nst](ls_run, &k, n4, chunk, IW, csr); esn_stat_call(&k, n4); }
+        else
+#endif
+        (g_avx2 ? k_skin_run_y : k_skin_run)[k.multi][k.renorm][k.r105][k.nst](ls_run, &k, n4, chunk, IW, csr);
+        if (k.renorm) {
+            const uint32_t numv = (be32(ls_run + S + 8) >> 16) & 0xFFFF, n8 = (numv + 7) & ~7u;
+            /* 0x6E98 over each stream, as the job does once all chunks are skinned */
+            void (*const norm)(uint8_t*, uint32_t, uint32_t, uint32_t, uint32_t) = g_avx2 ? normalize_ls_y : normalize_ls;
+            for (int s = k.nst - 1; s >= 0; s--) norm(ls_run, k.st[s], 0, n8, csr);
+            if (k.r105) norm(ls_run, k.s60, 0, n8, csr);
+        }
+        _mm_setcsr(csr);
+}
 static int edge_skin_core(u128* gpr, uint8_t* ls)
 {
     const uint32_t S = gpr[3]._u32[0], M = gpr[4]._u32[0], NM = gpr[5]._u32[0], IW = gpr[6]._u32[0];
@@ -869,6 +988,7 @@ static int edge_skin_core(u128* gpr, uint8_t* ls)
     const int body = !(b0 & 0x10) && NM && type;
     Skin k; memset(&k, 0, sizeof k);
     uint32_t n4 = 0, chunk = 4, nm_conv = 0, stride = 48;
+    int neon = 0;
     if (body) {
         if (!(b0 & 0x80)) return 0;                       /* the job's "no extra uniform table" error */
         const int nonuni = type == 3 || type == 6;
@@ -886,6 +1006,9 @@ static int edge_skin_core(u128* gpr, uint8_t* ls)
         k.nst = n; for (int i = 0; i < n; i++) k.st[i] = ptr[i];
         k.r105 = nonuni && s60 != 0; k.s60 = s60;
         k.multi = (uint8_t)(type - 4) > 2;
+#if EDGE_USE_NEON
+        neon = k.multi && g_avx2 && edge_neon_on() && __atomic_load_n(&g_edge_neon_skin, __ATOMIC_RELAXED);   /* the NEON-native skinning batch and its helpers (edge223_skin_neon.h): multi-matrix kinds */
+#endif
         k.renorm = !(type == 4 || type == 1);
         k.M = M & LSQ; k.IW = IW; k.pos = word_at(ls, S + 0x5C);
         n4 = (numv + 3) & ~3u;
@@ -905,14 +1028,10 @@ static int edge_skin_core(u128* gpr, uint8_t* ls)
              * zero: a zero weight makes the matrix irrelevant (fm(+0, x) is +0
              * and fma(+0, x, a) is fma(+0, 0, a) for every x, checked against
              * the helpers), and real meshes leave garbage indexes there */
-            const uint8_t* p = ls + (IW & LSQ); __m256i m = _mm256_setzero_si256();
-            for (uint32_t i = 0; i < 8 * n4; i += 32) {
-                const __m256i h = _mm256_loadu_si256((const __m256i*)(p + i));
-                m = cpu_mm256_mask_max_epu16(m, cpu_mm256_test_epi16_mask(h, _mm256_set1_epi16(0xFF)), m, _mm256_and_si256(h, _mm256_set1_epi16((short)0xFF00)));
-            }
-            uint16_t t[16]; _mm256_storeu_si256((__m256i*)t, m);
-            for (int i = 0; i < 16; i++) maxi = t[i] > maxi ? t[i] : maxi;
-            maxi >>= 8;
+#if EDGE_USE_NEON
+            if (neon) maxi = skin_maxi_multi_n(ls + (IW & LSQ), 8 * n4); else
+#endif
+            maxi = skin_maxi_multi_y(ls + (IW & LSQ), 8 * n4);
         } else if (!(IW & 1)) {                           /* bytes IW .. IW+n4-1 */
             for (uint32_t i = 0; i < n4; i++) { uint32_t x = ls[(IW + i) & LSM]; maxi = x > maxi ? x : maxi; }
         } else for (uint32_t i = 0; i < n4; i += 2) {   /* the pair reads wrap inside a quad */
@@ -983,45 +1102,8 @@ static int edge_skin_core(u128* gpr, uint8_t* ls)
                 const Q qb = quad_at(ls, b); sq(ls, sp2 + 32 + 16 * n, qb); n += qb._u32[0] != 0;
             }
         }
-        /* the palette in host order for the fast path, and which matrices it may take */
-        /* 256..511 stay zero. On the heap, 64-byte aligned: Windows does not promise a
-         * thread-local block more than 16 (cpu agent) */
-        static _Thread_local Z* pal;
-        if (unlikely(!pal)) {
-            if (!(pal = (Z*)_aligned_malloc(512 * sizeof(Z), 64))) abort();   /* LS already written: no decline here */
-            memset(pal, 0, 512 * sizeof(Z));
-        }
-        uint8_t okm[512];
-        memset(okm + 256, 1, 256);
-        if (g_avx2) {
-            /* the same 64 bytes per matrix: rows 0..2 in host order, then a zero quad */
-            Y* py = (Y*)pal;
-            for (uint32_t m = 0; m <= k.maxi; m++) {
-                const uint8_t* src = ls + k.M + 48 * m;
-                const Y lo = ybswap(_mm256_loadu_si256((const __m256i*)src));
-                const Y hi = _mm256_zextsi128_si256(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(src + 32)),
-                                                                     _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12)));
-                _mm256_store_si256(py + 2 * m, lo); _mm256_store_si256(py + 2 * m + 1, hi);
-                okm[m] = !yany(yge(_mm256_max_epu32(yabs(lo), yabs(hi)), B_IN));
-            }
-        } else
-        for (uint32_t m = 0; m <= k.maxi; m++) {
-            Chk ck; chk_init(&ck);
-            pal[m] = chk(ld12(ls + k.M + 48 * m), &ck);
-            okm[m] = !chk_bad(&ck);
-        }
-        k.okm = okm; k.pal = pal;
-        const uint32_t csr = _mm_getcsr();
-        _mm_setcsr(CSR_FAST);
-        (g_avx2 ? k_skin_run_y : k_skin_run)[k.multi][k.renorm][k.r105][k.nst](ls, &k, n4, chunk, IW, csr);
-        if (k.renorm) {
-            const uint32_t numv = (be32(ls + S + 8) >> 16) & 0xFFFF, n8 = (numv + 7) & ~7u;
-            /* 0x6E98 over each stream, as the job does once all chunks are skinned */
-            void (*const norm)(uint8_t*, uint32_t, uint32_t, uint32_t, uint32_t) = g_avx2 ? normalize_ls_y : normalize_ls;
-            for (int s = k.nst - 1; s >= 0; s--) norm(ls, k.st[s], 0, n8, csr);
-            if (k.r105) norm(ls, k.s60, 0, n8, csr);
-        }
-        _mm_setcsr(csr);
+        const int eg = eg_skin_defer(ls, &k, S, (be32(ls + S + 8) >> 16) & 0xFFFF, n4, IW, chunk, sp2, neon);   /* edge-gpu */
+        if (eg != 1) skin_cpu_run(eg == 2 ? t_eg_side : ls, k, S, n4, chunk, IW, neon);   /* 2: the replay test, on the side LS */
         {
             Q q = lq(ls, S + 0x50);
             q._u32[((sp2 + 8) >> 2) & 3] = M > IW ? IW : M;
@@ -1749,6 +1831,7 @@ static int edge_cull_core(u128* gpr, uint8_t* ls)
             }
             CSADD(g_cs_calls, 1); CSADD(g_cs_nt, k.nt); CSADD(g_cs_kept, k.kept);
             if (k.nt && !k.kept) CSADD(g_cs_zero, 1);
+            t_eg_cull_none = !k.kept;   /* edge-gpu */
             if (g_tsc) { const unsigned long long c2 = __rdtsc(); CSADD(g_cs_xf_cyc, c1 - c0); CSADD(g_cs_run_cyc, c2 - c1); }
         }
         const uint32_t n = 3 * k.kept;
@@ -1998,7 +2081,12 @@ static void dec_fast_uv(uint8_t* ls, uint32_t rec, uint32_t stride, uint32_t o, 
     _mm_setcsr(CSR_FAST);
 }
 /* dec_fast_pos for AVX2: two vertices per register; n2 is even */
-static NOINL void dec_fast_pos_y(uint8_t* ls, const Dec* k, uint32_t b)
+#if EDGE_USE_NEON
+/* PS3_EDGE_DEC2 (edge223_dec2.h, included below dec_uv8): 0 off (default), 1 the NEON position and unit-vector kernels, 2 both forms compared on every call */
+static int g_dec2_req;
+static int dec2_pos(uint8_t* ls, const Dec* k, uint32_t b);
+#endif
+static inline __attribute__((always_inline)) void dec_pos_y_loop(uint8_t* ls, const Dec* k, uint32_t b)
 {
     const Y X = _mm256_setr_epi32((int)k->X._u32[0], (int)k->X._u32[1], (int)k->X._u32[2], (int)k->X._u32[3],
                                   (int)k->X._u32[0], (int)k->X._u32[1], (int)k->X._u32[2], (int)k->X._u32[3]);
@@ -2019,6 +2107,13 @@ static NOINL void dec_fast_pos_y(uint8_t* ls, const Dec* k, uint32_t b)
         const Y o = yi(_mm256_add_ps(hi, _mm256_mul_ps(uf, _mm256_set1_ps(0x1p-32f))));
         yst(ls, dst + 16 * i, _mm256_blend_epi32(o, Y1(F1), 0x88));
     }
+}
+static NOINL void dec_fast_pos_y(uint8_t* ls, const Dec* k, uint32_t b)
+{
+#if EDGE_USE_NEON
+    if (unlikely(g_dec2_req) && dec2_pos(ls, k, b)) return;   /* PS3_EDGE_DEC2: the NEON kernel (or both forms, compared); 0 when it declines */
+#endif
+    dec_pos_y_loop(ls, k, b);
 }
 /* per selector (0..11): the sources of lanes 0..2 in (h, ma, mb) at bits 2c, the sign of h at
  * bit 8, a negative lane 3 (-1.0) at bit 9; from k_dec_src / k_dec_sgn / k_dec_tab */
@@ -2079,15 +2174,169 @@ static inline unsigned dec_uv8(uint8_t* ls, uint32_t rec, uint32_t stride, uint3
     if (nv > 6) yst(ls, dst + 96, _mm256_permute2x128_si256(u2, u3, 0x31));
     return (unsigned)_mm256_movemask_ps(yf(_mm256_and_si256(bad, on)));
 }
-/* the fast pass over all n2 vertices (noinline: the compiler does not order arithmetic against MXCSR writes) */
-static NOINL unsigned dec_fast_uv_pass_y(uint8_t* ls, uint32_t rec, uint32_t stride, uint32_t o, uint32_t dst, uint32_t n2, uint8_t* bad)
+#if EDGE_USE_NEON
+static uint32_t edge_neon_rng(uint32_t* s) { *s ^= *s << 13; *s ^= *s >> 17; *s ^= *s << 5; return *s; }
+/* first use of the NEON kernels (edge_neon_on): each against the AVX2 form it replaces, on pseudo-random inputs; the caller holds CSR_FAST. Returns 1 when all agree. */
+static int edge_neon_selftest(void)
+{
+    enum { WORDS = 1 << 16, DGROUPS = 6000, NGROUPS = 6000, BUF = 0x6000, STRIALS = 3000 };
+    uint8_t* a = (uint8_t*)malloc(BUF);
+    uint8_t* b = (uint8_t*)malloc(BUF);
+    if (!a || !b) { free(a); free(b); return -1; }
+    uint32_t s = 0x2545F491u;
+    const uint32_t csr_in = _mm_getcsr();
+    _mm_setcsr(CSR_FAST);                           /* the kernels run at CSR_FAST whoever calls the gate first */
+    int differ_rsq = 0, differ_dec = 0, differ_norm = 0;
+    for (uint32_t i = 0; i < WORDS; i += 8) {      /* every exponent, every table index, random low bits and sign */
+        uint32_t in[8], out_n[8], out_o[8];
+        for (uint32_t k = 0; k < 8; k++) { const uint32_t r = edge_neon_rng(&s); in[k] = (((i + k) >> 6 & 0xFF) << 23) | (((i + k) & 63) << 18) | (r & 0x3FFFF) | (r & 0x80000000u); }
+        _mm256_storeu_si256((__m256i*)out_o, rsq8(_mm256_loadu_si256((const __m256i*)in)));
+        vst1q_u32(out_n, edge_rsq4(vld1q_u32(in))); vst1q_u32(out_n + 4, edge_rsq4(vld1q_u32(in + 4)));
+        if (memcmp(out_n, out_o, 32)) differ_rsq++;
+    }
+    for (int g = 0; g < DGROUPS; g++) {              /* unit vectors: random records (a quarter of the selectors are past the table), strides, tails, destinations */
+        for (uint32_t i = 0; i < 0x200; i += 4) { const uint32_t w = edge_neon_rng(&s); memcpy(a + 0x100 + i, &w, 4); }
+        memset(a + 0x2000, 0xA5, 0x400);
+        memcpy(b, a, BUF);
+        const uint32_t nv = 2 + 2 * (edge_neon_rng(&s) & 3), stride = (g & 3) == 0 ? 3 : 4 + 4 * (edge_neon_rng(&s) & 3);
+        const uint32_t rec = 0x100 + (edge_neon_rng(&s) & 15), dst = 0x2000 + 16 * (edge_neon_rng(&s) & 31);
+        const unsigned ma = dec_uv8(a, rec, stride, dst, nv), mb = dec_uv8_n(b, rec, stride, dst, nv);
+        if (ma != mb || memcmp(a, b, BUF)) differ_dec++;
+    }
+    for (int g = 0; g < NGROUPS; g++) {              /* eight vectors: mostly ordinary, some zero / tiny / exponent 255 words */
+        for (uint32_t q = 0; q < 32; q++) {
+            const uint32_t r = edge_neon_rng(&s), c = r % 64;
+            uint32_t w = (r & 0x807FFFFFu) | ((110u + (edge_neon_rng(&s) % 25)) << 23);
+            if (c == 0) w = 0; else if (c == 1) w = r & 0x807FFFFFu; else if (c == 2) w = (r & 0x807FFFFFu) | ((r >> 8 & 31) << 23); else if (c == 3 && (g & 7) == 0) w |= 0x7F800000u;
+            const uint32_t x = 0x4000 + 4 * q;
+            a[x] = (uint8_t)(w >> 24); a[x + 1] = (uint8_t)(w >> 16); a[x + 2] = (uint8_t)(w >> 8); a[x + 3] = (uint8_t)w;
+        }
+        memcpy(b, a, BUF);
+        const int ra = norm_group8(a, 0x4000), rb = norm_group8_n(b, 0x4000);
+        if (ra != rb || memcmp(a, b, BUF)) differ_norm++;
+    }
+    free(a); free(b);
+    int differ_skin = 0;
+    {   /* the skinning batch: the weights' products against g_wtab, then runs of 16 vertices through skin_batch4_y and the NEON batch (the exact path included) on the same LS */
+        /* SBUF 0x4000 (review hz158 M): the exact path reads the matrices of zero-weight bone indexes up to 255, i.e. up to about 0x3100 */
+        enum { SBUF = 0x4000, SM = 0x100, SIW = 0x1000, SPOS = 0x1200, SST = 0x1400, SS60 = 0x1A00, SSCR = 0x1C00, NV = 16 };
+        const float32x4_t inv255 = vreinterpretq_f32_u32(EN_U(INV255));
+        for (uint32_t w = 0; w < 256; w++)
+            if (vgetq_lane_u32(vreinterpretq_u32_f32(vmulq_f32(vcvtq_f32_u32(vdupq_n_u32(w)), inv255)), 0) != g_wtab[w]) differ_skin++;
+        uint8_t* sa = (uint8_t*)malloc(SBUF), * sb = (uint8_t*)malloc(SBUF);
+        Z* palY = (Z*)_aligned_malloc(512 * sizeof(Z), 64), * palN = (Z*)_aligned_malloc(512 * sizeof(Z), 64);
+        if (!sa || !sb || !palY || !palN) { free(sa); free(sb); free(palY); free(palN); _mm_setcsr(csr_in); return -1; }
+        memset(palY, 0, 512 * sizeof(Z)); memset(palN, 0, 512 * sizeof(Z));
+        const uint32_t csr = _mm_getcsr();
+        for (int t = 0; t < STRIALS; t++) {
+            const uint32_t nm = 1 + edge_neon_rng(&s) % 40;
+            const int badshare = edge_neon_rng(&s) % 8 < 5 ? 0 : 1 + (int)(edge_neon_rng(&s) % 3);
+            memset(sa, 0, SBUF);
+            for (uint32_t m = 0; m < 48; m++)
+                for (int w = 0; w < 12; w++) {
+                    const uint32_t r = edge_neon_rng(&s), c = r % 64;
+                    uint32_t x = (r & 0x807FFFFFu) | ((110u + (edge_neon_rng(&s) % 25)) << 23);
+                    if (c == 0) x = 0; else if (c == 1) x = r & 0x807FFFFFu; else if (c == 2) x = 0x80000000u;
+                    else if (badshare && edge_neon_rng(&s) % (badshare == 1 ? 600 : badshare == 2 ? 80 : 16) == 0) x = (r & 0x807FFFFFu) | ((edge_neon_rng(&s) & 1 ? 0x91u + edge_neon_rng(&s) % 3 : 0xFFu) << 23);
+                    for (int i = 0; i < 4; i++) sa[SM + 48 * m + 4 * w + i] = (uint8_t)(x >> (24 - 8 * i));
+                }
+            uint32_t maxi = 0;
+            for (uint32_t v = 0; v < NV; v++)
+                for (int j = 0; j < 4; j++) {
+                    const uint32_t r = edge_neon_rng(&s);
+                    const uint8_t wgt = r % 3 == 0 ? 0 : (uint8_t)(r >> 8);
+                    uint8_t idx = (r >> 16) % 24 == 0 ? (uint8_t)(r >> 24) : (uint8_t)((r >> 24) % nm);
+                    if (wgt) idx %= 48;            /* a nonzero weight names a matrix written above (the job's maxi covers them); a zero weight may name anything */
+                    sa[SIW + 8 * v + 2 * j] = wgt; sa[SIW + 8 * v + 2 * j + 1] = idx;
+                    if (wgt && idx > maxi) maxi = idx;
+                }
+            for (uint32_t v = 0; v < NV; v++)
+                for (int w = 0; w < 4; w++) {
+                    const uint32_t bad = edge_neon_rng(&s) % 120 == 0;
+                    for (int q = 0; q < 5; q++) {
+                        const uint32_t r = edge_neon_rng(&s), c = r % 80;
+                        uint32_t x = (r & 0x807FFFFFu) | ((110u + (edge_neon_rng(&s) % 25)) << 23);
+                        if (c == 0) x = 0; else if (c == 1) x = r & 0x807FFFFFu; else if (c == 2) x = 0x80000000u; else if (bad && w == 1 && q == 0) x = (r & 0x807FFFFFu) | (0x91u << 23);
+                        else if (bad && w == 0 && q == 1) x = 0x7F800000u | (r & 0x80000000u);
+                        const uint32_t at = (q == 0 ? SPOS : q == 4 ? SS60 : SST + 0x200 * (q - 1)) + 16 * v + 4 * w;
+                        for (int i = 0; i < 4; i++) sa[at + i] = (uint8_t)(x >> (24 - 8 * i));
+                    }
+                }
+            const int r105 = (int)(edge_neon_rng(&s) & 1), nst = (int)(edge_neon_rng(&s) & 3);
+            const uint32_t chunk = (edge_neon_rng(&s) & 1) ? 8 : 16;
+            memcpy(sb, sa, SBUF);
+            uint8_t okm[512]; memset(okm + 256, 1, 256);
+            skin_pal_build_y(sa, SM, maxi, palY, okm);
+            skin_pal_build_n(sb, SM, maxi, (uint8_t*)palN);
+            Skin ky, kn; memset(&ky, 0, sizeof ky);
+            ky.M = SM; ky.IW = SIW; ky.pos = SPOS; ky.scr = SSCR; ky.s60 = SS60; ky.st[0] = SST; ky.st[1] = SST + 0x200; ky.st[2] = SST + 0x400;
+            ky.nst = nst; ky.multi = 1; ky.r105 = r105; ky.renorm = 1; ky.maxi = maxi; ky.okm = okm; ky.pal = palY; ky.allok = skin_allok(okm, maxi);
+            kn = ky; kn.pal = palN; kn.allok = 0;
+            k_skin_run_y[1][1][r105][nst](sa, &ky, NV, chunk, SIW, csr);
+            k_skin_run_n[r105][nst](sb, &kn, NV, chunk, SIW, csr);
+            if (memcmp(sa, sb, SBUF)) differ_skin++;
+        }
+        free(sa); free(sb); free(palY); free(palN);
+        _mm_setcsr(csr);
+    }
+    {   /* the scan for the palette's highest index */
+        uint8_t* sc = (uint8_t*)malloc(0x4000);
+        if (!sc) { _mm_setcsr(csr_in); return -1; }
+        for (int t = 0; t < 2000; t++) {
+            const uint32_t n = 32 * (1 + edge_neon_rng(&s) % 64);
+            for (uint32_t i = 0; i < n; i++) { const uint32_t r = edge_neon_rng(&s); sc[i] = (i & 1) ? (uint8_t)(r >> 8) : (r % 3 == 0 ? 0 : (uint8_t)r); }
+            if (t & 1) for (uint32_t i = 0; i < n; i += 2) if ((edge_neon_rng(&s) & 7)) sc[i] = 0;      /* mostly zero weights */
+            if (skin_maxi_multi_y(sc, n) != skin_maxi_multi_n(sc, n)) differ_skin++;
+        }
+        free(sc);
+    }
+    _mm_setcsr(csr_in);
+    const int differ = differ_rsq + differ_dec + differ_norm;
+    fprintf(stderr, "[edge] NEON kernels (reciprocal square root, unit-vector decode, normalise): %d + %d + %d groups checked, %d differ -> %s\n",
+            WORDS / 8, DGROUPS, NGROUPS, differ, differ ? "kept the SIMDe forms" : "NEON kernels on");
+    {   /* the skinning forms have their own verdict (and switch): a difference there does not turn the other NEON kernels off */
+        const char* es = getenv("PS3_EDGE_NEON_SKIN");
+        const int off = es && *es == '0';
+        __atomic_store_n(&g_edge_neon_skin, !off && !differ_skin, __ATOMIC_RELAXED);
+        {   /* the skinning kernel's prefetch mode and its stats line (edge223_skin_neon.h) */
+            const char* ep = getenv("PS3_EDGE_SKIN_PF"); const char* ec = getenv("PS3_EDGE_SKIN_STATS");
+            if (ep && *ep >= '0' && *ep <= '3') __atomic_store_n(&g_esn_pf, *ep - '0', __ATOMIC_RELAXED);
+            __atomic_store_n(&g_esn_stats, ec && *ec == '1', __ATOMIC_RELAXED);
+        }
+        fprintf(stderr, "[edge] NEON skinning (batch of four vertices, palette, palette scan): 256 weights + %d runs of 16 vertices + 2000 scans checked, %d differ%s -> %s\n",
+                STRIALS, differ_skin, off ? ", PS3_EDGE_NEON_SKIN=0" : "", (!off && !differ_skin) ? "NEON skinning on" : "skinning kept on the SIMDe forms");
+    }
+    return differ ? 0 : 1;
+}
+#endif
+/* the fast pass over all n2 vertices; neon: 1 the NEON kernel, 0 the AVX2 one, -1 as the NEON gate says, asked again for every eight vertices (the pass of before) */
+static inline __attribute__((always_inline)) unsigned dec_uv_pass_loop(uint8_t* ls, uint32_t rec, uint32_t stride, uint32_t o, uint32_t dst, uint32_t n2, uint8_t* bad, int neon)
 {
     unsigned any = 0;
     for (uint32_t i = 0; i < n2; i += 8) {
+#if EDGE_USE_NEON
+        const unsigned m = (neon < 0 ? edge_neon_on() : neon) ? dec_uv8_n(ls, rec + stride * i + o, stride, dst + 16 * i, n2 - i < 8 ? n2 - i : 8)
+                                                              : dec_uv8(ls, rec + stride * i + o, stride, dst + 16 * i, n2 - i < 8 ? n2 - i : 8);
+#else
         const unsigned m = dec_uv8(ls, rec + stride * i + o, stride, dst + 16 * i, n2 - i < 8 ? n2 - i : 8);
+#endif
         bad[i / 8] = (uint8_t)m; any |= m;
     }
     return any;
+}
+#if EDGE_USE_NEON
+#  include "edge223_dec2.h"
+#endif
+/* the fast pass over all n2 vertices (noinline: the compiler does not order arithmetic against MXCSR writes) */
+static NOINL unsigned dec_fast_uv_pass_y(uint8_t* ls, uint32_t rec, uint32_t stride, uint32_t o, uint32_t dst, uint32_t n2, uint8_t* bad)
+{
+#if EDGE_USE_NEON
+    unsigned r2;
+    if (unlikely(g_dec2_req) && edge_neon_on() && dec2_uv_pass(ls, rec, stride, o, dst, n2, bad, &r2)) return r2;   /* PS3_EDGE_DEC2 (it declines on a call it may not do) */
+    return dec_uv_pass_loop(ls, rec, stride, o, dst, n2, bad, -1);
+#else
+    return dec_uv_pass_loop(ls, rec, stride, o, dst, n2, bad, 0);
+#endif
 }
 /* dec_fast_uv for AVX2: the unit vector at byte o of each record; MXCSR is CSR_FAST, csr the caller's */
 static void dec_fast_uv_y(uint8_t* ls, uint32_t rec, uint32_t stride, uint32_t o, uint32_t dst, uint32_t n2, uint32_t csr)
@@ -2164,6 +2413,63 @@ static unsigned long long g_dec_fb[DEC_FB_N];
  * different loops may overlap), the kill switch for the layout change. */
 static int g_dec_layout = 1;
 #define DEC_FALLBACK(r) do { if (g_stats) __atomic_fetch_add(&g_dec_fb[r], 1, __ATOMIC_RELAXED); return 0; } while (0)
+static int edge_dec_core(u128* gpr, uint8_t* ls);
+/* The memo's key of this stage (edge223_memo.h): everything its result depends on, after every guard. What the code below reads and writes:
+ *   registers   r3 = S, r4 = T, r5 = D (only as the addresses the words below were read at: they are not in the key), r1 = sp (the stack frame
+ *               is written by the stage's own prologue on a hit too, so sp is not in the key), FPCR / MXCSR (the exact paths round with it);
+ *   words       numv (S+8, high half), the 16 bytes at S+0x170 (the free-slot bytes), the three output pointers read at S+16+4*slot, the
+ *               stream pointers D+20 / D+24, whether D+0x30 is nonzero (the tangent stream), the four words at (D+40) (the position offset),
+ *               the byte T+0x1B, and the words of the two quads at S+0x50 / S+0x60 that the stage keeps (the others it overwrites);
+ *   spans       the position and unit-vector records at P (9 bytes a vertex) and the tangent records at P2 (3 bytes), and the 256-byte
+ *               shuffle table at DEC_TAB (the exact path reads it; the fast path needs it equal to its own copy);
+ *   not keyed   the format quads at (D+44) and F2, which only decide whether the native runs (the guards above), and everything the stage
+ *               overwrites without reading.
+ * It writes: the quads at S+0x50, S+0x60, S+0x170, the three output runs (16 bytes a vertex, and two zero quads past the unit-vector ones),
+ * and its stack frame. */
+static void dec_memo_key(EmCall* em, const uint8_t* ls, const Dec* k, Q slots0, uint32_t S, uint32_t T, uint32_t D, uint32_t F, uint32_t F2,
+                         uint32_t numv, uint32_t b, uint32_t sp)
+{
+    em_begin_call(em, EM_DEC);
+    em->sp = sp;
+    em_w(em, (uint32_t)_mm_getcsr());
+    em_w(em, S);
+    em_wv(em, numv, S, 16);
+    em_wv(em, k->tan, D + 0x30, 4);
+    em_wv(em, k->P, D + 20, 4);
+    em_wv(em, k->tan ? k->P2 : 0, D + 24, 4);
+#if EM_MUT != 4
+    for (int i = 0; i < 4; i++) em_wv(em, slots0._u32[i], S + 0x170, 16);
+#endif
+#if EM_MUT != 6
+    em_wv(em, k->U1, S + 16 + 4 * k->slot[0], 4);
+#endif
+    em_prot(em, S + 16 + 4 * k->slot[0], 4);
+    em_wv(em, k->U2, S + 16 + 4 * k->slot[1], 4);
+    em_wv(em, k->tan ? k->U3 : 0, k->tan ? S + 16 + 4 * k->slot[2] : S, 4);
+    em_prot(em, D + 40, 4);
+    {
+        const uint32_t X = word_at(ls, D + 40);
+#if EM_MUT != 5
+        for (int i = 0; i < 4; i++) em_w(em, k->X._u32[i]);
+#endif
+        em_prot(em, X, 32);
+    }
+#if EM_MUT != 3
+    em_wv(em, b, T + 0x10, 16);
+#endif
+    const Q q50 = lq(ls, S + 0x50), q60 = lq(ls, S + 0x60);
+    em_wv(em, EM_MUT == 27 ? 0 : q50._u32[0], S + 0x50, 16);
+    em_wv(em, k->tan ? 0 : q60._u32[1], S + 0x60, 16);
+    em_w(em, q60._u32[2]); em_w(em, q60._u32[3]);
+    em_prot(em, F, 32); if (F2) em_prot(em, F2, 16);      /* read by the guards */
+    em_span(em, k->P, 9 * k->n2);
+    if (k->tan) em_span(em, k->P2, 3 * k->n2);
+    em_span(em, DEC_TAB, 256);
+    em_ext(em, S + 0x50, 16); if (EM_MUT != 9) em_ext(em, S + 0x60, 16); em_ext(em, S + 0x170, 16);
+    em_ext(em, k->U1 & LSQ, 16 * k->n2);
+    em_ext(em, k->U2 & LSQ, 16 * k->n2 + (EM_MUT == 8 ? 0 : 32));
+    if (k->tan) em_ext(em, k->U3 & LSQ, 16 * k->n2 + 32);
+}
 static int edge_dec_core(u128* gpr, uint8_t* ls)
 {
     const uint32_t S = gpr[3]._u32[0], T = gpr[4]._u32[0], D = gpr[5]._u32[0], sp = gpr[1]._u32[0];
@@ -2183,6 +2489,7 @@ static int edge_dec_core(u128* gpr, uint8_t* ls)
     if (!numv) DEC_FALLBACK(DEC_FB_COUNT);                /* the job's loop would run 2^27 times */
     k.n2 = (numv + 1) & ~1u;
     Q slots = lq(ls, S + 0x170);
+    const Q slots0 = slots;                               /* as read: the memo's key */
     for (uint32_t j = 0; j < 2 + k.tan; j++) {
         const int i = dec_free_slot(slots);
         if (i < 0) DEC_FALLBACK(DEC_FB_SLOTS);
@@ -2235,6 +2542,22 @@ static int edge_dec_core(u128* gpr, uint8_t* ls)
                 if (s[i].w && rd[r] < s[i].hi && s[i].lo < rd[r] + 32) DEC_FALLBACK(DEC_FB_OVERLAP);
     }
 
+    /* the memo (edge223_memo.h): after every guard, so a hit is taken only where this kernel would run. A hit does the prologue and
+     * epilogue stores of the stack frame below itself (they depend on registers that are not in the key) and writes the entry's extents. */
+    EmCall em; em.state = EM_NONE;
+    if (unlikely(em_mode())) {
+        dec_memo_key(&em, ls, &k, slots0, S, T, D, F, F2, numv, b, sp);
+        em.core = (EmCore)edge_dec_core;
+        em_enter(&em, ls, gpr);
+        if (em.state == EM_HIT) {
+            sq(ls, sp - 0x10, gpr[80]); sq(ls, sp - 0x20, gpr[81]); sq(ls, sp - 0x30, gpr[82]);
+            if (EM_MUT != 26) { sq(ls, sp + 0x10, gpr[0]); sq(ls, sp - 0x50, gpr[1]); }
+            em_hit_apply(&em, ls);
+            gpr[80] = lq(ls, sp - 0x10); gpr[81] = lq(ls, sp - 0x20); gpr[82] = lq(ls, sp - 0x30);
+            gpr[0] = lq(ls, sp + 0x10);
+            return 1;
+        }
+    }
     /* prologue */
     sq(ls, sp - 0x10, gpr[80]); sq(ls, sp - 0x20, gpr[81]); sq(ls, sp - 0x30, gpr[82]);
     sq(ls, sp + 0x10, gpr[0]); sq(ls, sp - 0x50, gpr[1]);
@@ -2273,6 +2596,7 @@ static int edge_dec_core(u128* gpr, uint8_t* ls)
     }
     gpr[80] = lq(ls, sp - 0x10); gpr[81] = lq(ls, sp - 0x20); gpr[82] = lq(ls, sp - 0x30);
     gpr[0] = lq(ls, sp + 0x10);
+    if (unlikely(em.state != EM_NONE)) em_leave(&em, ls, gpr);
     return 1;
 }
 
@@ -2320,6 +2644,7 @@ static inline void ls_w32(uint8_t* ls, uint32_t a, uint32_t v)
     ls[a & LSM] = v >> 24; ls[(a + 1) & LSM] = v >> 16; ls[(a + 2) & LSM] = v >> 8; ls[(a + 3) & LSM] = v;
 }
 typedef struct { uint32_t O, n2, U1, U2, U3; Q scale, bias; } Enc;
+static int eg_enc(uint8_t* ls, const Enc* k);   /* edge-gpu */
 /* the trailing pattern of the last step (the LS bytes past the last vertex),
  * at the caller's MXCSR */
 static NOINL void enc_tail(uint8_t* ls, const Enc* k)
@@ -2492,6 +2817,25 @@ static inline int enc_slot(Q q, uint32_t id)
     for (int i = 0; i < 16; i++) if (((q._u32[i >> 2] >> (24 - 8 * (i & 3))) & 0xFF) == id) return i;
     return -1;
 }
+/* the output of a call the kernel accepted (edge-gpu: also the replay test's CPU result on a copy of the LS) */
+static void enc_run(uint8_t* ls, const Enc* k)
+{
+    const uint32_t n2 = k->n2;
+    if (q_eq(k->scale, k_enc_scale[0], k_enc_scale[1], k_enc_scale[2], k_enc_scale[3]) &&
+        q_eq(k->bias, k_enc_bias[0], k_enc_bias[1], k_enc_bias[2], k_enc_bias[3])) {
+        const uint32_t csr = _mm_getcsr();
+        _mm_setcsr(CSR_FAST);
+        for (uint32_t v = 0; v < n2; v += 4)
+            if (unlikely(!enc_fast4_any(ls, k, v, n2 - v))) {
+                EDGE_EXACT(g_enc_exact);
+                _mm_setcsr(csr);
+                enc_exact(ls, k, v, v + 4 < n2 ? v + 4 : n2);
+                _mm_setcsr(CSR_FAST);
+            }
+        _mm_setcsr(csr);
+    } else
+        enc_exact(ls, k, 0, n2);
+}
 static int edge_enc_core(u128* gpr, uint8_t* ls)
 {
     const uint32_t S = gpr[81]._u32[0], O = gpr[82]._u32[0], n2 = gpr[33]._u32[0];
@@ -2525,20 +2869,8 @@ static int edge_enc_core(u128* gpr, uint8_t* ls)
         const Span m[2] = { s[0], { 0x4000, 0xF6B0, 0 } };   /* the module: its constants and code */
         if (!spans_ok(m, 2)) return 0;
     }
-    if (q_eq(k.scale, k_enc_scale[0], k_enc_scale[1], k_enc_scale[2], k_enc_scale[3]) &&
-        q_eq(k.bias, k_enc_bias[0], k_enc_bias[1], k_enc_bias[2], k_enc_bias[3])) {
-        const uint32_t csr = _mm_getcsr();
-        _mm_setcsr(CSR_FAST);
-        for (uint32_t v = 0; v < n2; v += 4)
-            if (unlikely(!enc_fast4_any(ls, &k, v, n2 - v))) {
-                EDGE_EXACT(g_enc_exact);
-                _mm_setcsr(csr);
-                enc_exact(ls, &k, v, v + 4 < n2 ? v + 4 : n2);
-                _mm_setcsr(CSR_FAST);
-            }
-        _mm_setcsr(csr);
-    } else
-        enc_exact(ls, &k, 0, n2);
+    if (eg_enc(ls, &k)) return 1;   /* edge-gpu: deferred, nothing written */
+    enc_run(ls, &k);
     enc_tail(ls, &k);
     return 1;
 }
@@ -2680,6 +3012,128 @@ static unsigned long long g_idx_fb[IDX_FB_N];
 const unsigned long long* edge_idx_fallbacks(void) { return g_idx_fb; }
 #endif
 #define IDX_FALLBACK(r) do { if (g_stats) __atomic_fetch_add(&g_idx_fb[r], 1, __ATOMIC_RELAXED); return 0; } while (0)
+static int edge_idx_core(u128* gpr, uint8_t* ls);
+/* The memo's key of this stage (edge223_memo.h), after every guard. What the code below reads and writes:
+ *   registers   r3 = S and r4 = B (the addresses of what is written), r1 = sp (guards only; the stage writes no stack);
+ *   spans       the 16-bit triangle count at S+0x1A0, the header at B (N0, bias, L, c), the flag bytes (2 * it are read), the bytes the codes are
+ *               copied from (whole quads from CSRC, up to the first output quad OUT), the bit-packed values of the N0 vertices (ceil(N0 c / 8)
+ *               bytes), and the words the later loops read from bytes no earlier loop of the stage wrote (code words past the copied quads,
+ *               list entries past them). The stream has nothing past its end that the result needs EXCEPT in its last output quads: the
+ *               block of 32 values is unpacked whole, so the value lanes past N0 come from the bytes the job left after the stream (or, for
+ *               c = 0, from the store's own words at OUT), and so do the output quads that hold them (quad qt on: 8 values a quad). Those
+ *               quads are not in the entry: the hit recomputes them from the live bytes (idx_tail_hook), from the lane sums before quad qt that
+ *               the stage hands the entry (aux). A call whose result would need such a byte anywhere else is not cached: flags past N0, a
+ *               copied code quad that leaves the stream or reaches an output quad past qt, stale words that loop 1 would overwrite;
+ *   writes      the output quads below qt at OUT, the list at LIST (32 it), the copied codes at CODES (16 q3), the triangles at B (48 G, in
+ *               place over the stream), the word S+0x58 (= END) (the entry), and the output quads from qt on (the hit's pre step). No register,
+ *               no stack. */
+static inline uint32_t idx_qt(uint32_t N0, uint32_t c) { return c ? N0 >> 3 : (N0 + 7) >> 3; }
+/* the hit's pre step: the output quads from qt on, as loop 1 of the stage computes them (all the values are loaded before any quad is stored), and,
+ * when the flag count L is odd, the last list quad: loop 2 reads one flag byte past the L flags (the first code byte), and its set flags take
+ * values from the stream's end. aux: the lane sums before output quad qt (16 bytes), then V[k .. k+8) of the values below quad qt (u16). */
+static int idx_tail_hook(const EmCall* em, uint8_t* ls, const uint8_t* aux, uint32_t naux)
+{
+    const uint32_t c = em->u[0], bias = em->u[1], BS = em->u[2], OUT = em->u[3], nb = em->u[4], qt = em->u[5];
+    const uint32_t nq = 4 * nb - qt;
+    if (nq > 4 || naux != 32) return 0;                         /* the key builder and the miss path guarantee both: refused (counted, the stage runs) if it ever happens */
+    uint16_t V[32], Vs[32];
+    const uint32_t i0 = 8 * qt;
+    if (c) {
+        const uint32_t sh = 64 - c;
+        for (uint32_t j = 0; j < 8 * nq; j++) {
+            const uint32_t bit = (i0 + j) * c;
+            uint64_t w; memcpy(&w, ls + BS + (bit >> 3), 8);
+            V[j] = (uint16_t)((__builtin_bswap64(w) << (bit & 7)) >> sh);
+        }
+    } else {
+        for (uint32_t j = 0; j < 8 * nq; j++) V[j] = (uint16_t)ls_rd16(ls, OUT + 2 * (i0 + j));
+    }
+    const __m128i bsw = _mm_setr_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
+    const __m128i bv = _mm_set1_epi16((short)bias);
+    __m128i prev = _mm_loadu_si128((const __m128i*)aux);
+    for (uint32_t q = 0; q < nq; q++) {
+        prev = _mm_add_epi16(_mm_sub_epi16(_mm_loadu_si128((const __m128i*)(V + 8 * q)), bv), prev);
+        _mm_storeu_si128((__m128i*)(Vs + 8 * q), prev);
+        _mm_storeu_si128((__m128i*)(ls + OUT + 16 * (qt + q)), _mm_shuffle_epi8(prev, bsw));
+    }
+    const uint32_t L = em->u[7];
+    if (L & 1) {
+        const uint32_t kreal = em->u[6], list = em->u[8] + 16 * L;
+        const uint32_t m = ls[em->u[9] + 8 + L], ctr = 8 * L - kreal;
+        uint32_t r = 0;
+        for (uint32_t j = 0; j < 8; j++) {
+            uint32_t val;
+            if ((m >> (7 - j)) & 1) {
+                const uint32_t idx = kreal + r++;
+                if (idx < i0) { uint16_t v16; memcpy(&v16, aux + 16 + 2 * (idx - kreal), 2); val = v16; }   /* (aux + 16 is not 2-byte aligned inside an entry) */
+                else val = Vs[idx - i0];
+            }
+            else val = (ctr + j - r) & 0xFFFF;
+            ls[list + 2 * j] = (uint8_t)(val >> 8); ls[list + 2 * j + 1] = (uint8_t)val;
+        }
+    }
+    return 1;
+}
+static void idx_memo_key(EmCall* em, const uint8_t* ls, uint32_t S, uint32_t B, uint32_t N0, uint32_t bias, uint32_t L, uint32_t c, uint32_t BS,
+                         uint32_t OUT, uint32_t nb, uint32_t LIST, uint32_t it, uint32_t CODES, uint32_t q3, uint32_t CSRC, uint32_t G,
+                         uint32_t nflag, uint32_t sp)
+{
+    em_begin_call(em, EM_IDX);
+    em->sp = sp;
+    em_w(em, S); em_w(em, B);
+    const uint32_t nv = 32 * nb, nz = 8 * ((N0 + 7) >> 3), nreal = c ? N0 : nz, qt = EM_MUT == 14 && c ? (N0 >> 3) + 1 : idx_qt(N0, c);
+    const uint32_t kreal = nflag - ((L & 1) ? (uint32_t)__builtin_popcount(ls[(B + 8 + L) & LSM]) : 0);     /* the flags of the L flag bytes */
+    const uint32_t real_end = c ? BS + (N0 * c + 7) / 8 : BS;
+    const uint32_t cend = CSRC + 16 * q3, lim = cend < OUT ? cend : OUT;
+    if (qt > 4 * nb || 4 * nb - qt > 4) { em_nocache(em, 2); return; }                    /* the tail is more than the pre step takes */
+    if (EM_MUT != 15 && kreal > nreal) { em_nocache(em, 3); return; }                                     /* flags that name values past the stream's end */
+    if (nflag > nv) { em_nocache(em, 9); return; }                                        /* flags past the unpacked block */
+    if (real_end > SPU_LS_SIZE) { em_nocache(em, 4); return; }
+    if (EM_MUT != 17 && lim > real_end) { em_nocache(em, 5); return; }                                    /* the codes are copied from past the stream's end */
+    if (cend > OUT && cend > OUT + 16 * qt) { em_nocache(em, 6); return; }               /* the copy reaches an output quad that holds a value from past the end */
+    if (CSRC < LIST + 32 * it && LIST < cend) { em_nocache(em, 12); return; }            /* loop 2 writes the list before loop 3 copies the codes: the source is not the key's bytes */
+    em_span(em, S + 0x1A0, 2);
+    em_span(em, B, 8);
+    em_span(em, B + 8, EM_MUT == 10 ? L : 2 * it);
+    em_span(em, CSRC, lim - CSRC);
+    if (c && EM_MUT != 11) em_span(em, BS, real_end - BS);
+    /* the code words and list entries past the copied quads: pre-stage bytes, unless the stage's own loops 1-3 write there */
+    {
+        uint32_t need = 8 * G;
+        for (uint32_t g = 0; g < G; g++) {
+            const uint32_t a0 = CODES + 2 * g, a1 = a0 + 1;
+            /* a code byte inside the copied quads is the byte at CSRC + offset AS LOOP 3 FINDS IT: loop 1 has written the output quads by then, so a byte
+             * at or past OUT is a computed one (not a byte of the key): such a call is not cached (it happens when the codes end exactly at OUT) */
+            const uint32_t s0 = CSRC + (a0 - CODES), s1 = CSRC + (a1 - CODES);
+            if ((a0 < CODES + 16 * q3 && s0 >= OUT && s0 < OUT + 2 * nv) || (a1 < CODES + 16 * q3 && s1 >= OUT && s1 < OUT + 2 * nv)) { em_nocache(em, 11); return; }
+            const uint32_t b0 = a0 < CODES + 16 * q3 ? ls[s0 & LSM] : ls[a0 & LSM], b1 = a1 < CODES + 16 * q3 ? ls[s1 & LSM] : ls[a1 & LSM];
+            const uint32_t cw = b0 << 8 | b1;
+            need += 2 * (uint32_t)__builtin_popcount(cw & (cw >> 1) & 0x5555);
+        }
+        if ((L & 1) && need > 8 * L) { em_nocache(em, 10); return; }                        /* the triangles would take entries of the last list quad */
+        const uint32_t lo = CODES + 16 * q3;
+        uint32_t hi = CODES + 2 * G;
+        if (LIST + 2 * need > hi) hi = LIST + 2 * need;
+        if (hi > lo) {
+            if (hi > SPU_LS_SIZE || (lo < OUT + 2 * nv && OUT < hi)) { em_nocache(em, 7); return; }   /* loop 1 writes into it (or it leaves the store): not cached */
+            if (EM_MUT != 16) em_span_t(em, lo, hi - lo, 2);
+        }
+    }
+    if (qt) em_ext(em, OUT, 16 * qt);
+    em_ext(em, LIST, 16 * L); em_ext(em, CODES, 16 * q3); em_ext(em, B, 48 * G); em_ext(em, S + 0x58, 4);
+    if (qt < 4 * nb) {
+        em_wr(em, OUT + 16 * qt, 16 * (4 * nb - qt));
+        /* what the pre step reads beyond the key's spans: the value bits of the tail lanes (8-byte loads), or for c = 0 the store's own words at OUT */
+        if (EM_MUT != 28) {
+            if (c) em_hr(em, BS + qt * c, (((nv - 1) * c) >> 3) + 8 - qt * c);
+            else em_hr(em, OUT + 16 * qt, 2 * nv - 16 * qt);
+        }
+    }
+    if (L & 1) em_wr(em, LIST + 16 * L, 16);
+    em->pre = idx_tail_hook;
+    em->u[0] = c; em->u[1] = bias; em->u[2] = BS; em->u[3] = OUT; em->u[4] = nb; em->u[5] = qt; em->u[6] = kreal; em->u[7] = L; em->u[8] = LIST; em->u[9] = B;
+    if (EM_MUT == 13) em->u[7] = L & ~1u;                                                        /* mutant: the last list quad is not rebuilt */
+}
 static int edge_idx_core(u128* gpr, uint8_t* ls)
 {
     const uint32_t S = gpr[3]._u32[0], B = gpr[4]._u32[0], sp = gpr[1]._u32[0];
@@ -2738,6 +3192,16 @@ static int edge_idx_core(u128* gpr, uint8_t* ls)
     uint16_t* const E = buf + IDX_MAXV;
     const __m128i bsw = _mm_setr_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
 
+    /* the memo (edge223_memo.h): after every guard, so a hit is taken only where this kernel would run. The stage writes no register and
+     * no stack: a hit is the entry's extents. */
+    EmCall em; em.state = EM_NONE;
+    if (unlikely(em_mode())) {
+        idx_memo_key(&em, ls, S, B, N0, bias, L, c, BS, OUT, nb, LIST, it, CODES, q3, CSRC, G, nflag, sp);
+        em.core = (EmCore)edge_idx_core;
+        em_enter(&em, ls, gpr);
+        if (em.state == EM_HIT && em_hit_apply(&em, ls)) return 1;        /* (a hit the pre step refused has written nothing: the stage runs) */
+    }
+
     /* loop 1: the values (from the bits as they are before the job's
      * backwards, in-place unpack reaches them: it never reads a byte it has
      * written, RESEARCH.md 6.1), then the delta per quad lane */
@@ -2758,10 +3222,20 @@ static int edge_idx_core(u128* gpr, uint8_t* ls)
     {
         const __m128i bv = _mm_set1_epi16((short)bias);
         __m128i prev = _mm_setzero_si128();
+        /* the memo's pre step starts from the lane sums before output quad qt (idx_tail_hook): kept while the stage runs for an entry or a check */
+        const uint32_t qcap = (em.state == EM_MISS || em.state == EM_CHECK) ? idx_qt(N0, c) : ~0u;
         for (uint32_t q = 0; q < 4 * nb; q++) {
+            if (unlikely(q == qcap)) _mm_storeu_si128((__m128i*)em.aux, prev);
             prev = _mm_add_epi16(_mm_sub_epi16(_mm_loadu_si128((const __m128i*)(V + 8 * q)), bv), prev);
             _mm_storeu_si128((__m128i*)(V + 8 * q), prev);
             _mm_storeu_si128((__m128i*)(ls + OUT + 16 * q), _mm_shuffle_epi8(prev, bsw));
+        }
+        if (unlikely(qcap == 4 * nb)) _mm_storeu_si128((__m128i*)em.aux, prev);
+        if (unlikely(qcap != ~0u)) {      /* V[k .. k+8) of the values below quad qt, for the last list quad (idx_tail_hook) */
+            uint16_t* const st = (uint16_t*)(em.aux + 16);
+            for (uint32_t j = 0; j < 8; j++) { const uint32_t ix = em.u[6] + j; st[j] = ix < 8 * qcap ? V[ix] : 0; }
+            em.naux = 32;
+            if (EM_MUT == 12) memset(em.aux, 0, 16);                                              /* mutant: the lane sums are not kept */
         }
     }
     /* values past the unpacked blocks are whatever the LS holds there (only
@@ -2827,6 +3301,7 @@ static int edge_idx_core(u128* gpr, uint8_t* ls)
     }
     /* 0x64A8: S+0x58 = the end */
     ls_w32(ls, S + 0x58, END);
+    if (unlikely(em.state != EM_NONE)) em_leave(&em, ls, gpr);
     return 1;
 }
 
@@ -2857,8 +3332,11 @@ static EdgeKernel g_kern[] = {
     { .addr = 0xC7B8, .name = "index decompression", .core = edge_idx_core, .env = "PS3RECOMP_NATIVE_EDGE_IDX" },
 };
 #define NKERN ((int)(sizeof g_kern / sizeof g_kern[0]))
+#include "edge223_gpu.h"
+#include "edge223_probe.h"
 
 #ifdef EDGE_HARNESS
+int edge_memo_configure(int mode, unsigned long long budget, unsigned sets, unsigned ways) { return em_configure_ex(mode, budget, sets, ways); }
 int edge_skin_native(spu_context* c) { return edge_skin_core(c->gpr, c->ls); }
 EdgeCore edge_core_for(uint32_t addr)
 {
@@ -2937,7 +3415,29 @@ static void edge_init(void)
 #endif
     const int m = !(e && e[0] == '0') && (getenv("PS3_NATIVE_EDGE_NOSELFTEST") || !do_selftest || edge_selftest());   /* NOSELFTEST: tests only */
     rsq_init(); wtab_init(); fnms_init(); dec_tables_init(); dec_desc_init(); idx_tables_init();
+#if EDGE_USE_NEON
+    edge_neon_init(k_dec_desc);
+    dec2_init(k_dec_desc);
+    {   /* PS3_EDGE_DEC2: 0 off (default) / 1 the NEON position and unit-vector kernels of edge223_dec2.h (gated by their self-test at first use) / 2 both forms compared on every call */
+        const char* e2 = getenv("PS3_EDGE_DEC2");
+        g_dec2_req = (e2 && (e2[0] == '1' || e2[0] == '2')) ? e2[0] - '0' : 0;
+        if (g_dec2_req) fprintf(stderr, "[edge] PS3_EDGE_DEC2=%d: NEON position / unit-vector decode%s, self-test at first use\n", g_dec2_req, g_dec2_req == 2 ? " (check mode)" : "");
+    }
+#endif
     { const char* ea = getenv("PS3_NATIVE_EDGE_AVX2"); g_avx2 = !(ea && ea[0] == '0'); }
+    {   /* the memo of the two decompression stages: PS3_EDGE_DEC_MEMO 0 off (default) / 1 on / 2 check / 3 probe, PS3_EDGE_DEC_MEMO_MB (24) */
+        const char* mm = getenv("PS3_EDGE_DEC_MEMO"); const char* mb = getenv("PS3_EDGE_DEC_MEMO_MB");
+        int mode = mm ? atoi(mm) : 0; long mbs = mb ? atol(mb) : 24;
+        if (mode < 0 || mode > 3) mode = 0;
+        if (mbs < 1) mbs = 1;
+        if (mbs > 512) mbs = 512;
+        if (mode && !em_configure_ex(mode, (uint64_t)mbs << 20, 0, 0)) { mode = 0; fprintf(stderr, "[edge-memo] out of memory: memo off\n"); }
+#ifdef EDGE_MEMO_TEST
+        if (mode) { const char* et = getenv("PS3_EDGE_MEMO_TEST"); g_em.test = et && et[0] == '1'; }
+#endif
+        if (mode) fprintf(stderr, "[edge-memo] PS3_EDGE_DEC_MEMO=%d (%s), table %ld MB, %u sets x %u ways: decompression stages 0x4448 and 0xC7B8\n", mode,
+                          mode == 1 ? "on" : mode == 2 ? "check" : "probe", mbs, g_em.sets, g_em.ways);
+    }
     { const char* eg = getenv("PS3RECOMP_EDGE_GPU"); g_gpu = eg ? atoi(eg) : 0; if (g_gpu < 0 || g_gpu > 2) g_gpu = 0; }
     { const char* et = getenv("PS3RECOMP_EDGE_TSC"); g_tsc = et && et[0] == '1'; }
     { const char* es = getenv("PS3RECOMP_EDGE_STATS"); if (es) g_stats = es[0] == '1'; if (g_tsc) g_stats = 1; }
@@ -3019,15 +3519,17 @@ void edge_idx_check_after(spu_context* ctx)
 static int edge_entry(spu_context* ctx, EdgeKernel* k)
 {
     if (unlikely(__atomic_load_n(&s_init, __ATOMIC_ACQUIRE) < 0)) edge_init();
-    if (!k->mode) return 0;
+    const int egp = g_eg_mode && k->core == edge_cull_core ? eg_cull_pre(ctx) : 0;   /* edge-gpu */
+    if (!k->mode) { eg_after(ctx, k->core, egp, 0); return 0; }
     if (k->mode == 2) return idx_check_before(ctx);
 #if defined(EDGE_A64) && EDGE_A64
     /* The helpers of this TU (SPU_FLOAT_RZ_ONLY) and the exact paths below assume the SPU run's FPCR (RZ + FZ).
      * Every lifted run has it; if one does not, the lifted function decides. */
-    if (unlikely((edge_getcsr() & EDGE_CSR_FAST) != EDGE_CSR_FAST)) return 0;
+    if (unlikely((edge_getcsr() & EDGE_CSR_FAST) != EDGE_CSR_FAST)) { eg_after(ctx, k->core, egp, 0); return 0; }
 #endif
     const unsigned long long t0 = g_tsc ? __rdtsc() : 0;
     const int ok = k->core(ctx->gpr, ctx->ls);
+    eg_after(ctx, k->core, egp, ok);
     if (g_tsc) __atomic_fetch_add(&k->ns_nat, __rdtsc() - t0, __ATOMIC_RELAXED);   /* cycles, in the field's slot */
     if (ok) {
         if (g_stats) {
@@ -3063,14 +3565,26 @@ static void edge_report_now(void)
         fprintf(stderr, " cull.xf=%llu cull.run=%llu\n", g_cs_xf_cyc, g_cs_run_cyc);
     }
 }
-__attribute__((destructor)) static void edge_report(void) { edge_report_now(); }
+__attribute__((destructor)) static void edge_report(void)
+{
+    edge_report_now(); em_report(1); eg_report(); ep_report_at_exit();
+#ifdef EDGE_MEMO_TEST
+    emt_report();
+#endif
+}
 int spu_native_register(int image_id, uint32_t addr, int (*fn)(spu_context*));
 __attribute__((constructor)) static void edge_register(void)
 {
     static int (*const hooks[])(spu_context*) = { edge_hook_0, edge_hook_1, edge_hook_2, edge_hook_3, edge_hook_4, edge_hook_5 };
     _Static_assert(sizeof hooks / sizeof hooks[0] == NKERN, "one hook per kernel");
     for (int i = 0; i < NKERN; i++) spu_native_register(EDGE_IMAGE, g_kern[i].addr, hooks[i]);
+    eg_register();
 }
+/* The lifted remainder of the job (the per-segment driver 0x5740 with the functions it calls), generated from the lifted text: edge223_rest/README.md.
+ * PS3_NATIVE_EDGE_REST=1 (default) / 0 off / 2 check run; -DEDGE_NO_REST leaves it out of this translation unit. */
+#ifndef EDGE_NO_REST
+#include "edge223_rest/edge223_rest.inc"
+#endif
 #endif
 #ifdef EDGE_HARNESS
 /* micro-benchmark hook: time cull_batch16 alone on the state of a cull call */

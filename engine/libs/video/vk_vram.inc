@@ -32,6 +32,7 @@
 #ifdef __SWITCH__
 #include <malloc.h>
 #endif
+#include "rsx_wtrack.h"                       /* (texstamps) the [vram] line's texture-stamp counters */
 
 #define VK_VRAM_TAB 16384u                    /* power of two; the driver allows ~4096 allocations */
 typedef struct { VkDeviceMemory h; VkDeviceSize size; u8 heap, tag; } vk_vram_ent;
@@ -217,6 +218,15 @@ int rsx_vk_vram_now(unsigned* use_mb, unsigned* budget_mb, unsigned* card_mb)
     return b;
 }
 
+/* The snapshot pool's idle images (PS3RECOMP_VK_SNAP_POOL): bytes and count, 0 while the setting is off. */
+static VkDeviceSize vk_vram_snap_pool_bytes(u32* count)
+{
+    VkDeviceSize bytes = 0;
+    for (u32 i = 0; i < s_snap.free_count; i++) bytes += vk_vram_size_of(s_snap.free_list[i].image.mem);
+    *count = s_snap.free_count;
+    return bytes;
+}
+
 /* The [vram] line's breakdown: what the backend's own tables hold. */
 typedef struct {
     VkDeviceSize rt, rt_scaled, tex_own, tex_slots, slab, pool, total_dl, pfx;
@@ -245,6 +255,9 @@ static void vk_vram_collect(vk_vram_parts* v)
     v->slab = (VkDeviceSize)s_ts.nblocks * VK_TS_BLOCK;
     for (u32 k = 0; k < s_imgpool_n; k++) v->pool += vk_vram_size_of(s_imgpool[k].mem);
     v->n_pool = s_imgpool_n;
+    u32 snap_pool_entries = 0;
+    v->pool += vk_vram_snap_pool_bytes(&snap_pool_entries);
+    v->n_pool += snap_pool_entries;
     if (s_vram.dl_heap >= 0) {
         vk_vram_lock();
         v->total_dl = s_vram.heap_bytes[s_vram.dl_heap];
@@ -320,6 +333,7 @@ static void vk_vram_pressure(u64 now)
 /* Once a frame, at the present (the RSX thread). */
 static void vk_vram_frame(void)
 {
+    vk_snap_pool_frame();
     if (__builtin_expect(s_vram.log_s < 0, 0)) {
         const char* e = getenv("PS3RECOMP_VRAM_LOG");
         s_vram.log_s = (e && *e) ? atol(e) : 0;
@@ -354,11 +368,14 @@ static void vk_vram_frame(void)
                     100.0 * (double)use / (double)bud);
     char lim[64] = "no limit";
     if (tlim) snprintf(lim, sizeof lim, "limit %llu MB", tlim >> 20);
+    char stamps[512];   /* (texstamps) PS3RECOMP_ENG_TEX_STAMPS counters; empty while it is off */
+    static rsx_wt_tc_mark stamps_mark;
+    rsx_wt_tex_stats_text(stamps, sizeof stamps, s_vk.presented, &stamps_mark);
     fprintf(stderr,
             "[vram] frame %u: GPU memory %u MB, %s; this backend %llu MB (peak %llu): targets %llu MB (%u, %llu MB "
             "scaled), textures %llu MB in %u blocks (slots in use %llu MB) + %llu MB own (%u textures), recycled "
             "images %llu MB (%u), other %llu MB; postfx %llu MB; system memory %llu MB; texture cache %u entries, "
-            "%llu MB guest bytes, %s, dropped %llu (%llu MB); %u allocations, %u failed\n",
+            "%llu MB guest bytes, %s, dropped %llu (%llu MB); %u allocations, %u failed%s\n",
             s_vk.presented, vk_vram_device_local_mb(), drv,
             (unsigned long long)(be >> 20), (unsigned long long)(s_vram.peak_dl >> 20),
             (unsigned long long)(v.rt >> 20), v.n_rt, (unsigned long long)(v.rt_scaled >> 20),
@@ -367,5 +384,5 @@ static void vk_vram_frame(void)
             (unsigned long long)(v.pool >> 20), v.n_pool,
             (unsigned long long)((be > known ? be - known : 0) >> 20),
             (unsigned long long)(v.pfx >> 20), (unsigned long long)(host >> 20),
-            n_tc, tc_bytes >> 20, lim, nd, ndb >> 20, s_vram.n, s_vram.fails);
+            n_tc, tc_bytes >> 20, lim, nd, ndb >> 20, s_vram.n, s_vram.fails, stamps);
 }

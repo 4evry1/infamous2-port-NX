@@ -33,6 +33,9 @@
 extern void jobmod_a8878f357356_e58a0_spu_func_00009A78(spu_context* ctx);    /* hooked: the lift as it is built */
 extern void ref_9A78(spu_context* ctx);                                       /* the same function, no hook */
 
+/* the enemy kernels' lifted functions (the native's check run calls them; this test never reaches them) */
+void jobmod_a8878f357356_e58a0_spu_func_000046D0(spu_context* ctx) { (void)ctx; }
+void jobmod_a8878f357356_e58a0_spu_func_00006740(spu_context* ctx) { (void)ctx; }
 #include "job217_native.c"                  /* its constructor registers into the engine's table (rd: s_native) */
 
 static uint64_t rs = 0x2545F4914F6CDD1Dull;
@@ -107,8 +110,8 @@ int main(int argc, char** argv)
     spu_begin_image(217);
     spu_register_function(0x9A78, jobmod_a8878f357356_e58a0_spu_func_00009A78);
     spu_begin_image(0);
-    if (s_native_n != 1 || s_native[0].image_id != J217_IMAGE || s_native[0].addr != J217_PRNG) {
-        fprintf(stderr, "REGISTRATION: the constructor left %d table entries (want 1: image %d at 0x%X)\n", s_native_n, J217_IMAGE, J217_PRNG);
+    if (s_native_n != 3 || s_native[0].image_id != J217_IMAGE || s_native[0].addr != J217_PRNG) {
+        fprintf(stderr, "REGISTRATION: the constructor left %d table entries (want 3: the generator, then the two kernels; image %d at 0x%X first)\n", s_native_n, J217_IMAGE, J217_PRNG);
         return 2;
     }
     rd_native_enable(1);

@@ -19,6 +19,8 @@
 //   off      : PS3_MAIN_SCAN_NATIVE=0 from the environment           [no hook may run]
 //   spin     : the drain waits for a writer thread (all pending)     [native idle scan; PS3_MAIN_SCAN_IDLE_SLEEP_US=n: with sleeps]
 //   unit     : slot_to_object against the lifted rotate/mask formula, the vector row minimum against the scalar one
+//   lod      : the animation LOD (HZ_ANIM_LOD, HZ_ANIM_LOD_TIMEBASE_OK from the environment; expectations follow the setting): the
+//              decision at the count-0 call of func_00032F24 against the lifted function, and the func_000323C8 diagnostic
 #include "ppu_recomp.h"
 #include "ps3emu/ppu_hooks.h"
 #include <algorithm>
@@ -51,6 +53,9 @@ extern "C" constinit PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
 #define ppu_scan_native_init ppu_scan_native_init_t
 #define ppu_scan_native_stats ppu_scan_native_stats_t
 #define ppu_scan_native_report ppu_scan_native_report_t
+#define ppu_scan_native_lod_stats ppu_scan_native_lod_stats_t
+#define ppu_anim_lod_note_323c8 ppu_anim_lod_note_323c8_t
+#define ppu_anim_lod_diag ppu_anim_lod_diag_t
 #include SCAN_HEADER
 
 void func_0038ABF8(ppu_context*);
@@ -81,7 +86,8 @@ struct Reg { uint32_t base, size; };
 static const Reg REG[] = { { TB - 0x3000, 0x6000 }, { SYNCB, 0x1000 }, { TOKB, 0x1000 }, { JOBB, 0x4000 }, { ENTB, 0x4000 },
                            { 0x0099F000, 0x1000 }, { 0x009A8000, 0x2000 }, { 0x009D3000, 0x1000 }, { MGR, 0x1000 },
                            { MGR + 0x40000u, 0x1000 }, { STK_LO, STK_SZ },
-                           { 0x7000, 0x2000 } };      // the null-page stack of the out-of-range trials: the flat VM keeps what is stored there
+                           { 0x7000, 0x2000 },        // the null-page stack of the out-of-range trials: the flat VM keeps what is stored there
+                           { 0x00A6E000, 0x1000 }, { 0x00D00000, 0x8000 } };   // the LOD trials: the word that holds Cole's pointer; the owners, Cole, the frame stamp record
 static const int NREG = (int)(sizeof REG / sizeof REG[0]);
 
 static void p8(uint32_t ea, uint8_t v) { vm_base[ea] = v; }
@@ -170,9 +176,11 @@ extern "C" void scan_stub_effect(ppu_context* ctx, uint32_t addr)
         advance_world();
     }       // the end of a drain pass: the SPUs have made progress
 }
+static uint32_t g_nested_c8_job;                     // LOD trials: the owner's virtual call (run by the lifted count-0 body) reports func_000323C8 for this job
 static void test_virtual(ppu_context* ctx)
 {
     g_log.push_back(0xABC000u); g_log.push_back(ctx->gpr[3]); g_log.push_back(ctx->gpr[4]); g_log.push_back(ctx->gpr[1] & 0xFFFFFFFFull);
+    if (g_nested_c8_job) { ppu_context c = *ctx; c.gpr[2] = 0x009DB730ull; c.gpr[3] = g_nested_c8_job; if (ppu_anim_lod_diag_t) ppu_anim_lod_note_323c8_t(&c); }
     ctx->gpr[3] = g_virt_ret;
 }
 
@@ -556,6 +564,434 @@ static int unit()
     return bad != 0;
 }
 
+// ------------------------------------------------------------------------------------------------ the animation LOD (HZ_ANIM_LOD)
+// func_00032F24 on a job with the count 0, through the hook, against the lifted function alone.  A call is EVALUATED (registers, memory and
+// the log of the guest functions it called all equal the lifted run's) or SKIPPED (the lifted body did not run: no guest call, no store,
+// r3 = 2, r4 = the token's address, every other register as it was).  What the setting must do is read from the environment the header reads:
+//   off    : every call evaluated; no counter moves; the gate of the func_000323C8 call stays closed
+//   shadow : every call evaluated; the decisions are made and counted (HZ_ANIM_LOD=2, or 1 without HZ_ANIM_LOD_TIMEBASE_OK=1)
+//   on     : the decisions are carried out (HZ_ANIM_LOD=1 with HZ_ANIM_LOD_TIMEBASE_OK=1)
+enum LodMode { LM_OFF, LM_SHADOW, LM_ON };
+enum Outcome { EVALUATED, SKIPPED, DIFFERENT };
+// the layout of ppu_scan_native_lod_stats (the header's counters)
+enum LodStat { S_C0 = 0, S_REAL, S_WOULD, S_C8OUT, S_C8IN, S_C8NOENT, S_WSSAME, S_WSNEXT, S_WSIN, S_EVAL = 9, S_SKIP = 12, S_FORCED = 15,
+               S_MODE = 23, S_REFUSED, S_TICK, S_COLEN, S_COLEFAR, S_COLEMAXMILLI, S_C8OTHER };
+struct LodStats { uint64_t v[32]; };
+static LodStats lod_stats() { LodStats s; ppu_scan_native_lod_stats_t(s.v); return s; }
+static uint64_t dlt(const LodStats& before, const LodStats& after, int i) { return after.v[i] - before.v[i]; }
+
+static LodMode g_lod_expect = LM_OFF;
+static bool g_lod_debug_all;
+static long g_skips_seen;
+
+static const uint32_t LOD_COLE_PTR = 0x00A6E9E4u, LOD_STAMP_CELL = 0x0099F610u;
+static const uint32_t LOD_OWNERS = 0x00D00000u, LOD_COLE = 0x00D04000u, LOD_REC = 0x00D07F00u, LOD_SP = STK_LO + 0x6000u;
+static const uint32_t LOD_NEAR_JOB = 0, LOD_MID_JOB = 1, LOD_FAR_JOB = 2, LOD_SPARE_JOB = 3, LOD_UNSEEN_JOB = 6, LOD_COLE_JOB_NO = 7;
+static const float LOD_NEAR_UNITS = 1000.f, LOD_MID_UNITS = 3000.f, LOD_FAR_UNITS = 8000.f;   // owner to Cole, game units (about 1 cm): 10 m, 30 m, 80 m
+static uint32_t lod_job(uint32_t k) { return JOBB + 0x700u * k; }
+static uint32_t lod_owner(uint32_t k) { return LOD_OWNERS + 0x300u * k; }
+static void pf(uint32_t ea, float v) { uint32_t b; memcpy(&b, &v, 4); p32(ea, b); }
+static void lod_put_pos(uint32_t ea, float x, float y, float z) { pf(ea, x); pf(ea + 4, y); pf(ea + 8, z); }
+static uint32_t g_lod_stamp_value;
+static void lod_next_tick() { g_lod_stamp_value++; p32(LOD_REC + 4, g_lod_stamp_value); }     // the game's frame stamp changes
+
+static void lod_state_reset()
+{
+    memset(ppsn_t::g_lod_tab, 0, sizeof ppsn_t::g_lod_tab);
+    ppsn_t::g_lod_tick = 0; ppsn_t::g_lod_stamp = 0; ppsn_t::g_lod_main_tid = 0;
+}
+
+// Cole at (0, 0, 0) with his job (job 7, whose owner is 5 units away); jobs 0..2 at 10 / 30 / 80 m, jobs 3..6 at 80 m; owners 8 and 9 spare at 80 m
+static void lod_world()
+{
+    world_clear();
+    p32(LOD_STAMP_CELL, LOD_REC);
+    p32(LOD_COLE_PTR, LOD_COLE);
+    p32(LOD_COLE + 0x190, lod_job(LOD_COLE_JOB_NO));
+    lod_put_pos(LOD_COLE + 0x1560, 0.f, 0.f, 0.f);
+    for (uint32_t k = 0; k < 10; k++) {
+        const uint32_t o = lod_owner(k);
+        p32(o, VT);                                                   // the vtable the lifted count-0 body calls through
+        if (k == LOD_COLE_JOB_NO) lod_put_pos(o + 0xE0, 3.f, 4.f, 0.f);
+        else lod_put_pos(o + 0xE0, k == LOD_NEAR_JOB ? LOD_NEAR_UNITS : k == LOD_MID_JOB ? LOD_MID_UNITS : LOD_FAR_UNITS, 0.f, 0.f);
+        if (k >= 8) continue;
+        const uint32_t P = lod_job(k);
+        make_token(P + 0x610, 5, 0x11, 1000);                         // a token in use (not 0xFF)
+        p8(P + 0x66C, 0);                                             // the count 0: the call that submits
+        p32(P + 0x614, 0x00C0DE00u + k);
+        p32(P + 0x618, o);
+    }
+    g_lod_stamp_value = 5000; p32(LOD_REC + 4, g_lod_stamp_value);
+    lod_state_reset();
+}
+
+static ppu_context lod_ctx(uint32_t job, uint64_t thread)
+{
+    ppu_context c; memset(&c, 0, sizeof c);
+    for (int i = 14; i < 32; i++) c.gpr[i] = 0xAB00000000000000ull + (uint64_t)i;
+    c.gpr[1] = LOD_SP; c.gpr[2] = 0x009DB730ull; c.gpr[3] = job; c.gpr[4] = 0x1111; c.gpr[5] = 0x2222;
+    c.lr = 0x1234; c.ctr = 0x5555; c.cr = 0x24242424u; c.thread_id = thread;
+    return c;
+}
+
+static bool is_native_skip(const Trial& t, const Snap& world, const Result& got, uint32_t job)
+{
+    ppu_context want = t.ctx; want.gpr[3] = 2; want.gpr[4] = (uint64_t)(job + 0x610u);
+    return got.log.empty() && !memcmp(&want, &got.ctx, sizeof want) && got.mem.mem == world.mem;
+}
+
+// one call of func_00032F24 on `job` as guest thread `thread`: the lifted function alone, then through the hook, from the same memory;
+// `nested_job` != 0: the owner's virtual call (run by the lifted body) reports a func_000323C8 call for that job
+static Outcome lod_call(uint32_t job, uint64_t thread = 1, uint32_t nested_job = 0)
+{
+    Trial t; t.fn = 1; t.ctx = lod_ctx(job, thread);
+    Snap world; snap_take(world);
+    Result ref, got;
+    g_nested_c8_job = 0;          set_hooks(0, false); run_one(t, world, 0, ref);
+    g_nested_c8_job = nested_job; set_hooks(2u, false); run_one(t, world, 0, got);
+    g_nested_c8_job = 0;          set_hooks(0, false);
+    snap_put(world);                                                  // the next call starts from the same memory
+    const std::string d = diff_results(ref, got);
+    if (d.empty()) return EVALUATED;
+    if (is_native_skip(t, world, got, job)) { g_skips_seen++; return SKIPPED; }
+    printf("  call on job %08x thread %llu differs from the lifted function and is no skip: %s\n", job, (unsigned long long)thread, d.c_str());
+    return DIFFERENT;
+}
+
+// func_000323C8 ran for `job` (what the gated call at its entry in the lifted unit does)
+static void lod_323c8_runs(uint32_t job, uint64_t thread = 1)
+{
+    if (!ppu_anim_lod_diag_t) return;
+    ppu_context c = lod_ctx(job, thread);
+    ppu_anim_lod_note_323c8_t(&c);
+}
+
+static const char* outcome_name(Outcome o) { return o == EVALUATED ? "evaluated" : o == SKIPPED ? "skipped" : "differs"; }
+static uint32_t lod_far_period() { return g_lod_debug_all ? 2u : 4u; }
+
+// calls `job` (a far job) once, then once per tick until the next tick is one the policy skips for it
+static void lod_drive_to_skip_tick(uint32_t job)
+{
+    lod_next_tick(); lod_call(job);
+    for (int guard = 0; guard < 8; guard++) {
+        if ((ppsn_t::g_lod_tick + 1u + ppsn_t::lod_hash(job)) % lod_far_period() != 0) return;
+        lod_next_tick(); lod_call(job);
+    }
+    CHECK(false, "job %08x: no tick to skip within 8 ticks", job);
+}
+
+// 64 ticks of a near, a mid and a far job, called every tick: the rates, the first call, at most 3 skips in a row, the counters
+static void lod_scenario_rates()
+{
+    lod_world();
+    const int TICKS = 64;
+    const uint32_t jobs[3] = { lod_job(LOD_NEAR_JOB), lod_job(LOD_MID_JOB), lod_job(LOD_FAR_JOB) };
+    int tier[3]; for (int j = 0; j < 3; j++) tier[j] = g_lod_debug_all ? ppsn_t::LT_MID : j;
+    uint64_t exp_eval[3] = { 0, 0, 0 }, exp_skip[3] = { 0, 0, 0 };
+    int evaluated[3] = { 0, 0, 0 }, run[3] = { 0, 0, 0 }, longest_run[3] = { 0, 0, 0 };
+    const LodStats before = lod_stats();
+    for (int n = 0; n < TICKS; n++) {
+        lod_next_tick();
+        for (int j = 0; j < 3; j++) {
+            const uint32_t tick = (uint32_t)n + 1u, period = tier[j] == ppsn_t::LT_MID ? 2u : 4u;
+            const bool its_turn = tier[j] == ppsn_t::LT_NEAR || (tick + ppsn_t::lod_hash(jobs[j])) % period == 0;
+            const bool model_skip = n != 0 && !its_turn;
+            const Outcome want = g_lod_expect == LM_ON && model_skip ? SKIPPED : EVALUATED;
+            const Outcome got = lod_call(jobs[j]);
+            CHECK(got == want, "rates: tick %u job %d is %s, wanted %s", tick, j, outcome_name(got), outcome_name(want));
+            if (model_skip) { exp_skip[tier[j]]++; if (++run[j] > longest_run[j]) longest_run[j] = run[j]; }
+            else { evaluated[j]++; run[j] = 0; if (n != 0) exp_eval[tier[j]]++; }
+        }
+    }
+    const LodStats after = lod_stats();
+    CHECK(longest_run[0] == 0 || g_lod_debug_all, "rates: the near job was skipped");
+    for (int j = 0; j < 3; j++) CHECK(longest_run[j] <= 3, "rates: job %d skipped %d times in a row", j, longest_run[j]);
+    if (!g_lod_debug_all) {
+        CHECK(evaluated[0] == TICKS, "rates: the near job was evaluated %d of %d ticks", evaluated[0], TICKS);
+        CHECK(evaluated[1] >= TICKS / 2 && evaluated[1] <= TICKS / 2 + 1, "rates: the mid job was evaluated %d of %d ticks (every 2nd)", evaluated[1], TICKS);
+        CHECK(evaluated[2] >= TICKS / 4 && evaluated[2] <= TICKS / 4 + 1, "rates: the far job was evaluated %d of %d ticks (every 4th)", evaluated[2], TICKS);
+    } else {
+        for (int j = 0; j < 3; j++) CHECK(evaluated[j] >= TICKS / 2 && evaluated[j] <= TICKS / 2 + 1, "rates: debug-all: job %d evaluated %d of %d ticks", j, evaluated[j], TICKS);
+    }
+    if (g_lod_expect == LM_OFF) {
+        for (int i = 0; i < 23; i++) CHECK(dlt(before, after, i) == 0, "rates: counter %d moved with the LOD off", i);
+        CHECK(after.v[S_TICK] == 0, "rates: the tick moved with the LOD off");
+        return;
+    }
+    CHECK(dlt(before, after, S_C0) == 3u * (uint64_t)TICKS, "rates: %llu count-0 calls counted, %d made", (unsigned long long)dlt(before, after, S_C0), 3 * TICKS);
+    CHECK(dlt(before, after, S_FORCED + ppsn_t::LF_NEW) == 3, "rates: %llu first calls counted, 3 made", (unsigned long long)dlt(before, after, S_FORCED + ppsn_t::LF_NEW));
+    for (int t = 0; t < 3; t++) {
+        CHECK(dlt(before, after, S_EVAL + t) == exp_eval[t], "rates: tier %d: %llu evaluations counted, %llu expected", t, (unsigned long long)dlt(before, after, S_EVAL + t), (unsigned long long)exp_eval[t]);
+        CHECK(dlt(before, after, S_SKIP + t) == exp_skip[t], "rates: tier %d: %llu skips counted, %llu expected", t, (unsigned long long)dlt(before, after, S_SKIP + t), (unsigned long long)exp_skip[t]);
+    }
+    CHECK(dlt(before, after, S_WOULD) == exp_skip[ppsn_t::LT_MID] + exp_skip[ppsn_t::LT_FAR], "rates: would-skip %llu", (unsigned long long)dlt(before, after, S_WOULD));
+    CHECK(after.v[S_TICK] == (uint64_t)TICKS, "rates: tick %llu after %d frame stamp changes", (unsigned long long)after.v[S_TICK], TICKS);
+}
+
+// Cole's own job is never skipped and his distance to his own owner is counted (it validates the offsets and the units: about 0)
+static void lod_scenario_cole_own()
+{
+    lod_world();
+    const uint32_t job = lod_job(LOD_COLE_JOB_NO);
+    const LodStats before = lod_stats();
+    for (int n = 0; n < 20; n++) { lod_next_tick(); CHECK(lod_call(job) == EVALUATED, "cole-own: tick %d skipped Cole's own job", n); }
+    const LodStats mid = lod_stats();
+    lod_put_pos(lod_owner(LOD_COLE_JOB_NO) + 0xE0, 500.f, 0.f, 0.f);
+    lod_next_tick(); CHECK(lod_call(job) == EVALUATED, "cole-own: a far owner of Cole's job was skipped");
+    const LodStats after = lod_stats();
+    if (g_lod_expect == LM_OFF) return;
+    CHECK(dlt(before, mid, S_FORCED + ppsn_t::LF_COLEOWN) == 20, "cole-own: %llu own-object calls counted, 20 made", (unsigned long long)dlt(before, mid, S_FORCED + ppsn_t::LF_COLEOWN));
+    CHECK(dlt(before, mid, S_COLEN) == 20 && dlt(before, mid, S_COLEFAR) == 0, "cole-own: %llu distances counted, %llu beyond 100", (unsigned long long)dlt(before, mid, S_COLEN), (unsigned long long)dlt(before, mid, S_COLEFAR));
+    CHECK(mid.v[S_COLEMAXMILLI] == 5000, "cole-own: the largest own distance is %llu thousandths, the owner stands 3 and 4 units away (5)", (unsigned long long)mid.v[S_COLEMAXMILLI]);
+    CHECK(dlt(mid, after, S_COLEFAR) == 1 && after.v[S_COLEMAXMILLI] == 500000, "cole-own: an owner 500 units away: beyond-100 %llu, largest %llu", (unsigned long long)dlt(mid, after, S_COLEFAR), (unsigned long long)after.v[S_COLEMAXMILLI]);
+}
+
+// each precondition of a skip, taken away on a tick on which the policy would skip: the call must be evaluated, and counted as forced
+struct Precondition { const char* name; int forced; void (*mutate)(uint32_t job); uint64_t thread; };
+static void m_none(uint32_t) {}
+static void m_token_none(uint32_t job) { p8(job + 0x610, 0xFF); }
+static void m_cole_absent(uint32_t) { p32(LOD_COLE_PTR, 0); }
+static void m_cole_own(uint32_t job) { p32(LOD_COLE + 0x190, job); }
+static void m_owner_changed(uint32_t job) { p32(job + 0x618, lod_owner(8)); }
+static void m_skeleton_changed(uint32_t job) { p32(job + 0x614, 0x00C0FFEEu); }
+static void m_owner_unmapped(uint32_t job) { p32(job + 0x618, 0x00000F00u); }
+static void m_position_nan(uint32_t job) { pf(g32(job + 0x618) + 0xE0, __builtin_nanf("")); }
+static void m_position_inf(uint32_t job) { pf(g32(job + 0x618) + 0xE0, __builtin_inff()); }
+static void m_position_absurd(uint32_t job) { pf(g32(job + 0x618) + 0xE0, 1e20f); }
+static void m_cole_pointer_garbage(uint32_t) { p32(LOD_COLE_PTR, 0x00000100u); }
+static const Precondition kPreconditions[] = {
+    { "the token byte is 0xFF", ppsn_t::LF_TOKEN, m_token_none, 1 },
+    { "Cole is absent", ppsn_t::LF_NOCOLE, m_cole_absent, 1 },
+    { "the job is Cole's own", ppsn_t::LF_COLEOWN, m_cole_own, 1 },
+    { "the owner changed (the address was reused)", ppsn_t::LF_NEW, m_owner_changed, 1 },
+    { "the skeleton changed (the address was reused)", ppsn_t::LF_NEW, m_skeleton_changed, 1 },
+    { "the owner pointer is outside the mapped range", ppsn_t::LF_BAD, m_owner_unmapped, 1 },
+    { "the owner's position is NaN", ppsn_t::LF_BAD, m_position_nan, 1 },
+    { "the owner's position is infinite", ppsn_t::LF_BAD, m_position_inf, 1 },
+    { "the owner's position is absurd (1e20)", ppsn_t::LF_BAD, m_position_absurd, 1 },
+    { "Cole's pointer is garbage", ppsn_t::LF_BAD, m_cole_pointer_garbage, 1 },
+    { "the call is on another guest thread", ppsn_t::LF_THREAD, m_none, 2 },
+};
+
+static void lod_scenario_preconditions()
+{
+    {   // the control: nothing taken away, so the policy skips it (on) or would (shadow)
+        lod_world();
+        const uint32_t job = lod_job(LOD_FAR_JOB);
+        lod_drive_to_skip_tick(job);
+        lod_next_tick();
+        const LodStats before = lod_stats();
+        const Outcome o = lod_call(job);
+        const LodStats after = lod_stats();
+        const Outcome want = g_lod_expect == LM_ON ? SKIPPED : EVALUATED;
+        CHECK(o == want, "control: the far job is %s on a skip tick, wanted %s", outcome_name(o), outcome_name(want));
+        CHECK(dlt(before, after, S_WOULD) == 1, "control: %llu would-skip counted", (unsigned long long)dlt(before, after, S_WOULD));
+        for (int w = 0; w < ppsn_t::NLF; w++) CHECK(dlt(before, after, S_FORCED + w) == 0, "control: forced reason %d counted", w);
+    }
+    for (const Precondition& pc : kPreconditions) {
+        lod_world();
+        const uint32_t job = lod_job(LOD_FAR_JOB);
+        lod_drive_to_skip_tick(job);
+        lod_next_tick();
+        pc.mutate(job);
+        const LodStats before = lod_stats();
+        const Outcome o = lod_call(job, pc.thread);
+        const LodStats after = lod_stats();
+        CHECK(o == EVALUATED, "%s: the call is %s, it must be evaluated", pc.name, outcome_name(o));
+        CHECK(dlt(before, after, S_WOULD) == 0, "%s: counted as a skip", pc.name);
+        CHECK(dlt(before, after, S_FORCED + pc.forced) == 1, "%s: forced reason %d counted %llu times, once expected", pc.name, pc.forced, (unsigned long long)dlt(before, after, S_FORCED + pc.forced));
+    }
+}
+
+// two ticks later without a call of the job: the evaluation 4 ticks old is stale
+static void lod_scenario_stale()
+{
+    lod_world();
+    const uint32_t job = lod_job(LOD_FAR_JOB), keeper = lod_job(LOD_SPARE_JOB);
+    lod_next_tick(); lod_call(job);
+    const uint32_t evaluated_at = ppsn_t::g_lod_tick;
+    for (int guard = 0; guard < 16; guard++) {
+        const uint32_t next = ppsn_t::g_lod_tick + 1u;
+        if (next - evaluated_at > 4u && (next + ppsn_t::lod_hash(job)) % lod_far_period() != 0) break;
+        lod_next_tick(); lod_call(keeper);
+    }
+    lod_next_tick();
+    const LodStats before = lod_stats();
+    const Outcome o = lod_call(job);
+    const LodStats after = lod_stats();
+    CHECK(o == EVALUATED, "stale: the job last evaluated %u ticks ago is %s", ppsn_t::g_lod_tick - evaluated_at, outcome_name(o));
+    CHECK(dlt(before, after, S_FORCED + ppsn_t::LF_STALE) == 1 && dlt(before, after, S_WOULD) == 0, "stale: forced %llu times, would-skip %llu", (unsigned long long)dlt(before, after, S_FORCED + ppsn_t::LF_STALE), (unsigned long long)dlt(before, after, S_WOULD));
+}
+
+// three skips in a row, then its turn comes and the job is not called: the next call must be evaluated, never a 4th skip
+static void lod_scenario_streak()
+{
+    if (g_lod_debug_all) return;                                      // every 2nd tick: never 3 skips in a row
+    lod_world();
+    const uint32_t job = lod_job(LOD_FAR_JOB), keeper = lod_job(LOD_SPARE_JOB);
+    lod_next_tick(); lod_call(job);
+    int in_a_row = 0;
+    for (int guard = 0; guard < 16 && in_a_row < 3; guard++) {
+        lod_next_tick();
+        const LodStats b = lod_stats();
+        lod_call(job);
+        in_a_row = dlt(b, lod_stats(), S_WOULD) == 1 ? in_a_row + 1 : 0;
+    }
+    CHECK(in_a_row == 3, "streak: no 3 skips in a row within 16 ticks");
+    lod_next_tick(); lod_call(keeper);                                // the job's turn: it is not called
+    lod_next_tick();
+    const LodStats before = lod_stats();
+    const Outcome o = lod_call(job);
+    const LodStats after = lod_stats();
+    CHECK(o == EVALUATED, "streak: the call after 3 skips is %s", outcome_name(o));
+    CHECK(dlt(before, after, S_FORCED + ppsn_t::LF_STREAK) == 1 && dlt(before, after, S_WOULD) == 0, "streak: forced %llu times, would-skip %llu", (unsigned long long)dlt(before, after, S_FORCED + ppsn_t::LF_STREAK), (unsigned long long)dlt(before, after, S_WOULD));
+}
+
+// a frame stamp that never changes: calls on the same tick count against the skip limit, so the job is evaluated after at most 3 skips
+static void lod_scenario_frozen_tick()
+{
+    lod_world();
+    const uint32_t job = lod_job(LOD_FAR_JOB);
+    lod_drive_to_skip_tick(job);
+    lod_next_tick();                                                  // and from here on the stamp stays as it is
+    const LodStats before = lod_stats();
+    int skipped = 0, longest_run = 0, run = 0;
+    for (int n = 0; n < 12; n++) {
+        const Outcome o = lod_call(job);
+        CHECK(o != DIFFERENT, "frozen tick: call %d differs from the lifted function", n);
+        if (o == SKIPPED) { skipped++; if (++run > longest_run) longest_run = run; } else run = 0;
+    }
+    const LodStats after = lod_stats();
+    CHECK(longest_run <= 3, "frozen tick: %d skips in a row on one tick", longest_run);
+    CHECK(g_lod_expect != LM_ON || skipped == 3, "frozen tick: %d of 12 calls skipped, the first 3 expected", skipped);
+    CHECK(dlt(before, after, S_FORCED + ppsn_t::LF_STREAK) == 1, "frozen tick: the skip limit forced %llu evaluations, 1 expected", (unsigned long long)dlt(before, after, S_FORCED + ppsn_t::LF_STREAK));
+}
+
+// a second call on the same tick gets the first one's decision; a call with a count above 0 never reaches the decision
+static void lod_scenario_same_tick_and_count()
+{
+    lod_world();
+    const uint32_t job = lod_job(LOD_FAR_JOB);
+    lod_drive_to_skip_tick(job);
+    lod_next_tick();
+    LodStats before = lod_stats();
+    const Outcome first = lod_call(job), second = lod_call(job);
+    LodStats after = lod_stats();
+    CHECK(first == second, "same tick: %s, then %s", outcome_name(first), outcome_name(second));
+    CHECK(dlt(before, after, S_C0) == 2 && dlt(before, after, S_WOULD) == 1, "same tick: %llu calls, %llu would-skip counted", (unsigned long long)dlt(before, after, S_C0), (unsigned long long)dlt(before, after, S_WOULD));
+    lod_next_tick();
+    p8(job + 0x66C, 5);
+    before = lod_stats();
+    const Outcome o = lod_call(job);
+    after = lod_stats();
+    CHECK(o == EVALUATED && dlt(before, after, S_C0) == 0, "count above 0: %s, %llu decisions", outcome_name(o), (unsigned long long)dlt(before, after, S_C0));
+}
+
+// which thread is MAIN: the first that decides; func_000323C8 on another thread, or before the latch, is not MAIN's
+static void lod_scenario_threads()
+{
+    lod_world();
+    const uint32_t job = lod_job(LOD_FAR_JOB);
+    lod_next_tick();
+    LodStats before = lod_stats();
+    lod_323c8_runs(job, 7);
+    CHECK(dlt(before, lod_stats(), S_C8OTHER) == 1 && ppsn_t::g_lod_main_tid == 0, "threads: func_000323C8 before any decision latched thread %u (counted %llu)", ppsn_t::g_lod_main_tid, (unsigned long long)dlt(before, lod_stats(), S_C8OTHER));
+    lod_call(job, 3);
+    CHECK(ppsn_t::g_lod_main_tid == 4, "threads: the first decision was thread 3, the latch is %u", ppsn_t::g_lod_main_tid);
+    before = lod_stats();
+    lod_323c8_runs(job, 7);
+    CHECK(dlt(before, lod_stats(), S_C8OTHER) == 1, "threads: func_000323C8 on another thread counted %llu times", (unsigned long long)dlt(before, lod_stats(), S_C8OTHER));
+    lod_next_tick();
+    before = lod_stats();
+    const Outcome o = lod_call(job, 1);
+    CHECK(o == EVALUATED && dlt(before, lod_stats(), S_FORCED + ppsn_t::LF_THREAD) == 1, "threads: thread 1 after the latch to 3: %s, forced %llu", outcome_name(o), (unsigned long long)dlt(before, lod_stats(), S_FORCED + ppsn_t::LF_THREAD));
+}
+
+// the diagnostic: for a would-skip decision, did func_000323C8 run for that job on the same tick (outside the count-0 body), on the next
+// tick only, or only inside the body?  `order`: 0 before the decision, 1 after it, 2 both, 3 not at all, 4 the next tick only, 5 inside the
+// body (needs the body to run: shadow), 6 inside the body and after it
+struct DiagCase { const char* name; int order; uint64_t same, next, inside, outside_calls; };
+static void lod_scenario_diagnostic()
+{
+    const bool body_runs = g_lod_expect != LM_ON;                     // a skip does not run the body, so nothing can run inside it
+    const DiagCase cases[] = {
+        { "func_000323C8 ran before the decision", 0, 1, 0, 0, 1 },
+        { "func_000323C8 ran after the decision", 1, 1, 0, 0, 1 },
+        { "func_000323C8 ran before and after the decision", 2, 1, 0, 0, 2 },
+        { "func_000323C8 did not run on that tick", 3, 0, 0, 0, 0 },
+        { "func_000323C8 ran on the next tick only", 4, 0, 1, 0, 1 },
+        { "func_000323C8 ran inside the body only", 5, 0, 0, body_runs ? 1u : 0u, 0 },
+        { "func_000323C8 ran inside the body and after it", 6, 1, 0, body_runs ? 1u : 0u, 1 },
+    };
+    for (const DiagCase& dc : cases) {
+        lod_world();
+        const uint32_t job = lod_job(LOD_FAR_JOB);
+        lod_drive_to_skip_tick(job);
+        const LodStats before = lod_stats();
+        lod_next_tick();
+        if (dc.order == 0 || dc.order == 2) lod_323c8_runs(job);
+        lod_call(job, 1, dc.order == 5 || dc.order == 6 ? job : 0);
+        if (dc.order == 1 || dc.order == 2 || dc.order == 6) lod_323c8_runs(job);
+        if (dc.order == 4) { lod_next_tick(); lod_323c8_runs(job); }
+        const LodStats after = lod_stats();
+        CHECK(dlt(before, after, S_WOULD) == 1, "%s: %llu would-skip counted", dc.name, (unsigned long long)dlt(before, after, S_WOULD));
+        CHECK(dlt(before, after, S_WSSAME) == dc.same, "%s: same tick %llu, wanted %llu", dc.name, (unsigned long long)dlt(before, after, S_WSSAME), (unsigned long long)dc.same);
+        CHECK(dlt(before, after, S_WSNEXT) == dc.next, "%s: next tick %llu, wanted %llu", dc.name, (unsigned long long)dlt(before, after, S_WSNEXT), (unsigned long long)dc.next);
+        CHECK(dlt(before, after, S_WSIN) == dc.inside, "%s: inside the body %llu, wanted %llu", dc.name, (unsigned long long)dlt(before, after, S_WSIN), (unsigned long long)dc.inside);
+        CHECK(dlt(before, after, S_C8OUT) == dc.outside_calls, "%s: %llu calls outside the body counted, wanted %llu", dc.name, (unsigned long long)dlt(before, after, S_C8OUT), (unsigned long long)dc.outside_calls);
+    }
+    lod_world();                                                      // a job the table has not seen
+    lod_next_tick(); lod_call(lod_job(LOD_FAR_JOB));
+    const LodStats before = lod_stats();
+    lod_323c8_runs(lod_job(LOD_UNSEEN_JOB));
+    CHECK(dlt(before, lod_stats(), S_C8NOENT) == 1, "func_000323C8 on a job with no table entry: counted %llu times", (unsigned long long)dlt(before, lod_stats(), S_C8NOENT));
+}
+
+static int lod()
+{
+    const char* env = getenv("PS3_MAIN_SCAN_NATIVE");
+    const bool scan_native = env && env[0] == '1';
+    env = getenv("HZ_ANIM_LOD");
+    const long want = env && *env ? strtol(env, 0, 10) : 0;
+    env = getenv("HZ_ANIM_LOD_TIMEBASE_OK");
+    const bool timebase_ok = env && env[0] == '1';
+    env = getenv("HZ_ANIM_LOD_DEBUG_ALL");
+    g_lod_debug_all = env && env[0] == '1';
+    const bool refused = scan_native && want == 1 && !timebase_ok;
+    g_lod_expect = !scan_native ? LM_OFF : want == 2 ? LM_SHADOW : want == 1 ? (timebase_ok ? LM_ON : LM_SHADOW) : LM_OFF;
+    printf("  lod: HZ_ANIM_LOD=%ld, TIMEBASE_OK=%d, DEBUG_ALL=%d: expecting %s%s\n", want, (int)timebase_ok, (int)g_lod_debug_all,
+           g_lod_expect == LM_OFF ? "off" : g_lod_expect == LM_SHADOW ? "shadow (nothing is skipped)" : "on (skips happen)", refused ? " (mode 1 refused: no HZ_ANIM_LOD_TIMEBASE_OK)" : "");
+    const int expect_mode = g_lod_expect == LM_ON ? ppsn_t::LOD_ON : g_lod_expect == LM_SHADOW ? ppsn_t::LOD_SHADOW : ppsn_t::LOD_OFF;
+    CHECK((int)ppsn_t::g_lod_mode == expect_mode, "the mode is %u, expected %d", ppsn_t::g_lod_mode, expect_mode);
+    CHECK((int)ppsn_t::g_lod_refused == (refused ? 1 : 0), "refused flag %u, expected %d", ppsn_t::g_lod_refused, (int)refused);
+    CHECK((ppu_anim_lod_diag_t != 0) == (g_lod_expect != LM_OFF), "the func_000323C8 gate is %u with the LOD %s", (unsigned)ppu_anim_lod_diag_t, g_lod_expect == LM_OFF ? "off" : "on");
+    if (g_lod_expect != LM_OFF) {
+        CHECK(ppsn_t::g_lod_near_sq == 2000.0 * 2000.0 && ppsn_t::g_lod_far_sq == 5000.0 * 5000.0, "the default ranges are 20 m and 50 m: %.0f %.0f", ppsn_t::g_lod_near_sq, ppsn_t::g_lod_far_sq);
+        CHECK((ppsn_t::g_lod_debug_all != 0) == g_lod_debug_all, "debug-all is %u", ppsn_t::g_lod_debug_all);
+    }
+    lod_scenario_rates();
+    if (g_lod_expect != LM_OFF) {
+        lod_scenario_cole_own();
+        lod_scenario_preconditions();
+        lod_scenario_stale();
+        lod_scenario_streak();
+        lod_scenario_frozen_tick();
+        lod_scenario_same_tick_and_count();
+        lod_scenario_threads();
+        lod_scenario_diagnostic();
+    } else lod_scenario_cole_own();
+    const LodStats end = lod_stats();
+    if (g_lod_expect != LM_ON) CHECK(g_skips_seen == 0 && end.v[S_REAL] == 0, "%ld skips seen, %llu counted: only the mode 'on' skips", g_skips_seen, (unsigned long long)end.v[S_REAL]);
+    else {
+        CHECK(g_skips_seen > 0, "no call was skipped in the mode 'on'");
+        CHECK((uint64_t)g_skips_seen == end.v[S_REAL], "%ld skips seen, %llu counted", g_skips_seen, (unsigned long long)end.v[S_REAL]);
+    }
+    printf("  lod: %ld calls skipped; counters: count0 %llu, real skips %llu, would-skip %llu, same tick %llu, next %llu, inside %llu, 323C8 outside %llu inside %llu\n", g_skips_seen,
+           (unsigned long long)end.v[S_C0], (unsigned long long)end.v[S_REAL], (unsigned long long)end.v[S_WOULD], (unsigned long long)end.v[S_WSSAME],
+           (unsigned long long)end.v[S_WSNEXT], (unsigned long long)end.v[S_WSIN], (unsigned long long)end.v[S_C8OUT], (unsigned long long)end.v[S_C8IN]);
+    return g_fail != 0;
+}
+
 // ------------------------------------------------------------------------------------------------ host timing (x86-64: not Horizon)
 // A job that is still running (the case that repeats): func_0038ABF8 on its token, func_00032F24 on the job, func_00323D8C on the entity,
 // lifted code alone against the native hooks, min of 7 rounds of 300000 calls.
@@ -626,6 +1062,7 @@ int main(int argc, char** argv)
         ppu_scan_native_stats_t(s1);
         CHECK(s0[0] == s1[0] && s0[1] == s1[1] && s0[2] == s1[2] && s0[3] == s1[3], "a hook ran with PS3_MAIN_SCAN_NATIVE=0");
     } else if (mode == "unit") unit();
+    else if (mode == "lod") lod();
     else if (mode == "bench") bench();
     ppu_scan_native_report_t();
     printf("RESULT %s: %d checks passed, %d failed\n", g_fail ? "FAIL" : "PASS", g_pass, g_fail);

@@ -29,6 +29,12 @@
  *      (shufb with a cwd/cwx pattern) or in a branch/address on word 0), so the native leaves those alone.
  * Declines: a FPCR other than round-toward-zero + flush-to-zero (the lifted TU's operations assume it).
  *
+ * audio-fight 2026-11-27: the block's float chain stays in the floating-point registers (aud_float.h: every result's range test and exponent-0 -> +0 pass on the float, no
+ * round trip through a general register per step), the double-precision step (spu_fesd / spu_dfm / spu_frds on word 0, two MSR FPCR and a call each in the
+ * engine's SPU__DP_RN) is integer arithmetic for the common operand classes (aud_ops.h: aud_fesd1 / aud_dfm1 / aud_frds1; the rest goes to the engine's
+ * functions), the 40 constants are read where they are used (blocktool.py), and the per-call counters are plain load + store, not LL/SC loops (this module
+ * runs on the audio thread only; the counters are diagnostics). PS3_NATIVE_AUD_GAINDP=0 sends the double-precision step to the engine's functions again.
+ *
  * PS3_NATIVE_AUD / PS3_NATIVE_AUD_GAIN: 1 (default) on, 0 off, 2 a check run: the hook computes the result and keeps it, the lifted block
  * runs, and the exit hook (0x1329, only called when g_aud_gain_check is set) compares word 0 of r9, r19, r20, r23 with it. A stats line
  * every 10 s and a line at the first native run. PS3_SPU_NATIVE=0 turns every native off. */
@@ -57,6 +63,14 @@ static int s_mode = -1;
 static AudLog s_log;
 int g_aud_gain_check;                    /* 1 in the check run: the exit hook is only called then (patch_lifted.py guards the call) */
 #define ADD(f, n) __atomic_fetch_add(&(f), (n), __ATOMIC_RELAXED)
+/* a counter bumped on every call: a relaxed load + store (no LL/SC loop on the Cortex-A57); only the audio thread runs this module, and a lost increment would
+ * only move a diagnostic line */
+static inline unsigned long long bump(unsigned long long* p)
+{
+    const unsigned long long v = __atomic_load_n(p, __ATOMIC_RELAXED) + 1;
+    __atomic_store_n(p, v, __ATOMIC_RELAXED);
+    return v;
+}
 
 static const unsigned char s_out[4] = { 9, 19, 20, 23 };       /* the live-out registers (lanes.py B, minlive.py) */
 
@@ -80,9 +94,11 @@ static int gain_mode(void)
         m = aud_mode_from_env("GAIN");
         int unset = -1;
         __atomic_store_n(&g_aud_gain_check, m == 2, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_aud_dp_fast, aud_mode_from_env("GAINDP") != 0, __ATOMIC_RELAXED);      /* before s_mode is published */
         if (__atomic_compare_exchange_n(&s_mode, &unset, m, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-            fprintf(stderr, "[aud-gain] native channel gain curve (image %u at 0x%X, block sha %s): %s\n", GAIN_IMAGE, GAIN_ENTRY, AUD_GAIN_BLOCK_SHA,
-                    m == 2 ? "check run against the lifted block" : m ? "on" : "off");
+            fprintf(stderr, "[aud-gain] native channel gain curve (image %u at 0x%X, block sha %s): %s, double-precision step %s\n", GAIN_IMAGE, GAIN_ENTRY,
+                    AUD_GAIN_BLOCK_SHA, m == 2 ? "check run against the lifted block" : m ? "on" : "off",
+                    __atomic_load_n(&g_aud_dp_fast, __ATOMIC_RELAXED) ? "integer" : "the engine's");
     }
     return m;
 }
@@ -94,7 +110,7 @@ int aud_gain_hook(spu_context* ctx)
 {
     const int m = gain_mode();
     if (!m) return 0;
-    const unsigned long long call = __atomic_add_fetch(&s_st.calls, 1, __ATOMIC_RELAXED);
+    const unsigned long long call = bump(&s_st.calls);
     if (aud_stats_due(&s_log, call)) stats(call);
     if (!aud_fp_ok()) { ADD(s_st.declined[DECL_FPCR], 1); return 0; }
     uint32_t out[4];
@@ -105,7 +121,7 @@ int aud_gain_hook(spu_context* ctx)
         return 0;
     }
     for (int i = 0; i < 4; i++) ctx->gpr[s_out[i]] = splat(out[i]);
-    ADD(s_st.native, 1);
+    bump(&s_st.native);
     if (aud_first_run(&s_log)) fprintf(stderr, "[aud-gain] first native run: gain word %08X\n", out[0]);
     return 1;
 }

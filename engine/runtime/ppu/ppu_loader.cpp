@@ -2853,6 +2853,12 @@ extern "C" int ppu_hook_set(uint32_t addr, ppu_hook_fn fn)
     }
     return 0;
 }
+extern "C" ppu_hook_fn ppu_hook_get(uint32_t addr)
+{
+    for (int i = 0; i < s_ppu_hook_n; i++)
+        if (s_ppu_hooks[i].addr == addr) return __atomic_load_n(s_ppu_hooks[i].slot, __ATOMIC_ACQUIRE);
+    return NULL;
+}
 extern "C" int ppu_patch_lifted(int slot)
 {
     return slot >= 0 && slot < 256 && s_ppu_patch_lifted[slot];
@@ -2873,6 +2879,7 @@ extern "C" void ppu_hook_call(ppu_context* ctx, ppu_hook_body body)
 /* PS3_MAIN_SCAN_NATIVE (ppu-scan, 2026-11-20): native bodies for the main thread's job-status scan, through the hook
  * slots above (include/ps3emu/ppu_hooks.h): func_0038ABF8, 00032F24, 00323D8C, 0029A8EC. */
 #include "ppu_scan_native.h"
+#include "ppu_sweep_wait.h"   /* hz-0.146: the MAIN entity-sweep wait gate around hook_323d8c */
 
 /* Bridge the lifter-emitted function_table[] (declared in ppu_recomp.h) into the
  * address->function hash map. The host boot harness calls this once at startup. */
@@ -4758,6 +4765,7 @@ extern "C" uint64_t ppu_guest_call_ct(uint32_t code, uint32_t toc,
 extern "C" uint32_t lv2_prx_boot_liblv2(void);   /* runtime/syscalls/lv2_prx.c */
 
 extern "C" int spu_jobreplay_main(void);   /* runtime/spu/spu_jobrec.c */
+extern "C" void wws_runner_install(void);  /* libs/spurs/wws_runner.c: the native WWS job runner (PS3_WWS_NATIVE) */
 
 extern "C" int ppu_run(uint32_t entry_opd, uint32_t stack_top)
 {
@@ -4775,6 +4783,8 @@ extern "C" int ppu_run(uint32_t entry_opd, uint32_t stack_top)
     /* ...and the native bodies of the main thread's job-status scan, into the hook slots a lift with
      * switch/hooks-switch.txt left (ppu_scan_native.h; PS3_MAIN_SCAN_NATIVE=1 turns them on, default off). */
     ppu_scan_native_init();
+    ppu_sweep_wait_init();   /* hz-0.146: the MAIN entity-sweep wait gate (ppu_sweep_wait.h, PS3_MAIN_SWEEP_WAIT) */
+    wws_runner_install();    /* wws: PS3_WWS_NATIVE=1|2|<modules>, native job runner (libs/spurs/wws_runner.c; default off) */
     /* Line-buffer stdout: HLE logs mix printf (stdout) with probe fprintf
      * (stderr); with a redirected block-buffered stdout, printf lines sat in
      * the buffer for minutes and were LOST when the run was killed -- which

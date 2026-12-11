@@ -46,6 +46,8 @@
  * are below 2^120); a record with a larger or exponent-255 float takes the engine's float helpers (spu_fs_lean, spu_fm_lean,
  * spu_fa_lean), exact for every input. Both give the lifted code's bits.
  *
+ * The same file also holds the native of the module's effect-item loop (PS3_NATIVE_J201_K, section "the item" below, generated code in job201_k_item.inc).
+ *
  * PS3_NATIVE_J201: 1 (default) on, 0 off (the lifted code), 2 a check run: every call the native takes runs on a copy
  * of the local store, then the lifted function runs on the real one and the two stores are compared whole (but for the
  * dead stack under sp), with r0, r1 and r80..r127; the lifted result is what stays. PS3_SPU_NATIVE=0 turns every
@@ -350,7 +352,333 @@ static int j201_entry(spu_context* ctx)
     return 1;
 }
 
+/* ---------------------------------------------------------------------------------- the item (PS3_NATIVE_J201_K) */
+/* The module's effect-item loop. The job walks a list of 32-byte items (r90 points at the item, r102 of r110 done, loop control at 0x7830, body at 0x7840)
+ * and, for each active item, runs a pipeline of 34 lifted blocks joined by tail jumps: the item's time test and half-float decode, the derived rotation
+ * and scale (vector float code with a reciprocal estimate), the work-list pass 0x58C0 (the job's random number generator 0xAEB8 inside), the type switch
+ * (a jump table at LS 0x8C1C: six cases, 0x9130 the one the recordings use) and the common tail 0x7FC8 .. 0x8248 that stores the item's output records.
+ * It was 76% of the module's remaining lifted samples (console runs 104 + 105, 1.3% of the busy worker samples at the city spot, 2.6% in the fight).
+ *
+ * The native does ONE item per call: hooked at the head of block 0x7840 with the continuation 0x7830 (natives-switch.txt `0x7840:0x7830`): when it returns 1
+ * the lifted code goes on at 0x7830 exactly as it would after the item. The generated function (job201_k_item.inc, switch/natives/job201_tools/gen201.py) is
+ * the same statements in the same order as the lifted blocks, on local copies of the registers, with the helper functions the item calls pasted in at their
+ * call sites (no call bracket), constant shuffle controls turned into lane shuffles, and the sign of float zeros made right only where something can see it.
+ * ALL registers and every local-store write are left as the lifted code leaves them. What it declines, and how it stays exact: the comment of the .inc.
+ * In short: before it writes anything it declines a FPCR that is not round-toward-zero + flush-to-zero and registers that do not hold the values its
+ * folds assume; from its first write on it keeps an undo log of the stores that a decline can still follow (the call of 0xA418, which stays lifted, and the
+ * jump table's default), and a decline rolls them back: the lifted item then runs on the state it would have had.
+ *
+ * v2 (2026-11-27, fight-jobs): the entry checks are only the ones a fold needs (alignment of r1 r89 r90 r94 and the four insert-control registers r95 .. r98; the eleven
+ * other registers the recordings held constant -- the object's matrix rows and zeros -- are data and no longer declined for: on the console 19..29% of the items were
+ * declined for them); each entry check has a number and the stats line names the checks that failed; the generated function is flattened (J201_K_FLATTEN, below);
+ * PS3_NATIVE_J201_K=3: the native runs as in mode 1 and every 64th item is a check run with a timing (native, lifted, native again: the first real A57 times of this native).
+ * PS3_NATIVE_J201_K: 1 (default) on, 0 off, 2 a check run (the native runs on the real context, the registers and the store are put back, the lifted item runs
+ * for real up to 0x7830 -- the hook at 0x7830, registered in this mode only, stops it -- and all 128 registers and the whole store are compared; the lifted
+ * result stays). The mode is read when the hooks are registered (constructor, after env.txt); a registration that fails turns the item native off (logged).
+ * PS3_NATIVE_J201 keeps its meaning (the sort). PS3_SPU_NATIVE=0 turns every native off. */
+#ifndef J201_K_DEFAULT
+#define J201_K_DEFAULT 1
+#endif
+#define J201_ITEM 0x7840u                /* the loop body: the hook, with the continuation 0x7830 */
+#define J201_STOP 0x7830u                /* the loop control: a hook that stops the lifted item of a check run */
+enum { K_ID_201_item = 0 };
+static unsigned char k_spec_fail[256];                     /* the speculative float runs' failure counts (the lifted module's spu_spec_fail, kept apart) */
+enum { KD_BYPASS = 0, KD_FPCR, KD_PRE, KD_BAIL, KD_N };    /* declines: re-entered by a check run; FPCR not round-toward-zero + flush-to-zero; an entry assumption; a bail (rolled back) */
+typedef struct { unsigned long long calls, native, declined[KD_N], cmp, bad_reg, bad_ls, bad_ctx, bad_all, stores_logged, pre_by[16], t_n, t_nc, t_l, t_nw; } KStat;
+static _Thread_local KStat s_kst;
+#ifdef K_PRE_NOTE_HOOK                                     /* (the host test names the entry check that failed: its line in the .inc) */
+void k_pre_note(int line);
+#define K_PRE_FAIL(id) (s_kst.declined[KD_PRE]++, s_kst.pre_by[(id) & 15]++, k_pre_note(__LINE__))
+#else
+#define K_PRE_FAIL(id) (s_kst.declined[KD_PRE]++, s_kst.pre_by[(id) & 15]++)         /* (id: the number of the entry check that failed, named in k_pre_names_201 of the .inc) */
+#endif
+#define K_PRECONDITIONS(R) do { } while (0)
+#ifndef K_BAIL_NOTE
+#define K_BAIL_NOTE() (s_kst.declined[KD_BAIL]++)
+#endif
+/* the undo log: one per SPU thread, grown on demand (a loop of the item can store a data-dependent number of times). An entry is the raw 16 bytes
+ * of a quad of the local store and a pointer to it; the generated code needs `room` free entries from the entry on. */
+typedef struct { uint8_t* p; uint8_t b[16]; } k201_ul;
+static _Thread_local k201_ul* t_kul;
+static _Thread_local uint32_t t_kulcap;
+#ifndef J201_UNDO_MIN
+#define J201_UNDO_MIN 1024u                                /* (the host test makes it small and, with J201_TEST_NOGROW, lets growing fail: the out-of-memory path) */
+#endif
+static k201_ul* k_undo_buf(uint32_t* cap, uint32_t room)
+{
+    if (!t_kul || t_kulcap < room + 16) {
+        uint32_t n = t_kulcap ? t_kulcap : J201_UNDO_MIN;
+        while (n < room + 16) n *= 2;
+        k201_ul* nb = (k201_ul*)realloc(t_kul, (size_t)n * sizeof(k201_ul));
+        if (!nb) return 0;
+        t_kul = nb; t_kulcap = n;
+    }
+    *cap = t_kulcap;
+    return t_kul;
+}
+static k201_ul* k_undo_grow(k201_ul* ul, uint32_t* cap)         /* 0 when there is no memory: the old buffer is still valid, the generated code rolls the item back */
+{
+    const uint32_t n = *cap * 2;
+#ifdef J201_TEST_NOGROW
+    (void)ul; (void)n;
+    return 0;
+#endif
+    k201_ul* nb = (k201_ul*)realloc(ul, (size_t)n * sizeof(k201_ul));
+    if (!nb) return 0;
+    t_kul = nb; t_kulcap = n; *cap = n;
+    return nb;
+}
+#define K_UNDO_BUF(capp, room) k_undo_buf((capp), (room))
+#define K_UNDO_GROW(ul, capp) k_undo_grow((ul), (capp))
+static int s_kmode = -1;                                   /* PS3_NATIVE_J201_K, as the registration saw it (first call: published) */
+static int s_kreg_mode;                                    /* 0 off (or a registration failed), 1 on, 2 check run */
+static _Thread_local unsigned long long s_knext_ns;
+static _Thread_local int t_kbypass;                        /* the lifted item re-entered by a check run */
+static _Thread_local int t_kstop;                          /* a check run's lifted item is running: the hook at 0x7830 stops it */
+static _Thread_local int t_kstopped;                       /* ... and has done so */
+static _Thread_local u128* t_kgin;                         /* the check run's copies of the registers (entry state; native's end state) and of the store (both) */
+static _Thread_local u128* t_kgnat;
+static _Thread_local uint8_t* t_kls;
+static _Thread_local uint8_t* t_klsn;
+static _Thread_local u128* t_kgl;                          /* the timing run (mode 3): the lifted result, kept while the native runs a second time */
+static _Thread_local uint8_t* t_kll;
+static inline int k_fpcr_ok(void)
+{
+#if SPU_A64_FPCR
+    return (spu__fpcr_get() & SPU_FPCR_RZFZ) == SPU_FPCR_RZFZ;     /* what the lifted float code and the generated native both assume */
+#else
+    return 1;                                                      /* (the host test sets MXCSR round-toward-zero + flush-to-zero itself) */
+#endif
+}
+/* The generated function is flattened: every call of a static inline helper of the engine (spu_shufb with an unknown control: 230 sites; spu_fi, spu_frest,
+ * spu_frsqest, spu_chd: 120 more) is inlined. Left to its own cost model the Switch compiler keeps them out of line in a function this big (clang -O2, a64: 810 calls
+ * in the 31,352 instructions), and each call then moves its three u128 arguments through six general registers, runs a 28..60 instruction body and makes the compiler
+ * save the live vector registers around it: about 47 such calls an item (counted over the 866 captured items taken: 37 shufb, 4.1 fi, 2.0 frest, 2.0 frsqest, 2.1 chd),
+ * and in the console profiles of the fights (run 119, 122, 123) the out-of-line helper bodies alone are 14..19% of the samples of this function (callers of spu_shufb,
+ * spu_fi, spu_frest, spu_frsqest, spu_chd). No statement changes: inlining is exact. J201_K_FLATTEN=0 (a build flag) gives the old form for an A/B comparison. */
+#ifndef J201_K_FLATTEN
+#define J201_K_FLATTEN 1
+#endif
+#ifndef J201_K_SAMPLE
+#define J201_K_SAMPLE 64                 /* mode 3: every 64th item is a check run with timing (the host test builds with 1) */
+#endif
+#if J201_K_FLATTEN
+#define K_ITEM_ATTR __attribute__((noinline, flatten))
+#else
+#define K_ITEM_ATTR __attribute__((noinline))
+#endif
+#include "job201_k_item.inc"
+
+#ifndef J201_LIFTED_ITEM
+extern void jobmod_14e77a6441c8_e6ce0_spu_func_00007840(spu_context* ctx);
+#define J201_LIFTED_ITEM(ctx) jobmod_14e77a6441c8_e6ce0_spu_func_00007840(ctx)
+#endif
+
+static unsigned long long s_gcmp, s_gbad;                  /* the check run's totals over all threads, printed at exit */
+static unsigned long long g_kcalls, g_knative, g_kfpcr;    /* all threads: calls, calls the native took, declines for the FPCR */
+/* the timing run (PS3_NATIVE_J201_K=3): the clock of the check run's measurements. aarch64: the architectural counter cntpct_el0 (readable at EL0; 19.2 MHz on the Switch), after an isb;
+ * the host test: CLOCK_MONOTONIC in ns */
+static inline unsigned long long k_ticks(void)
+{
+#if defined(__aarch64__)
+    unsigned long long v;
+    __asm__ __volatile__("isb\n\tmrs %0, cntpct_el0" : "=r"(v) : : "memory");
+    return v;
+#else
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
+#endif
+}
+static inline double k_tick_us(void)
+{
+#if defined(__aarch64__)
+    unsigned long long f;
+    __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(f));
+    return 1e6 / (double)(f ? f : 19200000ull);
+#else
+    return 1e-3;
+#endif
+}
+static void kstats(void)
+{
+    const KStat* t = &s_kst;
+    fprintf(stderr, "[j201k] (this SPU thread) item 0x7840: calls %llu, native %llu, declined %llu (bypass %llu, fpcr %llu, entry assumptions %llu, bail + rollback %llu)",
+            t->calls, t->native, t->declined[KD_BYPASS] + t->declined[KD_FPCR] + t->declined[KD_PRE] + t->declined[KD_BAIL], t->declined[KD_BYPASS], t->declined[KD_FPCR],
+            t->declined[KD_PRE], t->declined[KD_BAIL]);
+    if (s_kmode >= 2) fprintf(stderr, ", compared %llu, differ %llu (registers %llu, local store %llu, call state %llu)", t->cmp, t->bad_all, t->bad_reg, t->bad_ls, t->bad_ctx);
+    if (t->t_n) {                                           /* the timing run: the same item, three runs in a row on the same inputs (see j201k_check) */
+        const double us = k_tick_us(), n = (double)t->t_n;
+        fprintf(stderr, " [timing of %llu items: native first run %.2f us, lifted %.2f us, native second run %.2f us per item; lifted / native second run = %.2f]",
+                t->t_n, (double)t->t_nc * us / n, (double)t->t_l * us / n, (double)t->t_nw * us / n, t->t_nw ? (double)t->t_l / (double)t->t_nw : 0.0);
+    }
+    if (t->declined[KD_PRE]) {                              /* which entry checks failed (the names are the generator's, in the .inc) */
+        fprintf(stderr, " [entry checks that failed:");
+        for (unsigned i = 0; i < K_PRE_N_201 && i < 16; i++)
+            if (t->pre_by[i]) fprintf(stderr, " %s %llu;", k_pre_names_201[i], t->pre_by[i]);
+        fprintf(stderr, "]");
+    }
+    fputc('\n', stderr);
+}
+static inline void ktick(unsigned long long n)
+{
+    if (n & 0xFFF) return;                                 /* the clock is read every 4096th call */
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    const unsigned long long now = (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
+    if (!s_knext_ns) { s_knext_ns = now + 10000000000ull; return; }
+    if (now >= s_knext_ns) { s_knext_ns = now + 10000000000ull; if (s_kst.calls) kstats(); }
+}
+
+/* the check run: the native on the real context; when it took the item, its end state (the registers and the store: all it writes) is kept, the registers and
+ * the store are put back, the lifted item runs for real (up to the hook at 0x7830) and its result stays; all 128 registers, the store and the call state are
+ * compared. Nothing else of the context is copied or restored (another thread may have written the stop request, the mailboxes, signals, events or the
+ * reservation meanwhile). */
+static int j201k_check(spu_context* ctx)
+{
+    KStat* st = &s_kst;
+    if (!t_kgin) {
+        t_kgin = (u128*)malloc(sizeof(u128) * 128); t_kgnat = (u128*)malloc(sizeof(u128) * 128);
+        t_kls = (uint8_t*)malloc(SPU_LS_SIZE); t_klsn = (uint8_t*)malloc(SPU_LS_SIZE);
+        if (!t_kgin || !t_kgnat || !t_kls || !t_klsn) { free(t_kgin); free(t_kgnat); free(t_kls); free(t_klsn); t_kgin = t_kgnat = 0; t_kls = t_klsn = 0; return 0; }
+    }
+    /* the timing run (mode 3: every 64th item goes through this check run, the others run natively as in mode 1): the item is also timed -- the native, the lifted
+     * item, and the native a second time, each on the same inputs, in this order, so that the lifted item and the second native run both find the item's data in
+     * the caches. The second native run is made after the comparison, on the input state, and the lifted result is put back after it (the extra copies of the store
+     * are outside the timed stretches) */
+    const int timed = s_kmode == 3;
+    if (timed && !t_kgl) {
+        t_kgl = (u128*)malloc(sizeof(u128) * 128); t_kll = (uint8_t*)malloc(SPU_LS_SIZE);
+        if (!t_kgl || !t_kll) { free(t_kgl); free(t_kll); t_kgl = 0; t_kll = 0; }
+    }
+    const int tm = timed && t_kgl;
+    unsigned long long ta0 = 0, ta1 = 0, tb0 = 0, tb1 = 0;
+    uint8_t* const ls = ctx->ls;
+    memcpy(t_kgin, ctx->gpr, sizeof(u128) * 128);
+    memcpy(t_kls, ls, SPU_LS_SIZE);
+    const __typeof__(ctx->host_depth) hd0 = ctx->host_depth;
+    const __typeof__(ctx->image_id) img0 = ctx->image_id;
+    const __typeof__(ctx->int_enable) ie0 = ctx->int_enable;
+    void (*const tf0)(spu_context*) = g_spu_trampoline_fn;
+    if (tm) ta0 = k_ticks();
+    const int took = k201_item(ctx);                       /* the native, on the real context */
+    if (tm) ta1 = k_ticks();
+    if (!took) return 0;                                   /* declined: nothing changed (the store rolled back), the lifted item runs as it is */
+    memcpy(t_kgnat, ctx->gpr, sizeof(u128) * 128);
+    memcpy(t_klsn, ls, SPU_LS_SIZE);
+    memcpy(ctx->gpr, t_kgin, sizeof(u128) * 128);          /* the registers and the store back, then the lifted item for real */
+    memcpy(ls, t_kls, SPU_LS_SIZE);
+    t_kbypass = 1; t_kstop = 1; t_kstopped = 0;
+    ctx->host_depth++;
+    if (tm) tb0 = k_ticks();
+    J201_LIFTED_ITEM(ctx);
+    /* The lifted item may come back before its end: a jump whose tail call the engine does not make (a pending interrupt, PS3_SPU_DIRECT=0, the replay's
+     * step diagnostics) leaves the target in the trampoline, and the type switch's `bi $r2` returns with pc at the case. The drain loop would dispatch it;
+     * this loop does the same until the hook at 0x7830 has stopped it (or pc is 0x7830: the stop is then pending in the trampoline, and is dropped). */
+    for (int guard = 0; guard < 64 && !t_kstopped && ctx->pc != J201_STOP; guard++) {
+        void (*fn)(spu_context*) = g_spu_trampoline_fn;
+        g_spu_trampoline_fn = 0;
+        if (!fn) fn = spu_lookup(ctx->pc, J201_IMAGE);
+        if (!fn) break;
+        fn(ctx);
+    }
+    if (tm) tb1 = k_ticks();
+    g_spu_trampoline_fn = tf0;
+    ctx->host_depth--;
+    t_kstop = 0; t_kbypass = 0;
+    const int ended = t_kstopped || ctx->pc == J201_STOP;  /* (the lifted item did not end at 0x7830: reported as a call-state difference) */
+    int reg = -1;
+    for (int k = 0; k < 128 && reg < 0; k++)
+        if (memcmp(&ctx->gpr[k], &t_kgnat[k], 16)) reg = k;           /* every register: the native leaves all 128 as the lifted code does */
+    uint32_t first = 0, bytes = 0;
+    for (uint32_t i = 0; i < SPU_LS_SIZE; i += 16) {
+        if (!memcmp(ctx->ls + i, t_klsn + i, 16)) continue;
+        for (uint32_t k = i; k < i + 16; k++) if (ctx->ls[k] != t_klsn[k]) { if (!bytes) first = k; bytes++; }
+    }
+    const int cdiff = !ended || ctx->host_depth != hd0 || ctx->image_id != img0 || ctx->int_enable != ie0;
+    st->cmp++;
+    __atomic_fetch_add(&s_gcmp, 1, __ATOMIC_RELAXED);
+    if (reg >= 0) st->bad_reg++;
+    if (bytes) st->bad_ls++;
+    if (cdiff) st->bad_ctx++;
+    if (reg >= 0 || bytes || cdiff) {
+        __atomic_fetch_add(&s_gbad, 1, __ATOMIC_RELAXED);
+        const unsigned long long nb = ++st->bad_all;
+        if (nb <= 12)
+            fprintf(stderr, "[j201k] check DIFFER (item) #%llu: register r%d; %u local-store bytes differ (first at 0x%05X: lifted %02X native %02X); call state %s\n",
+                    nb, reg, bytes, first, bytes ? ctx->ls[first] : 0, bytes ? t_klsn[first] : 0, cdiff ? "differs" : "same");
+    }
+    if (tm) {
+        memcpy(t_kgl, ctx->gpr, sizeof(u128) * 128);       /* the lifted result: put back after the second native run */
+        memcpy(t_kll, ls, SPU_LS_SIZE);
+        memcpy(ctx->gpr, t_kgin, sizeof(u128) * 128);
+        memcpy(ls, t_kls, SPU_LS_SIZE);
+        const unsigned long long tc0 = k_ticks();
+        (void)k201_item(ctx);
+        const unsigned long long tc1 = k_ticks();
+        memcpy(ctx->gpr, t_kgl, sizeof(u128) * 128);
+        memcpy(ls, t_kll, SPU_LS_SIZE);
+        st->t_n++; st->t_nc += ta1 - ta0; st->t_l += tb1 - tb0; st->t_nw += tc1 - tc0;
+    }
+    return 1;
+}
+
+static int j201k_entry(spu_context* ctx)
+{
+    if (t_kbypass) { s_kst.declined[KD_BYPASS]++; return 0; }
+    if (__builtin_expect(__atomic_load_n(&s_kmode, __ATOMIC_ACQUIRE) < 0, 0)) {
+        const int m = s_kreg_mode;                         /* (the mode the registration saw: 0 when a registration failed) */
+        int unset = -1;
+        if (__atomic_compare_exchange_n(&s_kmode, &unset, m, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            fprintf(stderr, "[j201k] native effect item (image %d, 0x%X -> 0x%X): %s\n", J201_IMAGE, J201_ITEM, J201_STOP,
+                    m == 3 ? "on, and every 64th item a check run against the lifted code with timing" : m == 2 ? "check run against the lifted code" : m ? "on" : "off");
+    }
+    if (!s_kmode) return 0;
+    const unsigned long long n = ++s_kst.calls;
+    ktick(n);
+    __atomic_fetch_add(&g_kcalls, 1, __ATOMIC_RELAXED);
+    if (!k_fpcr_ok()) { s_kst.declined[KD_FPCR]++; __atomic_fetch_add(&g_kfpcr, 1, __ATOMIC_RELAXED); return 0; }
+    if (s_kmode == 2 || (s_kmode == 3 && (n % J201_K_SAMPLE) == 0)) {
+        const int r = j201k_check(ctx);
+        if (r) { s_kst.native++; __atomic_fetch_add(&g_knative, 1, __ATOMIC_RELAXED); }
+        return r;
+    }
+    const int r = k201_item(ctx);
+    if (r) { s_kst.native++; __atomic_fetch_add(&g_knative, 1, __ATOMIC_RELAXED); }
+    return r;
+}
+
+/* the hook at 0x7830: armed only while a check run's lifted item runs (it ends it there, as a return); otherwise it declines at once */
+static int j201k_stop(spu_context* ctx)
+{
+    (void)ctx;
+    if (t_kstop) t_kstopped = 1;
+    return t_kstop;
+}
+
+__attribute__((destructor)) static void j201k_exit(void)
+{
+    if (s_kmode >= 2)
+        fprintf(stderr, "[j201k] check run totals (all SPU threads): %llu items compared against the lifted code, %llu differ\n", s_gcmp, s_gbad);
+    if (s_kmode >= 0 && (s_kmode >= 2 || getenv("PS3_JOBREPLAY") || getenv("PS3_NATIVE_J201_K_STATS")) && g_kcalls)
+        fprintf(stderr, "[j201k] totals (all threads) effect item 0x7840: calls %llu, native %llu, declined %llu (fpcr %llu, entry assumptions, bails or the re-entry of a check run %llu)\n",
+                g_kcalls, g_knative, g_kcalls - g_knative, g_kfpcr, g_kcalls - g_knative - g_kfpcr);
+}
+
+/* The hooks are registered from this constructor, after hz_entry.c has applied env.txt (its constructor 102 runs first), so PS3_NATIVE_J201_K is known here:
+ *   - the item hook 0x7840 only when the mode is not 0, the stop hook 0x7830 ONLY in mode 2 (the table of natives has 64 slots, SPU_NATIVE_MAX);
+ *   - the stop hook goes first: a check run needs it, and without it the lifted item would run on past 0x7830 to the end of the job. Every registration is
+ *     checked; when one of mine fails the item native is off altogether (neither hook does anything: the item hook is not registered, a registered stop hook
+ *     declines) and one line says so. The sort's registration is checked too (the engine has said "REGISTRATION DROPPED" already). */
 __attribute__((constructor)) static void j201_register(void)
 {
-    spu_native_register(J201_IMAGE, J201_SORT, j201_entry);
+    if (spu_native_register(J201_IMAGE, J201_SORT, j201_entry))
+        fprintf(stderr, "[j201] the sort native could not be registered (native table full?): it is off\n");
+    const char* e = getenv("PS3_NATIVE_J201_K");
+    int m = e && e[0] ? (e[0] == '3' ? 3 : e[0] == '2' ? 2 : e[0] != '0') : J201_K_DEFAULT;
+    if (m >= 2 && spu_native_register(J201_IMAGE, J201_STOP, j201k_stop)) m = -1;
+    if (m > 0 && spu_native_register(J201_IMAGE, J201_ITEM, j201k_entry)) m = -1;
+    if (m < 0) {
+        fprintf(stderr, "[j201k] a hook of the effect item native could not be registered (native table full?): the effect item native is OFF\n");
+        m = 0;
+    }
+    s_kreg_mode = m;
 }

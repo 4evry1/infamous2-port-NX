@@ -148,6 +148,20 @@ uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size)
 static int s_env_noportroute = -1, s_env_q23stack = -1;
 static int ev_env_once(int* slot, const char* name) { if (*slot < 0) *slot = getenv(name) ? 1 : 0; return *slot; }
 
+/* PS3_EVT_RECV_TRACE, read once: sys_event_queue_receive asks on every receive. Out of line, and returning what getenv returns, so
+ * that the call site keeps the statement shape it had with getenv (a call whose result is tested): the function's PGO profile record
+ * is a hash of that control flow, and a changed shape (ev_env_once inlined there) silently drops the record. */
+static __attribute__((noinline)) const char* ev_recvtrace_env(void)
+{
+    static const char* s_value;
+    static int s_value_read;
+    if (!__atomic_load_n(&s_value_read, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&s_value, getenv("PS3_EVT_RECV_TRACE"), __ATOMIC_RELAXED);
+        __atomic_store_n(&s_value_read, 1, __ATOMIC_RELEASE);
+    }
+    return __atomic_load_n(&s_value, __ATOMIC_RELAXED);
+}
+
 int64_t sys_event_queue_create(ppu_context* ctx)
 {
     uint32_t id_out_addr = LV2_ARG_PTR(ctx, 0);
@@ -584,7 +598,7 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
     ctx->gpr[5] = evt.data1;
     ctx->gpr[6] = evt.data2;
     ctx->gpr[7] = evt.data3;
-    { static int _r=0; if (getenv("PS3_EVT_RECV_TRACE") && PS3_LOG_FIRST(_r, 60)) fprintf(stderr,
+    { static int _r=0; if (ev_recvtrace_env() && PS3_LOG_FIRST(_r, 60)) fprintf(stderr,
         "[RECV] q=%u source=0x%llX data1=0x%llX data2=0x%llX\n", queue_id,
         (unsigned long long)evt.source, (unsigned long long)evt.data1,
         (unsigned long long)evt.data2); }
@@ -760,8 +774,12 @@ static int event_queue_push(sys_event_queue_info* q, const sys_event_t* evt)
     WakeConditionVariable(&q->not_empty);
     LeaveCriticalSection(&q->lock);
 #else
-    pthread_cond_signal(&q->not_empty);
+    /* hz-0.159: unlock first, then signal. On Horizon a waiter woken while the lock is still held is moved onto the
+     * mutex, and the unlock then takes the svcArbitrateUnlock hand-off (console runs 122/123: 1.0 ms at the spot to
+     * 2.2 ms in fights of the audio SPU thread's frame, one per posted job completion; audio-rest/RESULT.md).
+     * Waiters test q->count under q->lock, so no wake is lost; q is a static table slot, never freed. */
     pthread_mutex_unlock(&q->lock);
+    pthread_cond_signal(&q->not_empty);
 #endif
 
     return 0;
@@ -1467,8 +1485,8 @@ int64_t sys_event_flag_set(ppu_context* ctx)
 #else
     pthread_mutex_lock(&f->lock);
     f->pattern |= bitpat;
-    pthread_cond_broadcast(&f->cv);
     pthread_mutex_unlock(&f->lock);
+    pthread_cond_broadcast(&f->cv);   /* hz-0.159: after the unlock, as in event_queue_push */
 #endif
 
     return CELL_OK;

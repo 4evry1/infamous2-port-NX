@@ -21,6 +21,7 @@ ROWS = [
     ("jobmod_867e48f161e0_e10e8", "switch/natives/job209_native.c", "J209_IMAGE"),
     ("jobmod_87926738de5c_e4640", "switch/natives/job211_native.c", "J211_IMAGE"),
     ("jobmod_ab654d30fd90_efe70", "switch/natives/job218_native.c", "J218_IMAGE"),
+    ("jobmod_ab654d30fd90_efe70", "switch/natives/job218_clip_native.c", "J218CLIP_IMAGE"),
     ("jobmod_14e77a6441c8_e6ce0", "switch/natives/job201_native.c", "J201_IMAGE"),
     ("jobmod_a8878f357356_e58a0", "switch/natives/job217_native.c", "J217_IMAGE"),
     ("jobmod_8fd02a060da4_ef430", "switch/natives/job213_220_native.c", "J213_IMAGE"),

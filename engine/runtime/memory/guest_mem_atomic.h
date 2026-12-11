@@ -203,6 +203,55 @@ static inline void gm_copy_to_desc(uint8_t* g, const void* src, size_t n)
     for (; i > 0; i--) __atomic_store_n(g + i - 1, s[i - 1], __ATOMIC_RELEASE);
 }
 
+/* gm_copy_to_desc, 64 bytes of source a step (selected by PS3_SPU_DESC_FAST in spu_dma.h; PS3_SPU_DESC_FAST=0 = gm_copy_to_desc above).
+ *
+ * The STORES are those of gm_copy_to_desc: the same addresses, sizes and values (a release byte store down to the first doubleword
+ * boundary, a release doubleword store each from there, a release byte store for the rest), in the same order, highest address
+ * first, every one a store-release. Nothing a reader of the destination can observe changes. What changes is when the SOURCE is read,
+ * and one hint:
+ *   - the eight doublewords of a step are read first and stored after. In the one-doubleword loop every store-release sits between
+ *     two source loads; console run 105 (Cortex-A57) has the samples of that loop on the loads that follow a STLR (291 of 13,103 busy
+ *     worker samples), so those loads wait for the store before them. Loads written before the first store of a step stay before it:
+ *     a store-release orders EARLIER accesses before itself, so the compiler may not sink them. The source is the SPU's local store,
+ *     written by the SPU's own thread only, so reading it up to 56 bytes earlier changes no stored value.
+ *   - pf > 0 and at least pf + 1 steps to go: the destination line `pf` steps below the one being stored is prefetched for writing
+ *     (PRFM PSTL1KEEP), the first pf steps up front, so the read-for-ownership of the next lines overlaps the stores of this one. A
+ *     prefetch moves no data, orders against nothing and cannot fault; none is made outside [g, g + n).
+ * Source and destination must not overlap (a PUT's source is a local store, its destination guest memory outside it). */
+static inline __attribute__((always_inline)) void gm_desc_step64(uint8_t* g, const uint8_t* s, size_t i)
+{
+    uint64_t v0, v1, v2, v3, v4, v5, v6, v7;
+    memcpy(&v0, s + i - 8, 8);  memcpy(&v1, s + i - 16, 8); memcpy(&v2, s + i - 24, 8); memcpy(&v3, s + i - 32, 8);
+    memcpy(&v4, s + i - 40, 8); memcpy(&v5, s + i - 48, 8); memcpy(&v6, s + i - 56, 8); memcpy(&v7, s + i - 64, 8);
+    __atomic_store_n((uint64_t*)(void*)(g + i - 8), v0, __ATOMIC_RELEASE);
+    __atomic_store_n((uint64_t*)(void*)(g + i - 16), v1, __ATOMIC_RELEASE);
+    __atomic_store_n((uint64_t*)(void*)(g + i - 24), v2, __ATOMIC_RELEASE);
+    __atomic_store_n((uint64_t*)(void*)(g + i - 32), v3, __ATOMIC_RELEASE);
+    __atomic_store_n((uint64_t*)(void*)(g + i - 40), v4, __ATOMIC_RELEASE);
+    __atomic_store_n((uint64_t*)(void*)(g + i - 48), v5, __ATOMIC_RELEASE);
+    __atomic_store_n((uint64_t*)(void*)(g + i - 56), v6, __ATOMIC_RELEASE);
+    __atomic_store_n((uint64_t*)(void*)(g + i - 64), v7, __ATOMIC_RELEASE);
+}
+static __attribute__((noinline, unused)) void gm_copy_to_desc_wide(uint8_t* g, const void* src, size_t n, unsigned pf)
+{
+    const uint8_t* s = (const uint8_t*)src;
+    size_t i = n;
+    for (; i > 0 && (((uintptr_t)(g + i)) & 7u); i--) __atomic_store_n(g + i - 1, s[i - 1], __ATOMIC_RELEASE);
+    if (pf && i >= 64u * (pf + 1u)) {
+        for (unsigned k = 0; k < pf; k++) __builtin_prefetch(g + i - 8 - 64u * k, 1, 3);
+        for (; i >= 64u * (pf + 1u); i -= 64) {
+            __builtin_prefetch(g + i - 8 - 64u * pf, 1, 3);
+            gm_desc_step64(g, s, i);
+        }
+    }
+    for (; i >= 64; i -= 64) gm_desc_step64(g, s, i);
+    for (; i >= 8; i -= 8) {
+        uint64_t v; memcpy(&v, s + i - 8, 8);
+        __atomic_store_n((uint64_t*)(void*)(g + i - 8), v, __ATOMIC_RELEASE);
+    }
+    for (; i > 0; i--) __atomic_store_n(g + i - 1, s[i - 1], __ATOMIC_RELEASE);
+}
+
 /* A guest store of n bytes from a host buffer: one atomic access for the
  * natural sizes, a word-wise copy otherwise. */
 static inline void gm_store_bytes(uint8_t* g, const void* src, size_t n)

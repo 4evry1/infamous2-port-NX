@@ -474,6 +474,21 @@ int64_t sys_fs_read(ppu_context* ctx)
     if (size) vm_commit(buf_addr, (uint32_t)size);
     size_t nread = fread(buf, 1, (size_t)size, f->fp);
 
+    /* (fs-short-read, hz-0.188, 2026-12-09) Log a short read that carries the stream's error flag (an I/O
+     * error, not end of file), at most 32 lines, and flush stderr at once: runs 150 and 180 froze right after
+     * archive read errors. The flag is then cleared, so that it never marks a later read (fseeko clears only
+     * end of file). The cellFs path (ppu_fs.cpp fs_short_read) also retries; this one only reports. */
+    if (nread < (size_t)size && ferror(f->fp)) {
+        const int err = errno;
+        static _Atomic int s_logged;
+        if (s_logged++ < 32) {
+            fprintf(stderr, "[fs-short] sys_fs_read fd=%d '%s' off=%ld want=%llu got=%zu errno=%d eof=%d (I/O error)\n",
+                    fd, f->path, pos_before, (unsigned long long)size, nread, err, feof(f->fp) != 0);
+            fflush(stderr);
+        }
+        clearerr(f->fp);
+    }
+
     /* PS3_FSTRACE=<n>: every nth read, the fd and the file offset it came from.
      *
      * The PS1 title under test streams its intro movie off the disc image and

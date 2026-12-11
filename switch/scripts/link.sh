@@ -5,7 +5,7 @@
 set -u
 R="$(cd "$(dirname "$0")/../.." && pwd)"
 S="$R/switch"
-B="${HZ_PGO_BUILD:-${HZ_PROFILE_USE_BUILD:-$R/work/build-switch}}"
+B="${HZ_PGO2_BUILD:-${HZ_PGO_BUILD:-${HZ_PROFILE_USE_BUILD:-$R/work/build-switch}}}"
 DKP=/opt/devkitpro
 CC=$DKP/devkitA64/bin/aarch64-none-elf-gcc
 O="$B/horizon"
@@ -16,6 +16,8 @@ objs=""
 pgo_flags=""
 if [ -n "${HZ_PGO_BUILD:-}" ]; then pgo_flags="-DHZ_RENDERER_PGO"; fi
 if [ -n "${HZ_PROFILE_USE_BUILD:-}" ]; then pgo_flags="-DHZ_RENDERER_PROFILE_USE"; fi
+# fp3e pgo2: the training launcher is the shipping (renderer profile-use) launcher plus the pgo2 checkpoint writer
+if [ -n "${HZ_PGO2_BUILD:-}" ]; then pgo_flags="-DHZ_RENDERER_PROFILE_USE -DHZ_PGO2"; fi
 lsfg_flags=""
 if [ -n "${SWITCH_LSFG_SDK:-}" ]; then lsfg_flags="-DHZ_HAS_LSFG=1"; fi
 
@@ -45,7 +47,10 @@ if [ ! -f "$VK" ] || [ $DKP/portlibs/switch/lib/libvulkan.a -nt "$VK" ]; then
 fi
 python3 -I "$S/scripts/switch_link.py" "$B" $objs "$@" "$VK" -lexpat -lzstd -lz \
     -Wl,--wrap=main -Wl,--wrap=threadCreate -Wl,--wrap=pthread_attr_setstacksize -Wl,--wrap=getenv \
-    -Wl,--wrap=pthread_mutex_lock -Wl,--wrap=pthread_create -Wl,--wrap=pthread_detach -Wl,--wrap=pthread_exit -Wl,--wrap=open -Wl,--wrap=stat -Wl,--wrap=rename -Wl,--wrap=nwindowQueueBuffer \
+    -Wl,--wrap=pthread_mutex_lock -Wl,--wrap=mutexLock -Wl,--wrap=rmutexLock -Wl,--wrap=hz_cpu_log_10s -Wl,--wrap=pthread_create -Wl,--wrap=pthread_detach -Wl,--wrap=pthread_exit -Wl,--wrap=open -Wl,--wrap=stat -Wl,--wrap=rename -Wl,--wrap=nwindowQueueBuffer \
+    -Wl,--wrap=nwindowConfigureBuffer -Wl,--wrap=nwindowCancelBuffer -Wl,--wrap=nwindowReleaseBuffers -Wl,--wrap=nwindowSetDimensions \
+    -Wl,--wrap=nwindowSetSwapInterval -Wl,--wrap=bqRequestBuffer -Wl,--wrap=bqCancelBuffer -Wl,--wrap=bqDequeueBuffer \
+    -Wl,--wrap=fsFileRead -Wl,--wrap=fsFileWrite -Wl,--wrap=fsFileFlush -Wl,--wrap=fsFileGetSize -Wl,--wrap=fsFileSetSize -Wl,--wrap=fsFileClose -Wl,--wrap=fsFsOpenFile -Wl,--wrap=fsFsCreateFile -Wl,--wrap=fsFsDeleteFile -Wl,--wrap=fsFsRenameFile -Wl,--wrap=fsFsGetEntryType -Wl,--wrap=fsFsOpenDirectory -Wl,--wrap=fsDirRead -Wl,--wrap=fsDirClose -Wl,--wrap=fsFsGetFileTimeStampRaw -Wl,--wrap=fsFsCreateDirectory \
     -Wl,--wrap=SDL_OpenAudioDevice -Wl,--wrap=SDL_PauseAudioDevice -Wl,--wrap=SDL_CloseAudioDevice \
     -Wl,--wrap=SDL_QueueAudio -Wl,--wrap=SDL_GetQueuedAudioSize \
     -Wl,--wrap=SDL_InitSubSystem -Wl,--wrap=SDL_QuitSubSystem -Wl,--wrap=SDL_GetCurrentVideoDriver \
@@ -65,7 +70,9 @@ VERSION=$(sed -n 's/^#define HZ_VERSION "\(.*\)"/\1/p' "$S/horizon/include/hz_bu
 if [ -n "${HZ_PROFILE_USE_BUILD:-}" ]; then
     VERSION=$(sed -n 's/^#define HZ_PROFILE_USE_VERSION "\(.*\)"/\1/p' "$S/horizon/include/hz_build.h")
 fi
-if [ -n "${HZ_PGO_BUILD:-}" ]; then
+if [ -n "${HZ_PGO2_BUILD:-}" ]; then
+    VERSION=$(sed -n 's/^#define HZ_PGO2_VERSION "\(.*\)"/\1/p' "$S/horizon/include/hz_build.h")
+elif [ -n "${HZ_PGO_BUILD:-}" ]; then
     VERSION=$(sed -n 's/^#define HZ_PGO_VERSION "\(.*\)"/\1/p' "$S/horizon/include/hz_build.h")
     $DKP/tools/bin/nacptool --create "inFAMOUS 2 renderer training" "ps3recomp / Horizon layer" "$VERSION" "$B/Infamous2Recomp.nacp" &&
         $DKP/tools/bin/elf2nro "$B/Infamous2Recomp.elf" "$B/Infamous2Recomp.nro" --nacp="$B/Infamous2Recomp.nacp" --icon=$DKP/libnx/default_icon.jpg

@@ -18,6 +18,7 @@
 // This translation unit must not include the SDK device or Vulkan-Hpp: the LSFG wrappers define
 // their own vk:: types.
 #include "lsfg_context.h"
+#include "hz_wsi_diag.h"
 
 #include <algorithm>
 #include <array>
@@ -46,6 +47,16 @@ namespace rsx::lsfg {
 namespace {
 
 using Clock = std::chrono::steady_clock;
+
+// (fp3) PS3RECOMP_PRESENT_STATS: what the output sequence spends on the generated presents (acquire, copy, submit and
+// present of every output after the first, and of the restore present), cumulative, and how many there were. Written
+// by the thread that presents (the recording worker when the renderer's present runs there), read by the backend's
+// 10 s line through rsx_present_processor_gen_stats. Relaxed atomics: a diagnostic only.
+uint64_t g_gen_ns = 0;
+uint64_t g_gen_count = 0;
+uint64_t NowNs() {
+  return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count());
+}
 
 // Accepted real frames between two summary lines.
 constexpr uint64_t kFramesPerSummary = 300;
@@ -360,6 +371,7 @@ class LsfgProcessor final {
   Counters counters_;
   Clock::time_point last_real_frame_time_{};
   uint64_t submitted_dispatches_ = 0;
+  uint64_t test_extra_acquires_ = 0;
   bool has_last_real_frame_time_ = false;
   bool has_logged_generated_ = false;
   PFN_vkQueueWaitIdle queue_wait_idle_ = nullptr;
@@ -643,7 +655,10 @@ VkResult LsfgProcessor::PresentFrame(const VkPresentInfoKHR& original_present_in
 VkResult LsfgProcessor::PresentToQueue(const VkPresentInfoKHR& info) const {
   VkResult presented = VK_SUCCESS;
   const VkResult reached = context_.with_queue([&](VkQueue queue) {
+    hz_wsi_begin();
     presented = vulkan_->df().QueuePresentKHR(queue, &info);
+    if (presented != VK_SUCCESS)
+      hz_wsi_report("vkQueuePresentKHR(LSFG)", int(presented), "return-to-renderer");
     return presented;
   });
   return reached != VK_SUCCESS ? reached : presented;
@@ -680,10 +695,15 @@ VkResult LsfgProcessor::PresentInterpolated(
   return PresentOutputSequence(context_.options.output_multiplier, [&](unsigned index) {
     // The original acquisition already holds destination zero. Subsequent outputs each
     // acquire one image after the preceding present, as required by the Horizon WSI.
+    const uint64_t generated_start = index == 0 ? 0u : NowNs();
     const VkResult presented = index == 0
         ? PresentToQueue(capture_present)
         : SubmitCopyAndPresent(*slot.copies[index - 1], original_present_info,
                                connection_->destination_image(index), real_source);
+    if (index != 0) {
+      __atomic_fetch_add(&g_gen_ns, NowNs() - generated_start, __ATOMIC_RELAXED);
+      __atomic_fetch_add(&g_gen_count, 1u, __ATOMIC_RELAXED);
+    }
     if (presented == VK_SUCCESS || presented == VK_SUBOPTIMAL_KHR) {
       ++counters_.generated_presents;
       if (!has_logged_generated_) {
@@ -696,8 +716,11 @@ VkResult LsfgProcessor::PresentInterpolated(
     }
     return presented;
   }, [&]() {
-    return SubmitCopyAndPresent(*slot.copies.back(), original_present_info, real_source, real_source);
-  });
+    const uint64_t restore_start = NowNs();
+    const VkResult restored = SubmitCopyAndPresent(*slot.copies.back(), original_present_info, real_source, real_source);
+    __atomic_fetch_add(&g_gen_ns, NowNs() - restore_start, __ATOMIC_RELAXED);
+    return restored;
+  }, context_.options.soft_timeout);
 }
 
 VkResult LsfgProcessor::SubmitCapture(FrameSlot& slot, uint32_t image_index,
@@ -806,13 +829,21 @@ VkResult LsfgProcessor::SubmitCopyAndPresent(CopySlot& slot, const VkPresentInfo
   // the queue lock would stall the renderer that has to present the frame releasing it.
   slot.copy.Prepare();
   uint32_t restored_image = 0;
+  hz_wsi_begin();
+  const bool injected = context_.options.test_timeout_every != 0 &&
+                        ++test_extra_acquires_ % context_.options.test_timeout_every == 0;
   const VkResult acquired =
-      vulkan_->df().AcquireNextImageKHR(context_.handles.device, connection_->swapchain(),
-                                        kRoutineWaitTimeoutNanoseconds, slot.acquire.handle(),
-                                        VK_NULL_HANDLE, &restored_image);
+      injected ? VK_TIMEOUT
+               : vulkan_->df().AcquireNextImageKHR(context_.handles.device, connection_->swapchain(),
+                                                   kRoutineWaitTimeoutNanoseconds, slot.acquire.handle(),
+                                                   VK_NULL_HANDLE, &restored_image);
   if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR) {
-    // No second image exists yet, so nothing of the adapter's is in flight for it: this is the
-    // ordinary "the swapchain moved on" path and the SDK reconnects on it.
+    // No acquire semaphore was signalled and no image is held. Capture/history
+    // already advanced together; retaining the connection preserves their parity.
+    const bool drop = context_.options.soft_timeout &&
+                      (acquired == VK_TIMEOUT || acquired == VK_NOT_READY);
+    hz_wsi_report("vkAcquireNextImageKHR(LSFG-extra)", int(acquired),
+                  drop ? "drop-remaining-outputs" : "return-to-renderer");
     return acquired;
   }
   if (restored_image >= connection_->images().size()) {
@@ -936,6 +967,7 @@ void LsfgProcessor::Log(const std::string& line) const {
 void LsfgProcessor::FailFatally(const char* reason, VkResult result) const noexcept {
   // Nothing here may throw: this runs while GPU work may still be pending, so the process must reach
   // std::_Exit even if formatting or the injected logger fails.
+  hz_wsi_report(reason ? reason : "LSFG-fatal", int(result), "fatal-exit");
   char line[320];
   std::snprintf(line, sizeof(line),
                 "[LSFG] %s failed (%d); exiting without freeing resources that may still be in "
@@ -993,6 +1025,27 @@ extern "C" rsx_present_processor *rsx_present_processor_create(
         context.handles = {device->instance, device->physical_device, device->device,
             device->queue_family, device->queue, device->get_instance_proc_addr, device->get_device_proc_addr};
         context.options.output_multiplier = rsx::lsfg::OutputMultiplier(std::getenv("PS3RECOMP_LSFG_MULTIPLIER"));
+        static const bool soft_timeout = [] {
+            const char *value = std::getenv("PS3RECOMP_LSFG_SOFT_TIMEOUT");
+            return value && std::strcmp(value, "1") == 0;
+        }();
+        context.options.soft_timeout = soft_timeout;
+        {
+            const char *every = std::getenv("PS3RECOMP_LSFG_TEST_TIMEOUT_EVERY");
+            const long n = every ? std::atol(every) : 0;
+            context.options.test_timeout_every = n > 0 && n < 1000000 ? unsigned(n) : 0u;
+            if (context.options.test_timeout_every && device->log) {
+                char line[160];
+                std::snprintf(line, sizeof(line), "[LSFG] TEST HOOK: every %u-th extra acquire reports VK_TIMEOUT (PS3RECOMP_LSFG_TEST_TIMEOUT_EVERY)",
+                              context.options.test_timeout_every);
+                device->log(line);
+            }
+        }
+        static bool announced = false;
+        if (soft_timeout && !announced) {
+            announced = true;
+            if (device->log) device->log("[LSFG] soft acquire timeout on: drop remaining outputs, retain swapchain (PS3RECOMP_LSFG_SOFT_TIMEOUT=1)");
+        }
         context.options.shader_dll_path = dll;
         context.options.pipeline_cache_path = HZ_LSFG_ASSET_DIR "/pipeline-cache.bin";
         const VkQueue queue = device->queue;
@@ -1017,3 +1070,9 @@ extern "C" VkResult rsx_present_processor_present(rsx_present_processor *process
     return processor->implementation->Present(*info, serial, allowed != 0);
 }
 extern "C" void rsx_present_processor_destroy(rsx_present_processor *processor) { delete processor; }
+// (fp3) PS3RECOMP_PRESENT_STATS: out[0] = nanoseconds spent presenting generated frames (and the restore present),
+// out[1] = generated presents made, both since the process started (vk_present_stats.h reads them, weakly).
+extern "C" void rsx_present_processor_gen_stats(uint64_t out[2]) {
+    out[0] = __atomic_load_n(&rsx::lsfg::g_gen_ns, __ATOMIC_RELAXED);
+    out[1] = __atomic_load_n(&rsx::lsfg::g_gen_count, __ATOMIC_RELAXED);
+}

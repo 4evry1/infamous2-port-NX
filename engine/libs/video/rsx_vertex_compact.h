@@ -156,6 +156,16 @@ int rsx_vertex_fetch_all_ex(
     const rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs, u32 count,
     u8* out, int consecutive);
 
+/* (edge-gpu) rsx_vertex_fetch_all_ex leaving the slots of skip_slots (bit =
+ * slot) unwritten: a compute dispatch fills them (PS3RECOMP_EDGE_GPUSKIN). */
+int rsx_vertex_fetch_all_ex2(
+    const rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs, u32 count,
+    u8* out, int consecutive, u32 skip_slots);
+
+/* (edge-gpu) the cmp32 decode as float bits: [0, 2048) an 11-bit x / y
+ * component, [2048, 3072) a 10-bit z (edge_slots.comp's table). */
+void rsx_vertex_cmp32_lut(u32 out[3072]);
+
 /* Collapse repeated (vertex_id, base_index) references in first-use order.
  * refs is rewritten in place with the unique prefix.  The occurrence map
  * remains valid until the next call using the same remap object. */

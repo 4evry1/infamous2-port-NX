@@ -14,6 +14,10 @@ VkResult rsx_present_processor_present(rsx_present_processor *p, const VkPresent
     assert(allowed == (!g_vk_overlay_active && !s_vk_holding));
     ++processed_calls; return injected_result;
 }
+/* fps3 lsfg: the window diagnostics the production function calls (hz_wsi_diag.c on the console). */
+static unsigned wsi_begins, wsi_reports;
+static void hz_wsi_begin(void) { ++wsi_begins; }
+static void hz_wsi_report(const char *call, int result, const char *action) { (void)call; (void)result; (void)action; ++wsi_reports; }
 #include "production.inc"
 int main(void) {
     VkSemaphore wait = (VkSemaphore)(uintptr_t)7;
@@ -28,5 +32,7 @@ int main(void) {
         assert(vk_present_processed(&info)==want && raw_calls==1);
     }
     assert(processed_calls==6 && info.waitSemaphoreCount==1 && info.pWaitSemaphores==&wait);
+    /* the diagnostics only observe: one report for each of the two legacy timeout cases, none for the raw path (which reports its own failures) */
+    assert(wsi_reports == 2 && wsi_begins == 1);
     puts("PASS: one presentation owner, unchanged waits, monotonic serial, UI/hold bypass, failure propagation");
 }

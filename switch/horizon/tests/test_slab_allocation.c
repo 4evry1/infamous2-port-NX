@@ -54,6 +54,8 @@ static Result svcUnmapProcessCodeMemory(int proc, u64 dst, u64 src, u64 size) {
     mapped = 0; ++unmaps; return 0;
 }
 static void slab_map_failure_regions(void *backing, void *alias) { assert(backing == storage + 4096 && alias == (void *)0x80000000 && allocated && !mapped); }
+static void *hz_slab_arena_take(void) { return NULL; }          /* (fp3 hzcore) PS3_HZ_SLAB_ALIGN unset */
+static int hz_slab_arena_give_back(void *p) { (void)p; return 0; }
 #define memalign test_memalign
 #define free test_free
 #include "production.inc"

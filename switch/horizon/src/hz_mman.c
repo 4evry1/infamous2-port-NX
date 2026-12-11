@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "hz_slab_arena.h"   /* PS3_HZ_SLAB_ALIGN=2m (default off) */
 
 enum {
     HZ_SLAB_BYTES = 0x200000,
@@ -129,7 +130,8 @@ static bool slab_acquire(hz_window *w, uint32_t index)
     stage = "aligned_heap";
     /* The mapping syscalls require page alignment. Slab alignment makes newlib
      * request an extra 2 MiB contiguous span and fragments the shared heap. */
-    backing = memalign(HZ_BACKING_ALIGNMENT, HZ_SLAB_BYTES);
+    backing = hz_slab_arena_take();   /* PS3_HZ_SLAB_ALIGN=2m: a 2 MiB aligned piece of a larger aligned chunk; NULL when off */
+    if (!backing) backing = memalign(HZ_BACKING_ALIGNMENT, HZ_SLAB_BYTES);
     if (!backing) goto failed;
     memset(backing, 0, HZ_SLAB_BYTES);
     stage = "code_alias";
@@ -142,7 +144,7 @@ static bool slab_acquire(hz_window *w, uint32_t index)
     virtmemUnlock();
     if (!alias || R_FAILED(result)) {
         if (alias && hz_mman_stats[1] < 4) slab_map_failure_regions(backing, alias);
-        free(backing);
+        if (!hz_slab_arena_give_back(backing)) free(backing);
         goto failed;
     }
     stage = "permission";
@@ -154,7 +156,7 @@ static bool slab_acquire(hz_window *w, uint32_t index)
     }
     if (R_FAILED(result)) {
         svcUnmapProcessCodeMemory(s_process, (u64)(uintptr_t)alias, (u64)(uintptr_t)backing, HZ_SLAB_BYTES);
-        free(backing);
+        if (!hz_slab_arena_give_back(backing)) free(backing);
         goto failed;
     }
     w->slabs[index].backing = backing;
@@ -225,12 +227,15 @@ static void hz_mman_precommit_window(uintptr_t base, uint64_t size)
             hz_mman_commit((void *)(guest0 + r.guest), r.length) != 0)
             ++hz_mman_precommit_failed;
     }
+    hz_slab_selftest((void *)guest0, base);   /* PS3_HZ_SLAB_TEST=1 only */
 }
 
 static void *reserve_window(size_t length)
 {
     hz_window *w = NULL;
     const uint64_t size = (length + HZ_SLAB_BYTES - 1) & ~(uint64_t)(HZ_SLAB_BYTES - 1);
+    const int align_2m = hz_slab_align_2m();   /* PS3_HZ_SLAB_ALIGN=2m (read and logged here, outside the locks) */
+    uintptr_t found = 0;
     if (size / HZ_SLAB_BYTES > HZ_MAX_SLABS) { errno = ENOMEM; return MAP_FAILED; }
     if (s_process == INVALID_HANDLE) s_process = own_process_handle();   /* before the virtmem lock */
     if (s_process == INVALID_HANDLE) { errno = ENOMEM; return MAP_FAILED; }
@@ -241,7 +246,14 @@ static void *reserve_window(size_t length)
         w->slabs = calloc(w->slab_count, sizeof *w->slabs);
         if (w->slabs) {
             virtmemLock();
-            w->base = (uintptr_t)virtmemFindAslr(size, HZ_SLAB_BYTES);
+            if (align_2m) {
+                /* virtmemFindAslr's second argument is a guard size: the address it returns is only 4 KiB aligned. A slab
+                 * can be one 2 MiB block entry only at a 2 MiB aligned address, so search 2 MiB more and round the base up. */
+                found = (uintptr_t)virtmemFindAslr(size + HZ_SLAB_BYTES, HZ_SLAB_BYTES);
+                w->base = found ? (found + HZ_SLAB_BYTES - 1) & ~(uintptr_t)(HZ_SLAB_BYTES - 1) : 0;
+            } else {
+                w->base = (uintptr_t)virtmemFindAslr(size, HZ_SLAB_BYTES);
+            }
             if (w->base) w->reservation = virtmemAddReservation((void *)w->base, size);
             virtmemUnlock();
         }
@@ -255,6 +267,9 @@ static void *reserve_window(size_t length)
     }
     mutexUnlock(&s_lock);
     if (!w) { errno = ENOMEM; return MAP_FAILED; }
+    if (align_2m)
+        fprintf(stderr, "[hz-mman] window %llu MiB at 0x%llx (the search returned 0x%llx): slab addresses are 2 MiB aligned\n",
+                (unsigned long long)(size >> 20), (unsigned long long)w->base, (unsigned long long)found);
     hz_mman_precommit_window(w->base, size);
     return (void *)w->base;
 }

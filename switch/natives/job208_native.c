@@ -22,7 +22,8 @@
  * OTHER DEALINGS IN THE SOFTWARE.
  *
  * Switches: PS3RECOMP_NATIVE_J207 = 1 (default) on, 0 off, 2 compare with the SPU job (logs differences);
- * PS3_SPU_NATIVE=0 turns every rewrite off. Below: the source's own description. */
+ * PS3_SPU_NATIVE=0 turns every rewrite off; HZ_SHADOW_SIZE_CULL (off by default, see above cull()) adds a size cull to the
+ * shadow views only. Below: the source's own description. */
 /* inFAMOUS 2 (BCUS98125): the flat instance culler, natively.
  *
  * SPU job module 5cfff962445a (overlay 207), the sibling of the bc11 scene
@@ -205,6 +206,7 @@ typedef struct {
     /* header */
     F4 cam, h30, h40;
     uint32_t nplanes, nent, mode, cur1, lim1, cur2, lim2;
+    uint32_t view_flags, ratio0, shadow_on, shadow_ratio_culled, shadow_culled;   /* HZ_SHADOW_SIZE_CULL (shadow_view_setup) */
     /* items of the current batch (LS3+0x8040: byte 0, words 2 and 3) */
     uint32_t n, maxn, items_total;
     uint8_t ib[J207_ITEMS]; uint32_t iw2[J207_ITEMS], iw3[J207_ITEMS];
@@ -365,6 +367,162 @@ static int bsp(J* j, uint32_t P, F4 mn, F4 mx, uint32_t n)
 }
 
 
+/* HZ_SHADOW_SIZE_CULL=<0.001..0.5> (default off, read once): the shadow-view size cull of job210_native.c, here for the flat culler. The
+ * header's flag word (hdr+0x18, bits 0..5) is 2 for the shadow casters and 4 for the water clip view in the captured jobs; exactly 2 means a
+ * shadow view. There the ratio at hdr+0x3C (a box is culled when dist^2 * ratio > size^2, ratio = threshold^2) is raised to at least
+ * threshold^2 and the job's own cull path does the rest. Off under PS3RECOMP_NATIVE_J207=2. Counters, only when on: see job210_native.c.
+ * Everything new is a noinline call with its gate inside, so the hot functions keep their control flow (and PGO profile) with the setting off. */
+#define J207_SHADOW_FLAG_BITS  0x3Fu
+#define J207_SHADOW_FLAG_VALUE 0x02u
+static unsigned long long s_shadow_jobs, s_shadow_items, s_shadow_ratio_culled, s_shadow_culled, s_flag_jobs[64], s_flag_items[64];
+static uint32_t shadow_ratio_bits(void)   /* threshold^2 as float bits; 0 = off */
+{
+    static uint32_t bits, done, logged;
+    if (__builtin_expect(__atomic_load_n(&done, __ATOMIC_ACQUIRE), 1)) return __atomic_load_n(&bits, __ATOMIC_RELAXED);
+    const char* e = getenv("HZ_SHADOW_SIZE_CULL"); const char* m = getenv("PS3RECOMP_NATIVE_J207");
+    const double t = e && *e ? atof(e) : 0.0;
+    uint32_t v = 0;
+    if (t >= 0.001 && t <= 0.5 && !(m && atoi(m) == 2)) { const float k = (float)(t * t); memcpy(&v, &k, sizeof v); }
+    if (e && *e && !__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED))
+        fprintf(stderr, "[j207] HZ_SHADOW_SIZE_CULL=%s: %s\n", e, v ? "shadow views drop boxes under that fraction of their camera distance" : "ignored (outside 0.001..0.5, or PS3RECOMP_NATIVE_J207=2)");
+    __atomic_store_n(&bits, v, __ATOMIC_RELAXED); __atomic_store_n(&done, 1, __ATOMIC_RELEASE);
+    return v;
+}
+/* HZ_SHADOW_CACHE_PROBE (engine/libs/video/shcache_probe.inc, read once, default off): counters of the shadow views for the far-cascade cache design.
+ * shprobe_setup_job runs from shadow_view_setup, before the walk reads its entries, and hashes what the walk will read (the entry list and the header
+ * fields that can change a cull) and reads the 148-byte view object there, as the cache would, before the walk; shprobe_count_job runs from
+ * shadow_count_job, once per native job, and reads it again after the walk so the probe can tell a change during the walk. shadow_count_ratio_test is not reached for every
+ * instance (it runs per box, only when the header ratio is above 0, after the height clip and the minimum size), so the far view's instance transforms
+ * are read in shprobe_count_job, from the entry list after the walk. The gate is inside both and nothing here changes what the job emits. */
+#include "ps3emu/shcache_probe.h"
+#define J207_HDR_COUNTS         0x10u
+#define J207_HDR_COUNT_BYTES    12u
+#define J207_HDR_FLAGS          0x18u
+#define J207_HDR_VIEW_CONSTANT  0x1Cu
+#define J207_HDR_COUNTER        0x20u
+#define J207_HDR_MODE           0x24u
+#define J207_HDR_MODE_BYTES     4u
+#define J207_HDR_THRESHOLDS     0x38u
+#define J207_HDR_THRESHOLD_BYTES 24u
+#define J207_ENTRY_BYTES        28u
+#define J207_ENTRY_INSTANCE     4u
+#define J207_ENTRY_TRANSFORM    8u
+#define J207_PROBE_MAX_ENTRIES  4096u
+#define J207_WORD_BYTES         4u
+#define J207_BYTE_ROTATE        13u
+static int shprobe_read_view_object(uint32_t view_constant, uint8_t view_object[SHPROBE_VIEW_OBJECT_BYTES])
+{
+    const uint64_t first = (uint64_t)view_constant + SHPROBE_VIEW_OBJECT_FIRST_OFFSET;
+    if (first > UINT32_MAX || !ea_ok((uint32_t)first, SHPROBE_VIEW_OBJECT_BYTES)) return 0;
+    memcpy(view_object, vm_base + first, SHPROBE_VIEW_OBJECT_BYTES);
+    return 1;
+}
+static uint32_t shprobe_ls_byte(const J* j, uint32_t address) { return FW(j, address, address + J207_BYTE_ROTATE) & 255u; }
+static void shprobe_fill_header_image(const J* j, shprobe_setup_note* note)
+{
+    static const shprobe_header_range ranges[] = {
+        { J207_HDR_COUNTS, J207_HDR_COUNT_BYTES }, { J207_HDR_MODE, J207_HDR_MODE_BYTES }, { J207_HDR_THRESHOLDS, J207_HDR_THRESHOLD_BYTES } };
+    note->range_count = (uint32_t)(sizeof ranges / sizeof ranges[0]);
+    for (uint32_t range = 0; range < note->range_count; range++) {
+        note->ranges[range] = ranges[range];
+        for (uint32_t byte = 0; byte < ranges[range].byte_count; byte++)
+            note->header_image[note->header_image_bytes++] = (uint8_t)shprobe_ls_byte(j, j->hdr + ranges[range].header_offset + byte);
+    }
+}
+static void shprobe_hash_entry_list(const J* j, shprobe_setup_note* note)
+{
+    const uint32_t entries = j->nent < J207_PROBE_MAX_ENTRIES ? j->nent : J207_PROBE_MAX_ENTRIES;
+    uint64_t hash = shprobe_hash_word(SHPROBE_HASH_SEED, j->nent);
+    for (uint32_t e = 0; e < entries; e++)
+        for (uint32_t offset = 0; offset < J207_ENTRY_BYTES; offset += J207_WORD_BYTES) hash = shprobe_hash_word(hash, WORD(j->list + e * J207_ENTRY_BYTES, offset));
+    note->stream_hash = hash;
+    note->stream_bytes = entries * J207_ENTRY_BYTES;
+}
+static __attribute__((noinline)) void shprobe_setup_job(const J* j)
+{
+    if (!shprobe_enabled() || !j->nent) return;
+    uint8_t view_object[SHPROBE_VIEW_OBJECT_BYTES];
+    shprobe_setup_note note;
+    memset(&note, 0, sizeof note);
+    note.job_kind = SHPROBE_JOB_208;
+    note.view_flags = WORD(j->hdr, J207_HDR_FLAGS);
+    note.is_shadow_view = (note.view_flags & J207_SHADOW_FLAG_BITS) == J207_SHADOW_FLAG_VALUE;
+    if (!note.is_shadow_view) return;
+    note.view_constant = WORD(j->hdr, J207_HDR_VIEW_CONSTANT);
+    note.header_counter = WORD(j->hdr, J207_HDR_COUNTER);
+    if (shprobe_read_view_object(note.view_constant, view_object)) note.view_object = view_object;
+    shprobe_fill_header_image(j, &note);
+    shprobe_hash_entry_list(j, &note);
+    shprobe_note_setup(&note);
+}
+static __attribute__((noinline)) void shprobe_count_far_instances(const J* j, uint32_t view_constant)
+{
+    shprobe_instance_sample samples[SHPROBE_INSTANCE_BATCH];
+    uint32_t filled = 0, unreadable = 0;
+    const uint32_t entries = j->nent < J207_PROBE_MAX_ENTRIES ? j->nent : J207_PROBE_MAX_ENTRIES;
+    uint32_t entry = j->list;
+    for (uint32_t e = 0; e < entries; e++, entry += J207_ENTRY_BYTES) {
+        const uint32_t transform_address = WORD(entry, J207_ENTRY_TRANSFORM);
+        if (!ea_ok(transform_address, SHPROBE_TRANSFORM_BYTES)) { unreadable++; continue; }
+        samples[filled].instance_address = WORD(entry, J207_ENTRY_INSTANCE);
+        samples[filled].transform_address = transform_address;
+        memcpy(samples[filled].transform_big_endian, vm_base + transform_address, SHPROBE_TRANSFORM_BYTES);
+        if (++filled == SHPROBE_INSTANCE_BATCH) { shprobe_note_instances(view_constant, samples, filled, unreadable); filled = unreadable = 0; }
+    }
+    if (filled || unreadable) shprobe_note_instances(view_constant, samples, filled, unreadable);
+}
+static __attribute__((noinline)) void shprobe_count_job(const J* j)
+{
+    if (!shprobe_enabled() || !j->nent) return;
+    uint8_t view_object[SHPROBE_VIEW_OBJECT_BYTES];
+    shprobe_job_note note;
+    memset(&note, 0, sizeof note);
+    note.job_kind = SHPROBE_JOB_208;
+    note.view_flags = WORD(j->hdr, J207_HDR_FLAGS);
+    note.is_shadow_view = (note.view_flags & J207_SHADOW_FLAG_BITS) == J207_SHADOW_FLAG_VALUE;
+    note.view_constant = WORD(j->hdr, J207_HDR_VIEW_CONSTANT);
+    note.header_counter = WORD(j->hdr, J207_HDR_COUNTER);
+    note.items_emitted = j->items_total;
+    if (note.is_shadow_view && shprobe_read_view_object(note.view_constant, view_object)) note.view_object = view_object;
+    shprobe_note_job(&note);
+    if (note.is_shadow_view && shprobe_view_is_far(note.view_constant)) shprobe_count_far_instances(j, note.view_constant);
+}
+static __attribute__((noinline)) void shadow_view_setup(J* j)   /* after the header floats are loaded and checked; the gate is inside */
+{
+    shprobe_setup_job(j);
+    j->view_flags = FW(j, j->hdr + 0x10, 8); j->shadow_on = j->shadow_ratio_culled = j->shadow_culled = 0;
+    const uint32_t kbits = shadow_ratio_bits();
+    if (!kbits || (j->view_flags & J207_SHADOW_FLAG_BITS) != J207_SHADOW_FLAG_VALUE) return;
+    j->shadow_on = 1; j->ratio0 = FLANE(j->h30, 3);
+    if (GT0(F4W(kbits, kbits, kbits, kbits), FSPL(j->h30, 3))) j->h30 = FSET(j->h30, 3, kbits);
+}
+static __attribute__((noinline)) void shadow_count_ratio_test(J* j, F4 dist, F4 s)   /* called before the ratio test of every box that reaches it; the gate is inside */
+{
+    if (!j->shadow_on || !GT0(FMUL(FSPL(dist, 0), FSPL(j->h30, 3)), FSPL(s, 0))) return;
+    j->shadow_ratio_culled++;
+    const F4 k0 = F4W(j->ratio0, j->ratio0, j->ratio0, j->ratio0);
+    if (!(GT0(k0, F4W(0, 0, 0, 0)) && GT0(FMUL(FSPL(dist, 0), k0), FSPL(s, 0)))) j->shadow_culled++;
+}
+static __attribute__((noinline)) void shadow_count_job(const J* j)   /* once per job that did not fall back; the gate is inside */
+{
+    shprobe_count_job(j);
+    if (!shadow_ratio_bits() || !j->nent) return;
+    __atomic_fetch_add(&s_flag_jobs[j->view_flags & 63], 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&s_flag_items[j->view_flags & 63], j->items_total, __ATOMIC_RELAXED);
+    if (!j->shadow_on) return;
+    __atomic_fetch_add(&s_shadow_jobs, 1, __ATOMIC_RELAXED); __atomic_fetch_add(&s_shadow_items, j->items_total, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&s_shadow_ratio_culled, j->shadow_ratio_culled, __ATOMIC_RELAXED); __atomic_fetch_add(&s_shadow_culled, j->shadow_culled, __ATOMIC_RELAXED);
+}
+static __attribute__((noinline)) void shadow_print_stats(void)   /* totals since start, like the stats line: subtract the previous line for one 10 s window */
+{
+    if (!shadow_ratio_bits()) return;
+    char views[500] = ""; int v = 0;
+    for (int i = 0; i < 64 && v < (int)sizeof views - 40; i++)
+        if (s_flag_jobs[i]) v += snprintf(views + v, sizeof views - v, " %02X:%llu(%llu)", i, s_flag_jobs[i], s_flag_items[i]);
+    fprintf(stderr, "[j207] shadow size cull: shadow-view jobs %llu, items %llu, boxes culled by the ratio test %llu, of which only by the rule %llu; jobs(items) by hdr+0x18 flags:%s\n",
+            s_shadow_jobs, s_shadow_items, s_shadow_ratio_culled, s_shadow_culled, v ? views : " none");
+}
+
 /* the worker's inline cull (0x445C..0x47D4): bc11's 0x4030 with the header
  * fields at other offsets. +0x48 byte: clip at the height +0x44; +0x38
  * minimum size^2; +0x3C size-to-distance ratio, height scaled by +0x40. */
@@ -384,6 +542,7 @@ static int cull(J* j, F4 mn, F4 mx, const X4* X)
         F4 d = FMS_(FADD(wmn, wmx), F4W(FH, FH, FH, FH), j->cam);
         d = FSET(d, 2, FLANE(FMUL(FSPL(d, 2), FSPL(j->h40, 0)), 0));
         const F4 dist = HSUM3(FMUL(d, d));
+        shadow_count_ratio_test(j, dist, s);
         if (GT0(FMUL(FSPL(dist, 0), FSPL(j->h30, 3)), FSPL(s, 0))) return 0;
     }
     return bsp(j, j->planes, wmn, wmx, j->nplanes) & 255;
@@ -491,6 +650,7 @@ static __attribute__((noinline)) void walk(J* j)
     if (!j->nent) return;                              /* 0x41BC: nothing at all */
     j->cam = LQ(j, H); j->h30 = LQ(j, H + 0x30); j->h40 = LQ(j, H + 0x40);
     if (FBAD(j->cam, 7) || FBAD(j->h30, 12) || FBAD(j->h40, 3)) { j->fallback |= FB_FLOAT; return; }
+    shadow_view_setup(j);
     const uint32_t L3 = j->ls3, T0 = L3 + 8u;
     uint32_t E = j->list;
     for (uint32_t e = 0; e != j->nent; e++, E += 28) {
@@ -787,6 +947,7 @@ static void stats(void)
             w ? why : " none", s_items, s_mode == 2 ? "" : "\n");
     if (s_mode == 2) fprintf(stderr, ", compared %llu, differ %llu, blocks changed under the job %llu; per compared job native %.1f us, SPU %.1f us\n",
                              s_cmp, s_bad, s_raced, s_cmp ? s_ns_nat / 1e3 / s_cmp : 0.0, s_cmp ? s_ns_spu / 1e3 / s_cmp : 0.0);
+    shadow_print_stats();
 }
 
 static int j207_worker(spu_context* ctx)
@@ -848,6 +1009,7 @@ static int j207_worker(spu_context* ctx)
         ctx->pc = ctx->gpr[0]._u32[0];
         return 1;
     }
+    shadow_count_job(j);
     publish(j);
     __atomic_fetch_add(&s_native, 1, __ATOMIC_RELAXED);
     __atomic_fetch_add(&s_items, j->items_total, __ATOMIC_RELAXED);

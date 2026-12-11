@@ -76,8 +76,8 @@ static inline void aud_gain_block(const spu_context* ctx, uint32_t out[4])
     uint32_t L84_351;
     uint32_t L23_352;
     uint32_t L76_353;
-    u128 L5_354;
-    u128 L75_355;
+    aud_dw L5_354;
+    aud_dw L75_355;
     uint32_t L2_356;
     uint32_t L9_357;
     uint32_t L8_358;
@@ -114,50 +114,50 @@ static inline void aud_gain_block(const spu_context* ctx, uint32_t out[4])
     uint32_t r12 = ctx->gpr[12]._u32[0];
     uint32_t r19 = ctx->gpr[19]._u32[0];
     uint32_t r20 = ctx->gpr[20]._u32[0];
-    uint32_t r22 = ctx->gpr[22]._u32[0];
+#define r22 (ctx->gpr[22]._u32[0])
     uint32_t r23 = ctx->gpr[23]._u32[0];
-    uint32_t r25 = ctx->gpr[25]._u32[0];
-    uint32_t r30 = ctx->gpr[30]._u32[0];
-    uint32_t r31 = ctx->gpr[31]._u32[0];
-    uint32_t r32 = ctx->gpr[32]._u32[0];
-    uint32_t r33 = ctx->gpr[33]._u32[0];
-    uint32_t r34 = ctx->gpr[34]._u32[0];
-    uint32_t r35 = ctx->gpr[35]._u32[0];
-    uint32_t r36 = ctx->gpr[36]._u32[0];
-    uint32_t r38 = ctx->gpr[38]._u32[0];
-    uint32_t r39 = ctx->gpr[39]._u32[0];
-    uint32_t r40 = ctx->gpr[40]._u32[0];
-    uint32_t r41 = ctx->gpr[41]._u32[0];
-    uint32_t r42 = ctx->gpr[42]._u32[0];
-    uint32_t r43 = ctx->gpr[43]._u32[0];
-    uint32_t r44 = ctx->gpr[44]._u32[0];
-    uint32_t r45 = ctx->gpr[45]._u32[0];
-    uint32_t r46 = ctx->gpr[46]._u32[0];
-    uint32_t r47 = ctx->gpr[47]._u32[0];
-    uint32_t r48 = ctx->gpr[48]._u32[0];
-    uint32_t r49 = ctx->gpr[49]._u32[0];
-    uint32_t r50 = ctx->gpr[50]._u32[0];
-    uint32_t r51 = ctx->gpr[51]._u32[0];
-    uint32_t r52 = ctx->gpr[52]._u32[0];
-    uint32_t r53 = ctx->gpr[53]._u32[0];
-    uint32_t r54 = ctx->gpr[54]._u32[0];
-    uint32_t r55 = ctx->gpr[55]._u32[0];
-    uint32_t r56 = ctx->gpr[56]._u32[0];
-    uint32_t r57 = ctx->gpr[57]._u32[0];
-    uint32_t r58 = ctx->gpr[58]._u32[0];
-    uint32_t r59 = ctx->gpr[59]._u32[0];
-    uint32_t r60 = ctx->gpr[60]._u32[0];
-    uint32_t r61 = ctx->gpr[61]._u32[0];
-    uint32_t r62 = ctx->gpr[62]._u32[0];
-    uint32_t r63 = ctx->gpr[63]._u32[0];
-    uint32_t r64 = ctx->gpr[64]._u32[0];
-    uint32_t r65 = ctx->gpr[65]._u32[0];
-    uint32_t r66 = ctx->gpr[66]._u32[0];
-    uint32_t r67 = ctx->gpr[67]._u32[0];
-    uint32_t r69 = ctx->gpr[69]._u32[0];
-    uint32_t r70 = ctx->gpr[70]._u32[0];
-    const u128 r71 = ctx->gpr[71];
-    uint32_t r72 = ctx->gpr[72]._u32[0];
+#define r25 (ctx->gpr[25]._u32[0])
+#define r30 (ctx->gpr[30]._u32[0])
+#define r31 (ctx->gpr[31]._u32[0])
+#define r32 (ctx->gpr[32]._u32[0])
+#define r33 (ctx->gpr[33]._u32[0])
+#define r34 (ctx->gpr[34]._u32[0])
+#define r35 (ctx->gpr[35]._u32[0])
+#define r36 (ctx->gpr[36]._u32[0])
+#define r38 (ctx->gpr[38]._u32[0])
+#define r39 (ctx->gpr[39]._u32[0])
+#define r40 (ctx->gpr[40]._u32[0])
+#define r41 (ctx->gpr[41]._u32[0])
+#define r42 (ctx->gpr[42]._u32[0])
+#define r43 (ctx->gpr[43]._u32[0])
+#define r44 (ctx->gpr[44]._u32[0])
+#define r45 (ctx->gpr[45]._u32[0])
+#define r46 (ctx->gpr[46]._u32[0])
+#define r47 (ctx->gpr[47]._u32[0])
+#define r48 (ctx->gpr[48]._u32[0])
+#define r49 (ctx->gpr[49]._u32[0])
+#define r50 (ctx->gpr[50]._u32[0])
+#define r51 (ctx->gpr[51]._u32[0])
+#define r52 (ctx->gpr[52]._u32[0])
+#define r53 (ctx->gpr[53]._u32[0])
+#define r54 (ctx->gpr[54]._u32[0])
+#define r55 (ctx->gpr[55]._u32[0])
+#define r56 (ctx->gpr[56]._u32[0])
+#define r57 (ctx->gpr[57]._u32[0])
+#define r58 (ctx->gpr[58]._u32[0])
+#define r59 (ctx->gpr[59]._u32[0])
+#define r60 (ctx->gpr[60]._u32[0])
+#define r61 (ctx->gpr[61]._u32[0])
+#define r62 (ctx->gpr[62]._u32[0])
+#define r63 (ctx->gpr[63]._u32[0])
+#define r64 (ctx->gpr[64]._u32[0])
+#define r65 (ctx->gpr[65]._u32[0])
+#define r66 (ctx->gpr[66]._u32[0])
+#define r67 (ctx->gpr[67]._u32[0])
+#define r69 (ctx->gpr[69]._u32[0])
+#define r70 (ctx->gpr[70]._u32[0])
+#define r71 (ctx->gpr[71])
+#define r72 (ctx->gpr[72]._u32[0])
     L16_286 = ((r19) == (uint32_t)(0)) ? ~0u : 0u;
     L85_287 = (aud_fkey(r20) > aud_fkey(r12)) ? ~0u : 0u;
     L84_288 = (aud_fkey(r30) > aud_fkey(r40)) ? ~0u : 0u;
@@ -231,9 +231,9 @@ static inline void aud_gain_block(const spu_context* ctx, uint32_t out[4])
     L23_352 = ((r58) & ~(L84_351)) | ((r57) & (L84_351));
     r23 = aud_fma(L23_352, L85_350, L80_348);
     L76_353 = aud_fm(r67, r23);
-    L5_354 = spu_fesd(aud_splat(L76_353));
-    L75_355 = spu_dfm(L5_354, r71);
-    L2_356 = spu_frds(L75_355)._u32[0];
+    L5_354 = aud_fesd1(L76_353);
+    L75_355 = aud_dfm1(L5_354, r71);
+    L2_356 = aud_frds1(L75_355);
     L9_357 = aud_fm(L2_356, L78_343);
     L8_358 = (L2_356) & ~(r44);
     L7_359 = aud_cfltu(L8_358, 173);
@@ -271,4 +271,47 @@ static inline void aud_gain_block(const spu_context* ctx, uint32_t out[4])
     out[1] = r19;
     out[2] = r20;
     out[3] = r23;
+#undef r22
+#undef r25
+#undef r30
+#undef r31
+#undef r32
+#undef r33
+#undef r34
+#undef r35
+#undef r36
+#undef r38
+#undef r39
+#undef r40
+#undef r41
+#undef r42
+#undef r43
+#undef r44
+#undef r45
+#undef r46
+#undef r47
+#undef r48
+#undef r49
+#undef r50
+#undef r51
+#undef r52
+#undef r53
+#undef r54
+#undef r55
+#undef r56
+#undef r57
+#undef r58
+#undef r59
+#undef r60
+#undef r61
+#undef r62
+#undef r63
+#undef r64
+#undef r65
+#undef r66
+#undef r67
+#undef r69
+#undef r70
+#undef r71
+#undef r72
 }

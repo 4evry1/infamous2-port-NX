@@ -1,7 +1,7 @@
 #include "bink_native.h"
 
 #include <limits.h>
-#include <stdatomic.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,29 +11,40 @@
 #include <libavutil/intreadwrite.h>
 #include <libavutil/mem.h>
 
-enum { MAX_DIMENSION = 4096, MAX_AUDIO_TRACKS = 256 };
+enum { MAX_DIMENSION = 4096, MAX_AUDIO_TRACKS = 256, MAX_INSTANCES = 16 };
 
-/* The minimal libavcodec build has no thread-safe global initialization.
- * Overlapping movies can take their guest path without waiting. */
-static atomic_flag codec_in_use = ATOMIC_FLAG_INIT;
+/* The minimal libavcodec build (--disable-pthreads) has no thread-safe global initialization: the Bink decoder builds
+ * its static tables on the first avcodec_open2. Opens (and closes) are therefore serialized; after that each instance
+ * is independent, so several movies can play at once (a title's TV feeds and UI clips overlap). The caller still
+ * must not use one instance from two threads at a time. More than MAX_INSTANCES movies at once are declined. */
+static pthread_mutex_t open_lock = PTHREAD_MUTEX_INITIALIZER;
+static int instances_open;
 
 struct BinkNative {
     AVCodecContext *decoder;
     AVFrame *frame;
     AVPacket *packet;
     int width, height;
-    bool failed;
+    bool failed, counted;
 };
+
+static void release_locked(BinkNative *movie)
+{
+    av_packet_free(&movie->packet);
+    av_frame_free(&movie->frame);
+    avcodec_free_context(&movie->decoder);
+    if (movie->counted)
+        instances_open--;
+    free(movie);
+}
 
 void bink_native_close(BinkNative *movie)
 {
     if (!movie)
         return;
-    av_packet_free(&movie->packet);
-    av_frame_free(&movie->frame);
-    avcodec_free_context(&movie->decoder);
-    free(movie);
-    atomic_flag_clear_explicit(&codec_in_use, memory_order_release);
+    pthread_mutex_lock(&open_lock);
+    release_locked(movie);
+    pthread_mutex_unlock(&open_lock);
 }
 
 BinkNative *bink_native_open(uint32_t codec_tag, uint32_t width,
@@ -47,7 +58,9 @@ BinkNative *bink_native_open(uint32_t codec_tag, uint32_t width,
     BinkNative *movie = calloc(1, sizeof(*movie));
     if (!movie)
         return NULL;
-    if (atomic_flag_test_and_set_explicit(&codec_in_use, memory_order_acquire)) {
+    pthread_mutex_lock(&open_lock);
+    if (instances_open >= MAX_INSTANCES) {
+        pthread_mutex_unlock(&open_lock);
         free(movie);
         return NULL;
     }
@@ -72,10 +85,14 @@ BinkNative *bink_native_open(uint32_t codec_tag, uint32_t width,
     AV_WL32(movie->decoder->extradata, video_flags);
     if (avcodec_open2(movie->decoder, codec, NULL) < 0)
         goto fail;
+    movie->counted = true;
+    instances_open++;
+    pthread_mutex_unlock(&open_lock);
     return movie;
 
 fail:
-    bink_native_close(movie);
+    release_locked(movie);
+    pthread_mutex_unlock(&open_lock);
     return NULL;
 }
 
@@ -93,6 +110,15 @@ static int coded_percent(const AVFrame *frame)
             return -1;
     }
     return percent;
+}
+
+/* libavutil's av_get_random_seed (random_seed.o) reads the AArch64 PMU cycle counter (pmccntr_el0), which Horizon does not let
+ * a program read. Nothing in the Bink decoder asks for a seed: the only callers are av_parse_color("random"/"bikeshed")
+ * and av_aes_ctr_set_random_iv, but libavutil's option parser (opt.o -> parseutils.o) pulls the member into every link.
+ * Defining the symbol here keeps the archive member (and its mrs) out of the NRO. Never called by the decoder. */
+uint32_t av_get_random_seed(void)
+{
+    return 0x9E3779B9u;
 }
 
 int bink_native_decode(BinkNative *movie, const uint8_t *packet,

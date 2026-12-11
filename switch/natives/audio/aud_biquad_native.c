@@ -69,19 +69,21 @@ void relocmod_00907980_spu_func_00000030(spu_context* ctx);          /* the lift
 /* ------------------------------------------------------------------------------------------- single-slot SPU floats */
 static inline float bits_f(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
 static inline uint32_t f_bits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
-static inline uint32_t flush0(uint32_t u) { return (u & 0x7F800000u) ? u : 0u; }      /* exponent 0 -> +0 */
-#define OUT_OF_RANGE(u) (((u) & 0x7FFFFFFFu) >= 0x7F7FFFFFu)
+/* audio-fight 2026-11-27: the range test (|r| >= FLT_MAX or NaN: the exact lane function) and the exponent-0 -> +0 pass (+ 0.0f) on the float, so the recurrence y = f(y1, ...)
+ * stays in the floating-point registers (see aud_float.h: AUD_OORF / aud_canon); the same two rules as before, no FMOV round trip per step */
+#define OUT_OF_RANGE_F(r) (!(__builtin_fabsf(r) < 3.40282346638528859812e+38f))
+static inline float canon_f(float r) { return r + 0.0f; }
 static __attribute__((noinline, cold)) uint32_t s_fm_slow(uint32_t a, uint32_t b) { return spu__fm_lane(a, b); }
 static __attribute__((noinline, cold)) uint32_t s_fma_slow(uint32_t a, uint32_t b, uint32_t c) { return spu__fma_lane(a, b, c, 0, 0); }
 static inline __attribute__((always_inline)) uint32_t s_fm(uint32_t a, uint32_t b)
 {
-    const uint32_t r = f_bits(bits_f(a) * bits_f(b));
-    return __builtin_expect(OUT_OF_RANGE(r), 0) ? s_fm_slow(a, b) : flush0(r);
+    const float r = bits_f(a) * bits_f(b);
+    return f_bits(__builtin_expect(OUT_OF_RANGE_F(r), 0) ? bits_f(s_fm_slow(a, b)) : canon_f(r));
 }
 static inline __attribute__((always_inline)) uint32_t s_fma(uint32_t a, uint32_t b, uint32_t c)      /* a * b + c, one truncation */
 {
-    const uint32_t r = f_bits(__builtin_fmaf(bits_f(a), bits_f(b), bits_f(c)));
-    return __builtin_expect(OUT_OF_RANGE(r), 0) ? s_fma_slow(a, b, c) : flush0(r);
+    const float r = __builtin_fmaf(bits_f(a), bits_f(b), bits_f(c));
+    return f_bits(__builtin_expect(OUT_OF_RANGE_F(r), 0) ? bits_f(s_fma_slow(a, b, c)) : canon_f(r));
 }
 
 /* ------------------------------------------------------------------------------------------------ local store words */

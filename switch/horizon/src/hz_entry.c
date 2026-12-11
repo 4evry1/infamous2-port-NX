@@ -12,12 +12,15 @@
 #include <hz_layer.h>
 #include <hz_target.h>
 #include "hz_log_batch.h"
+#include "../../../engine/include/ps3emu/rsx_ref_wake.h"
 #include <switch.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -36,6 +39,12 @@ static void checkpoint_renderer(unsigned seconds)
     fprintf(stderr, "[renderer-pgo] t=%us %s %s\n", seconds, saved ? "saved" : "failed", paths[slot]);
     if (saved) slot ^= 1;
 }
+#endif
+
+#ifdef HZ_PGO2   /* fp3e pgo2: checkpoint writer of the non-renderer profile groups (switch/pgo/hz_pgo2.c) */
+int hz_pgo2_checkpoint(unsigned seconds);
+unsigned hz_pgo2_interval(void);
+void hz_pgo2_report(void);
 #endif
 
 int __real_main(int argc, char **argv);
@@ -137,39 +146,142 @@ static void hz_game_step_patch(void)
  * HZ_SHADOW_COUNT=<0..2> (hz-0.135): caps only each step's count field (bytes 4..7, 3 at step 0). Run102 (city):
  * shadow passes were about two thirds of all draws. LOD radius, far distance and size cull keep the table's values,
  * so this avoids the pop-in and floor problems of HZ_DETAIL_STEP. The field's meaning (shadow splits - 1) is the
- * reading above, not yet proven; the shadow-time log shows the effect. Unset or out of range: the table's own. */
+ * reading above, not yet proven; the shadow-time log shows the effect. Unset or out of range: the table's own.
+ * HZ_FAR_DIST=<500..999999> (fp3b, 2026-12-06): caps only each step's far distance field (bytes 8..11; 1e6 at steps
+ * 0..3, 10000 at step 4, 500 from step 11). HZ_SIZE_CULL=<0.001..0.2> (fp3b): raises only each step's screen-size cull
+ * field (bytes 12..15; 0 up to step 11, 0.05 at step 12, 0.2 from step 14) to at least the value. LOD radius and shadow
+ * count keep the table's values, so neither has HZ_DETAIL_STEP's low-LOD ground. The far field's unit and its exact
+ * use are not proven (the table's ladder reads as a draw distance); f3 is job 210's size cull (static analysis above).
+ * Both apply after HZ_DETAIL_STEP and HZ_SHADOW_COUNT. Unset or out of range: the table's own.
+ * HZ_SHADOW_SIZE_CULL=<0.001..0.5> (fp3 round 6, shadow worktree): a size cull for the shadow views only. It is not applied here:
+ * natives/job210_native.c and natives/job208_native.c each read it once and, in the jobs whose header flag word marks a shadow view,
+ * raise the job's own size-to-distance ratio to at least the value squared, so the main view keeps HZ_SIZE_CULL / the table's f3.
+ * Unset, 0 or out of range: off, the jobs behave as before. */
+static float hz_be_f32_get(const uint8_t *p)
+{
+    const uint32_t b = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+    float f; memcpy(&f, &b, 4); return f;
+}
+static void hz_be_f32_put(uint8_t *p, float f)
+{
+    uint32_t b; memcpy(&b, &f, 4);
+    p[0] = (uint8_t)(b >> 24); p[1] = (uint8_t)(b >> 16); p[2] = (uint8_t)(b >> 8); p[3] = (uint8_t)b;
+}
+/* PS3_AUD_VOLTHRESH_DB=<-96..-1> (fp3d audio, default off): fewer voices through Wwise's own volume threshold. This SDK's bank loader (func_00592xxx,
+ * the STMG chunk: func_0058B5C4) reads a float and calls func_0057208C, which range-checks it to [-96.3 dB, 0], and stores it as a global pair at 0x009DD1A8:
+ * the dB value (+0) and its linear form (+4, 10^(dB/20)). The voice code (func_005CAxxx, func_005D2xxx, func_005D9xxx, ppu_recomp_012.cpp) compares each voice's
+ * volume with that pair; a voice at or under it is not rendered (Wwise "virtual voice" / kill, set per object by the game's banks). The game's own value is
+ * whatever Init.bnk says; this raises it, never lowers it, and writes both words (big-endian floats) as func_0057208C would, once the game has set them (a pair
+ * that is not a valid threshold yet, like the zeroed one before Init.bnk, is left alone). Voices quieter than the value are dropped: -60 only the faintest,
+ * -40 distant ambience, -30 clearly audible sounds. There is no max-voice-count word in this SDK's settings chunk (it reads a float, then state / switch
+ * groups), so a count limit is not offered. Checked by the main loop every 100 ms; when the game rewrites a lower value the patch writes again (first 4 lines logged). */
+static void hz_audio_volthresh_patch(void)
+{
+    enum { THR = 0x009DD1A8u };
+    static int state;                         /* 0 = not read yet, 1 = on, 2 = off */
+    static float want_db, want_lin;
+    static unsigned writes;
+    if (state == 2 || !vm_base) return;
+    if (state == 0) {
+        const char *e = getenv("PS3_AUD_VOLTHRESH_DB");
+        const double v = e && *e ? atof(e) : 0.0;
+        if (!(v >= -96.0 && v <= -1.0)) { state = 2; return; }
+        want_db = (float)v;
+        want_lin = powf(10.0f, want_db * 0.05f);
+        state = 1;
+    }
+    uint8_t *p = vm_base + THR;
+    const float cur_db = hz_be_f32_get(p), cur_lin = hz_be_f32_get(p + 4);
+    if (!(cur_db >= -96.5f && cur_db <= -0.5f && cur_lin > 0.0f && cur_lin < 1.0f)) return;   /* not set by the game yet */
+    if (cur_db >= want_db) return;                                                          /* already at or above the wanted level */
+    hz_be_f32_put(p, want_db);
+    hz_be_f32_put(p + 4, want_lin);
+    if (++writes <= 4)
+        fprintf(stderr, "[hz] Wwise volume threshold raised from %.1f dB (linear %.6f) to %.1f dB (linear %.6f) (PS3_AUD_VOLTHRESH_DB), write %u\n",
+                (double)cur_db, (double)cur_lin, (double)want_db, (double)want_lin, writes);
+}
+enum { HZ_DETAIL_LAST_STEP = 20, HZ_DETAIL_ENTRY_SIZE = 20 };
+
+static unsigned hz_detail_half_steps(const char *value)
+{
+    if (!value) return 0;
+    while (isspace((unsigned char)*value)) ++value;
+    if (*value == '-') return 0;
+
+    char *end;
+    const long step = strtol(value, &end, 10);
+    if (end == value || step < 0 || step > HZ_DETAIL_LAST_STEP) return 0;
+    unsigned halves = (unsigned)step * 2;
+    if (*end == '.') {
+        ++end;
+        if (*end == '5') {
+            ++halves;
+            ++end;
+        } else if (*end != '0') {
+            return 0;
+        }
+        while (*end == '0') ++end;
+    }
+
+    /* Existing env files can carry a whitespace-separated run annotation. */
+    return halves <= 2 * HZ_DETAIL_LAST_STEP && (!*end || isspace((unsigned char)*end))
+        ? halves : 0;
+}
+
+static void hz_apply_detail_floor(uint8_t *table, unsigned halves)
+{
+    const unsigned lower = halves / 2;
+    uint8_t *row = table + lower * HZ_DETAIL_ENTRY_SIZE;
+    if (halves % 2) {
+        /* Blend the LOD radius, keeping the higher-detail row's other settings. */
+        const float radius = 0.5f * (hz_be_f32_get(row) +
+                                     hz_be_f32_get(row + HZ_DETAIL_ENTRY_SIZE));
+        hz_be_f32_put(row, radius);
+    }
+    for (unsigned i = 0; i < lower; ++i)
+        memcpy(table + i * HZ_DETAIL_ENTRY_SIZE, row, HZ_DETAIL_ENTRY_SIZE);
+}
+
 static void hz_detail_patch(void)
 {
-    static int state, step, shadow_cap = -1;
+    static int state, shadow_cap = -1;
+    static unsigned step_halves;
+    static float far_cap, size_floor;   /* 0 = off */
     static uint32_t last_idx = 0xFFFFFFFFu;
-    enum { TAB = 0x009D7224u, IDX = 0x00A6E8C0u, ENT = 20 };
+    enum { TAB = 0x009D7224u, IDX = 0x00A6E8C0u, ENT = HZ_DETAIL_ENTRY_SIZE };
     static const uint8_t orig0[ENT] = { 0x3F, 0x80, 0, 0, 0, 0, 0, 3, 0x49, 0x74, 0x24, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
     static const uint8_t orig20[ENT] = { 0x3D, 0xCC, 0xCC, 0xCD, 0, 0, 0, 0, 0x43, 0xFA, 0, 0, 0x3E, 0x4C, 0xCC, 0xCD, 0, 0, 0x03, 0xE0 };
     if (!vm_base) return;
     if (state == 0) {
         const char *e = getenv("HZ_DETAIL_STEP");
         const char *c = getenv("HZ_SHADOW_COUNT");
-        step = e ? atoi(e) : 0;
+        step_halves = hz_detail_half_steps(e);
         if (c && *c) {
             shadow_cap = atoi(c);
             if (shadow_cap < 0 || shadow_cap > 2) shadow_cap = -1;
         }
-        state = (step >= 1 && step <= 20) || shadow_cap >= 0 ? 1 : 2;
+        const char *fd = getenv("HZ_FAR_DIST");
+        const char *sc = getenv("HZ_SIZE_CULL");
+        if (fd && *fd) {
+            const double v = strtod(fd, NULL);
+            far_cap = v >= 500.0 && v < 1000000.0 ? (float)v : 0.0f;
+        }
+        if (sc && *sc) {
+            const double v = strtod(sc, NULL);
+            size_floor = v >= 0.001 && v <= 0.2 ? (float)v : 0.0f;
+        }
+        state = step_halves || shadow_cap >= 0 || far_cap > 0.0f || size_floor > 0.0f ? 1 : 2;
     }
     if (state == 1) {
         uint8_t *t = vm_base + TAB;
-        if (memcmp(t, orig0, ENT) || memcmp(t + 20 * ENT, orig20, ENT)) return;   /* not loaded yet, or another EBOOT */
-        if (step >= 1 && step <= 20) {
-            for (int i = 0; i < step; ++i) memcpy(t + i * ENT, t + step * ENT, ENT);
-            float f0, f2, f3; uint32_t w1;
-            const uint8_t *s = t + step * ENT;
-            uint32_t b0 = (uint32_t)s[0] << 24 | (uint32_t)s[1] << 16 | (uint32_t)s[2] << 8 | s[3];
-            uint32_t b2 = (uint32_t)s[8] << 24 | (uint32_t)s[9] << 16 | (uint32_t)s[10] << 8 | s[11];
-            uint32_t b3 = (uint32_t)s[12] << 24 | (uint32_t)s[13] << 16 | (uint32_t)s[14] << 8 | s[15];
-            w1 = (uint32_t)s[4] << 24 | (uint32_t)s[5] << 16 | (uint32_t)s[6] << 8 | s[7];
-            memcpy(&f0, &b0, 4); memcpy(&f2, &b2, 4); memcpy(&f3, &b3, 4);
-            fprintf(stderr, "[hz] detail floor: steps 0..%d now step %d (LOD radius x%.2f, count %u, far %.0f, size cull %.2f) (HZ_DETAIL_STEP)\n",
-                    step - 1, step, f0, w1, f2, f3);
+        if (memcmp(t, orig0, ENT) || memcmp(t + HZ_DETAIL_LAST_STEP * ENT, orig20, ENT)) return;   /* not loaded yet, or another EBOOT */
+        if (step_halves) {
+            hz_apply_detail_floor(t, step_halves);
+            const uint8_t *s = t + (step_halves / 2) * ENT;
+            const uint32_t count = (uint32_t)s[4] << 24 | (uint32_t)s[5] << 16 | (uint32_t)s[6] << 8 | s[7];
+            fprintf(stderr, "[hz] detail floor: steps 0..%u now step %g (LOD radius x%.2f, count %u, far %.0f, size cull %.2f) (HZ_DETAIL_STEP)\n",
+                    (step_halves - 1) / 2, step_halves * 0.5, hz_be_f32_get(s), count,
+                    hz_be_f32_get(s + 8), hz_be_f32_get(s + 12));
         }
         if (shadow_cap >= 0) {
             unsigned changed = 0;
@@ -183,6 +295,24 @@ static void hz_detail_patch(void)
             }
             fprintf(stderr, "[hz] shadow count capped at %d in %u of 21 detail steps; LOD, far and size cull unchanged (HZ_SHADOW_COUNT)\n",
                     shadow_cap, changed);
+        }
+        if (far_cap > 0.0f) {
+            unsigned changed = 0;
+            for (int i = 0; i <= 20; ++i) {
+                uint8_t *w = t + i * ENT + 8;
+                if (hz_be_f32_get(w) > far_cap) { hz_be_f32_put(w, far_cap); changed++; }
+            }
+            fprintf(stderr, "[hz] far distance capped at %.0f in %u of 21 detail steps; LOD, shadow count and size cull unchanged (HZ_FAR_DIST)\n",
+                    far_cap, changed);
+        }
+        if (size_floor > 0.0f) {
+            unsigned changed = 0;
+            for (int i = 0; i <= 20; ++i) {
+                uint8_t *w = t + i * ENT + 12;
+                if (hz_be_f32_get(w) < size_floor) { hz_be_f32_put(w, size_floor); changed++; }
+            }
+            fprintf(stderr, "[hz] size cull raised to %.3f in %u of 21 detail steps; LOD, shadow count and far unchanged (HZ_SIZE_CULL)\n",
+                    size_floor, changed);
         }
         state = 2;
     }
@@ -199,10 +329,11 @@ static void hz_detail_patch(void)
 /* Pictures handed to the screen: counted by the wrap of libnx's nwindowQueueBuffer, which the
  * Vulkan driver's swapchain calls once per present (linked with --wrap=nwindowQueueBuffer). */
 static uint64_t hz_presents;
-Result __real_nwindowQueueBuffer(NWindow *nw, s32 slot, const NvMultiFence *fence);
+/* fps3 lsfg: the real call lives in hz_wsi_diag.c, which logs a failure (Result decoded, fsync'd into hb.log) and, with PS3RECOMP_WSI_RETRY=<n>, repeats it. */
+Result hz_wsi_queue_buffer(NWindow *nw, s32 slot, const NvMultiFence *fence);
 Result __wrap_nwindowQueueBuffer(NWindow *nw, s32 slot, const NvMultiFence *fence)
 {
-    Result rc = __real_nwindowQueueBuffer(nw, slot, fence);
+    Result rc = hz_wsi_queue_buffer(nw, slot, fence);
     if (R_SUCCEEDED(rc) && nw == nwindowGetDefault())
         __atomic_fetch_add(&hz_presents, 1, __ATOMIC_RELAXED);
     return rc;
@@ -469,6 +600,26 @@ static int file_environment(void)   /* env.txt: KEY=VALUE per line, # comments; 
     fclose(f);
     return count;
 }
+/* hz-0.162: the no-logs launcher also reads env-quiet.txt on top of env.txt (same KEY=VALUE format; KEY=#unset removes a key), so it can switch
+ * off diagnostics the logged launcher keeps (batch stats, the VRAM log, check modes). Applied in main() once the launcher name is known, so a
+ * setting that a static constructor reads before main() (PS3_JOBSTAT and the like) keeps its env.txt value. Returns how many lines were applied. */
+static int s_quiet_env_n;
+static int quiet_environment(void)
+{
+    char line[512];
+    int count = 0;
+    FILE *f = fopen(HZ_APP "/env-quiet.txt", "r");
+    if (!f) return 0;
+    while (fgets(line, sizeof line, f)) {
+        char *eq, *end = line + strlen(line);
+        while (end > line && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ')) *--end = 0;
+        if (!line[0] || line[0] == '#' || !(eq = strchr(line, '='))) continue;
+        *eq = 0;
+        if (!strcmp(eq + 1, "#unset") ? unsetenv(line) == 0 : setenv(line, eq + 1, 1) == 0) ++count;
+    }
+    fclose(f);
+    return count;
+}
 /* Settings are in place before any other static constructor runs. Parts of the engine read
  * theirs from a constructor (the SPU job recorder's PS3_JOBSTAT, the speculative float cap, the
  * Edge stage hooks): console run 12 had PS3_JOBSTAT=1 in env.txt and printed no statistics,
@@ -480,13 +631,32 @@ __attribute__((constructor(102))) static void hz_environment_early(void)
     default_environment();
     s_env_from_file = file_environment();
 #if defined(HZ_RENDERER_PGO) || defined(HZ_RENDERER_PROFILE_USE)
-    setenv("PS3RECOMP_LSFG_MULTIPLIER", "3", 1);
+    /* 3 is only the default: an env.txt line for this key wins (console run 188 asked for 2 and got 3 when this overwrote it) */
+    setenv("PS3RECOMP_LSFG_MULTIPLIER", "3", 0);
 #endif
 }
 static unsigned long long env_number(const char *name, unsigned long long fallback)
 {
     const char *value = getenv(name);
     return value && *value ? strtoull(value, NULL, 0) : fallback;
+}
+/* HZ_REPORT_COMBO picks the buttons of the REPORT trigger (MINUS+PLUS also reaches the game as Select+Start): unset or "minusplus" =
+ * MINUS+PLUS, "l3r3" = both stick clicks, "both" = either. Read once, before the main loop. */
+enum { REPORT_COMBO_MINUS_PLUS = 1, REPORT_COMBO_L3_R3 = 2 };
+static int report_combo_mask(void)
+{
+    const char *value = getenv("HZ_REPORT_COMBO");
+    if (!value || !*value || !strcmp(value, "minusplus")) return REPORT_COMBO_MINUS_PLUS;
+    if (!strcmp(value, "l3r3")) {
+        fprintf(stderr, "[hz] HZ_REPORT_COMBO=l3r3: REPORT on L3+R3 (MINUS+PLUS no longer reports)\n");
+        return REPORT_COMBO_L3_R3;
+    }
+    if (!strcmp(value, "both")) {
+        fprintf(stderr, "[hz] HZ_REPORT_COMBO=both: REPORT on MINUS+PLUS or L3+R3\n");
+        return REPORT_COMBO_MINUS_PLUS | REPORT_COMBO_L3_R3;
+    }
+    fprintf(stderr, "[hz] HZ_REPORT_COMBO=%s is not minusplus, l3r3 or both: using MINUS+PLUS\n", value);
+    return REPORT_COMBO_MINUS_PLUS;
 }
 
 /* ---- faults: say where, on the screen and in the log, instead of the system's crash screen ----- */
@@ -544,6 +714,7 @@ void hz_thread_report(void (*line)(const char *format, ...));
 long hz_spu_float_selftest(long vectors, long *checked);
 extern long hz_spu_spec_ok;
 uint64_t hz_profile_run(const char *path, unsigned seconds, unsigned rate, uintptr_t code_ref);
+void hz_cpu_log_10s(unsigned seconds, const int busy[4]);   /* hz_cpu_log.c: PS3_HZ_CPU_LOG */
 static void log_line(const char *format, ...)
 {
     va_list args;
@@ -641,7 +812,7 @@ int __wrap_main(int argc, char **argv)
     u64 start, total_memory = 0, used_memory = 0;
     int spu_selftest_failed = 0;
     int from_file, tick = 0, fast_tick = 0, keep_tick = 0, stall_reports = 0;
-    int combo_was = 0;
+    int combo_was = 0, report_combos;
 
     mkdir(HZ_APP, 0777);
     mkdir(HZ_APP "/logs", 0777);
@@ -661,6 +832,11 @@ int __wrap_main(int argc, char **argv)
             unsetenv("PS3RECOMP_SHADOW_TIMING");
             unsetenv("PS3RECOMP_ROUTE_TIMING");
             setenv("PS3RECOMP_ENG_TEX_TIMING", "0", 0);
+            /* hz-0.169-fp3d review M1: the freeze recorder (hz_tls.c hz_hb_wanted) writes and fsyncs log files whenever
+             * PS3_WWS_NATIVE is set; the quiet launcher shares env.txt, so turn it off here (env-quiet.txt may set it back). */
+            setenv("PS3_HZ_HEARTBEAT", "0", 1);
+            setenv("PS3_HZ_FS_WATCH", "0", 1);   /* hz-0.189 fs watchdog: it writes logs/fs-watch.txt and stall reports */
+            s_quiet_env_n = quiet_environment();
         }
     }
     /* The console keeps descriptors 1 and 2; the stdout and stderr STREAMS are pointed at log files
@@ -685,6 +861,9 @@ int __wrap_main(int argc, char **argv)
                 s_writer_started ? "background" : "status", !!s_logs[LOG_OUT], !!s_logs[LOG_ERR],
                 !!s_logs[LOG_PLAY], HZ_LOG_CAPACITY);
     }
+    hz_rsx_ref_configure(env_number("PS3RECOMP_RSX_REF_WAKE", 0) == 1,
+                          !s_quiet && env_number("PS3RECOMP_RSX_REF_WAKE_STATS", 0) == 1,
+                          env_number("PS3RECOMP_RSX_REF_IDLE", 0) == 1);
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     /* any controller id: no REPORT fired in runs 14-23 (hz-0.18 .. hz-0.24) with only player 1 +
      * handheld read here, while the game's SDL input layer sets the controllers up its own way */
@@ -699,6 +878,7 @@ int __wrap_main(int argc, char **argv)
             at = *end ? end + 1 : end;
         }
     }
+    report_combos = report_combo_mask();
 
     hz_mman_commit_cap = env_number("HZ_GUEST_CAP_MB", 1792) << 20;
     /* 8 MiB: the deepest guest thread used 2.4 MiB of host stack in console run 7 (cap was 4) */
@@ -729,6 +909,7 @@ int __wrap_main(int argc, char **argv)
            total_memory < 0x60000000ull ? "  <-- APPLET MODE: too little, start through a game title" : "");
     screen("config  %d setting(s) from env.txt, guest cap %llu MiB, stack cap %llu MiB\n", from_file,
            (unsigned long long)(hz_mman_commit_cap >> 20), (unsigned long long)(hz_stack_cap_bytes >> 20));
+    if (s_quiet) screen("config  %d setting(s) from env-quiet.txt (no-logs launcher)\n", s_quiet_env_n);
     screen("cores   allowed mask 0x%llx (%d core(s))%s\n", (unsigned long long)hz_core_mask,
            __builtin_popcountll(hz_core_mask), (hz_core_mask & 8) ? ", core 3 unlocked" : ", core 3 not available (no forwarder)");
     fprintf(stderr, "[hz] core mask 0x%llx, core mode %d\n", (unsigned long long)hz_core_mask, hz_core_mode);
@@ -759,6 +940,19 @@ int __wrap_main(int argc, char **argv)
         text_console_refresh();
         spu_selftest_failed = bad != 0;
     }
+    {   /* fp2: spu_shufb's NEON forms against the byte loop (spu_shufb_selftest.h, through hz_spu_selftest.c). A difference
+         * in the forms the lifted code runs stops the game; one in a spare form only is reported and the game runs. */
+        extern long hz_spu_shufb_check(long* checked, long* spare);
+        long checked = 0, spare = 0;
+        const u64 t0 = armGetSystemTick();
+        const long bad = hz_spu_shufb_check(&checked, &spare);
+        const unsigned ms = (unsigned)(armTicksToNs(armGetSystemTick() - t0) / 1000000ull);
+        screen("spu     shufb self-test: %ld cases checked in %u ms, %ld differ%s%s\n", checked, ms, bad,
+               bad ? "  <-- BUILD IS WRONG, game not started" : " (good)",
+               spare ? " (a spare form differs: see the log)" : "");
+        text_console_refresh();
+        if (bad) spu_selftest_failed = 1;
+    }
     {   /* hz-0.32: the NEON vmaddfp / vnmsubfp of ppu_vmx.h against their scalar forms (hz_vmx_selftest.c) */
         extern long hz_vmx_selftest(long vectors, long* checked);
         long checked = 0;
@@ -772,6 +966,10 @@ int __wrap_main(int argc, char **argv)
         if (bad) spu_selftest_failed = 1;
     }
 
+    {   /* HZ_PED_DENSITY / HZ_TRAFFIC (fps3 density, hz_density.c): read once, before the guest runs; unset = the game's own limits */
+        extern void hz_density_configure(void);
+        hz_density_configure();
+    }
     if (!s_quiet) hz_target_configure(getenv("HZ_TARGET_DRAWS"));
     pthread_attr_init(&attr);
     __real_pthread_attr_setstacksize(&attr, (size_t)(env_number("HZ_MAIN_STACK_MB", 16) << 20));
@@ -788,13 +986,40 @@ int __wrap_main(int argc, char **argv)
 #ifdef HZ_RENDERER_PGO
     unsigned next_checkpoint = 30;
 #endif
+#ifdef HZ_PGO2
+    hz_pgo2_report();
+    const unsigned pgo2_interval = hz_pgo2_interval();
+    unsigned pgo2_next = pgo2_interval;
+#endif
     start = armGetSystemTick();
+    uint64_t loop_slept_tick = 0;
     while (appletMainLoop()) {
         const unsigned seconds = (unsigned)(armTicksToNs(armGetSystemTick() - start) / 1000000000ull);
+        int gap_logged = 0;
+        {   /* hz-0.136: this loop sleeps 100 ms a pass, so a sleep that ends a second or more late means the whole
+             * process was not running: the HOME menu, sleep or an overlay (run105: 8.8 s while Wi-Fi was switched on in
+             * Settings looked like a game stall in the log). Say so, so the next one explains itself.
+             * hz-0.137 (review): measured from the tick taken just before the sleep, so work inside the loop (a MINUS+PLUS
+             * profile, an HZ_TARGET_DRAWS capture, a PGO checkpoint) is never counted as a gap. */
+            if (loop_slept_tick && !s_quiet) {
+                const unsigned long long gap_ms = (unsigned long long)(armTicksToNs(armGetSystemTick() - loop_slept_tick) / 1000000ull);
+                if (gap_ms >= 1000) {
+                    fprintf(stderr, "[hz] t=%us the process did not run for %llu ms (HOME menu, sleep or an overlay; not the game)\n",
+                            seconds, gap_ms);
+                    gap_logged = 1;
+                }
+            }
+        }
 #ifdef HZ_RENDERER_PGO
         if (seconds >= next_checkpoint) {
             checkpoint_renderer(seconds);
             next_checkpoint = seconds + 30;
+        }
+#endif
+#ifdef HZ_PGO2
+        if (seconds >= pgo2_next) {   /* same cadence and thread as the renderer checkpoint above */
+            hz_pgo2_checkpoint(seconds);
+            pgo2_next = seconds + pgo2_interval;
         }
 #endif
         const int done = __atomic_load_n(&s_game_done, __ATOMIC_ACQUIRE);
@@ -846,6 +1071,7 @@ int __wrap_main(int argc, char **argv)
         hz_target_poll(HZ_APP "/logs", (uintptr_t)&__libnx_exception_handler);
         hz_game_step_patch();
         hz_detail_patch();
+        hz_audio_volthresh_patch();
         if (!s_quiet && ++keep_tick % 20 == 0) {
             fflush(stdout); fflush(stderr);
             if (!s_writer_started) flush_logs();
@@ -859,6 +1085,8 @@ int __wrap_main(int argc, char **argv)
                 core_usage_sample();
                 fprintf(stderr, "[hz] t=%us CPU %u MHz, cores busy %d%% %d%% %d%% %d%% over the last 10 s\n", seconds, cpu_mhz(),
                         s_core_busy[0], s_core_busy[1], s_core_busy[2], s_core_busy[3]);
+                hz_cpu_log_10s(seconds, s_core_busy);
+                hz_rsx_ref_report(seconds);
                 fprintf(stderr, "[hz-clocks] t=%us GPU %u MHz, memory %u MHz (0=unavailable; read-only)\n", seconds,
                         module_clock_mhz(PcvModuleId_GPU, PcvModule_GPU),
                         module_clock_mhz(PcvModuleId_EMC, PcvModule_EMC));
@@ -871,12 +1099,15 @@ int __wrap_main(int argc, char **argv)
                         (unsigned long long)hz_pthread_stats[0], (unsigned long long)hz_pthread_stats[1], (unsigned long long)hz_pthread_stats[2]);
         }
         if (seconds >= 60 && !s_env_report_done) hz_env_report_unread(seconds);
-        /* MINUS and PLUS held together: write where every thread is right now (the "it looks
+        /* MINUS and PLUS held together (HZ_REPORT_COMBO: or L3 and R3): write where every thread is right now (the "it looks
          * stuck" button; at most 8 reports a run). The quiet-log trigger of hz-0.8 never fired:
          * something always prints. */
         {
             const u64 held = padGetButtons(&pad);
-            const int combo = (held & HidNpadButton_Minus) && (held & HidNpadButton_Plus);
+            const int minus_plus_pressed = (report_combos & REPORT_COMBO_MINUS_PLUS) && (held & HidNpadButton_Minus) && (held & HidNpadButton_Plus);
+            const int l3_r3_pressed = (report_combos & REPORT_COMBO_L3_R3) && (held & HidNpadButton_StickL) && (held & HidNpadButton_StickR);
+            const int combo = minus_plus_pressed || l3_r3_pressed;
+            const char *combo_name = minus_plus_pressed ? "MINUS+PLUS" : "L3+R3";
             int timed = 0;
             static u64 seen_logged;
             if (held && !(seen_logged & 1)) {   /* once: proof this loop sees the controller at all */
@@ -899,6 +1130,7 @@ int __wrap_main(int argc, char **argv)
                 const uint64_t p = __atomic_load_n(&hz_presents, __ATOMIC_RELAXED);
                 const uint64_t now = armGetSystemTick();
                 if (stall_ms < 0) stall_ms = (int)env_number("HZ_STALL_MS", 3000);
+                if (gap_logged) last_change_tick = now;   /* hz-0.137: a suspended process presented nothing, but that is no stall */
                 if (p != last_presents) { last_presents = p; last_change_tick = now; armed = 1; }
                 else if (stall_ms > 0 && p > 100 && armed && !done && !s_screen_owned && stall_reports_taken < 3 &&
                          armTicksToNs(now - last_change_tick) >= (uint64_t)stall_ms * 1000000ull) {
@@ -908,7 +1140,7 @@ int __wrap_main(int argc, char **argv)
             if (((combo && !combo_was) || timed || stalled) && stall_reports < 8 && !s_quiet) {
                 ++stall_reports;
                 fprintf(stderr, "[hz] REPORT %d at t=%us (%s): where the threads are (code ref %016lx)\n",
-                        stall_reports, seconds, stalled ? "FRAME STALL: no picture for HZ_STALL_MS" : timed ? "HZ_PROFILE_AT" : "MINUS+PLUS",
+                        stall_reports, seconds, stalled ? "FRAME STALL: no picture for HZ_STALL_MS" : timed ? "HZ_PROFILE_AT" : combo_name,
                         (unsigned long)(uintptr_t)&__libnx_exception_handler);
                 hz_thread_report(log_line);
                 fflush(stderr); hz_log_flush(s_logs[LOG_ERR]);
@@ -923,11 +1155,15 @@ int __wrap_main(int argc, char **argv)
             }
             combo_was = combo;
         }
+        loop_slept_tick = armGetSystemTick();
         svcSleepThread(100000000ull);
     }
     fflush(stdout); fflush(stderr);
 #ifdef HZ_RENDERER_PGO
     checkpoint_renderer((unsigned)(armTicksToNs(armGetSystemTick() - start) / 1000000000ull));
+#endif
+#ifdef HZ_PGO2
+    hz_pgo2_checkpoint((unsigned)(armTicksToNs(armGetSystemTick() - start) / 1000000000ull));
 #endif
     if (!s_quiet) flush_logs();
     text_console_stop();

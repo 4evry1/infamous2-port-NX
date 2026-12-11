@@ -1,6 +1,6 @@
 /*
  * ps3recomp - (rsx-par) the Vulkan backend's draw work on the recording worker
- * (PS3RECOMP_VK_BT, default 1; 0 = the backend runs on the engine's thread and
+ * (PS3RECOMP_VK_BT, default off; 1 = on; the backend otherwise runs on the engine's thread and
  * only the vkCmd* calls go to the worker, as before).
  *
  * Included once by rsx_vulkan_backend.c, after s_vk_engine_backend and
@@ -48,16 +48,31 @@
  * recording directly, a call on the worker itself, a record too large for the
  * ring -- tq_alloc drained first in that case) runs directly: in order either
  * way.
+ *
+ * (fp3) Platform and Switch members: no longer Windows-only (vk_thr_sys.h). The two backend entry points
+ * the Switch tree added are queued as well: bind_vs_constants_sparse (the rows its plan names are copied,
+ * like bind_vs_constants_range's) and tag_depth_offset (it writes the depth object's route flag the
+ * worker's draws read, so it keeps ring order). thread_cpu_ns and set_wait_counter stay on the calling
+ * thread: the first reads that thread's own clock; the second is a thread-local diagnostic counter, so the
+ * GPU waits the worker makes are not added to the engine thread's.
+ * Shadow instancing (Switch): its pending draw group lives in the thread that records the draws. On the
+ * worker the draw scope that registers the end-of-drain flush does not exist, so the backend lets the
+ * worker join (vk_finish_in_drain) and every drain on the engine's thread first queues a flush record
+ * (s_tq_presync), which is where the engine thread's own drain-end flush would have run.
  */
 #ifndef PS3RECOMP_VK_THREADED_BE_H
 #define PS3RECOMP_VK_THREADED_BE_H
-
-#ifdef _WIN32
 
 static rsx_draw_backend s_bt_real;   /* the backend's own entry points */
 static rsx_draw_backend s_bt_be;     /* the thunks the engine calls */
 static int s_bt_on;
 static u64 s_bt_sv_hit, s_bt_sv_miss;
+#ifdef __SWITCH__
+static int s_bt_shadow_dirty;        /* a draw record was queued since the last flush record */
+#define BT_NOTE_DRAW() (s_bt_shadow_dirty = 1)
+#else
+#define BT_NOTE_DRAW() ((void)0)
+#endif
 
 static void* bt_rec(void (*run)(const u8*), u32 arg_bytes)
 {
@@ -356,7 +371,7 @@ static void bt_bind_ps_constants(void* u, const void* data, u32 bytes)
 /* The backend keeps `rows` until the draw: on the worker, the copied rows go
  * into a buffer of its own (at their row offsets), live until the next bind. */
 #define BT_VS_ROWS 1024u
-static __declspec(align(16)) u8 s_bt_vsrows[BT_VS_ROWS * 16u];
+static u8 s_bt_vsrows[BT_VS_ROWS * 16u] __attribute__((aligned(16)));
 typedef struct { u32 first, count, tail_bytes, total_bytes, has; u32 pad; u8 tail[64]; } bt_a_vsr;   /* then count rows */
 static void bt_x_bind_vs_constants_range(const u8* p)
 {
@@ -385,6 +400,74 @@ static void bt_bind_vs_constants_range(void* u, const void* rows, u32 first, u32
     a->has = rows != NULL; a->pad = 0;
     if (tail_bytes) memcpy(a->tail, tail, tail_bytes);
     if (nrow) memcpy(a + 1, (const u8*)rows + (size_t)first * 16u, (size_t)nrow * 16u);
+    bt_commit(a);
+}
+
+#ifdef __SWITCH__
+/* (fp3) bind_vs_constants_sparse: the plan names the rows the shader reads, so only those are copied into the
+ * record and, on the worker, into s_bt_vsrows at their row offsets (the backend reads nothing else of them:
+ * vk_eng_cwin and vk_previous_vs_rows_equal walk the spans). A plan the backend would reject, or a backend
+ * that is not batching (it copies the whole range at the bind), gets the whole range, as the range form. */
+typedef struct { u32 first, count, tail_bytes, total_bytes, has, spans_only, has_plan, pad; u8 tail[64]; rsx_constant_plan plan; } bt_a_vss;   /* then the rows */
+static void bt_x_bind_vs_constants_sparse(const u8* p)
+{
+    BT_A(bt_a_vss, p);
+    const u8* src = (const u8*)(a + 1);
+    if (a->has && a->count) {
+        if (a->spans_only) {
+            for (u32 i = 0; i < a->plan.count; i++) {
+                const rsx_constant_span sp = a->plan.spans[i];
+                memcpy(s_bt_vsrows + (size_t)sp.first * 16u, src, (size_t)sp.count * 16u);
+                src += (size_t)sp.count * 16u;
+            }
+        } else memcpy(s_bt_vsrows + (size_t)a->first * 16u, src, (size_t)a->count * 16u);
+    }
+    s_bt_real.bind_vs_constants_sparse(s_bt_real.user, a->has ? (const void*)s_bt_vsrows : NULL, a->first, a->count,
+                                       a->tail_bytes ? (const void*)a->tail : NULL, a->tail_bytes, a->total_bytes,
+                                       a->has_plan ? &a->plan : NULL);
+}
+static void bt_bind_vs_constants_sparse(void* u, const void* rows, u32 first, u32 count, const void* tail,
+                                        u32 tail_bytes, u32 total_bytes, const rsx_constant_plan* plan)
+{
+    (void)u;
+    if ((rows && (first > BT_VS_ROWS || count > BT_VS_ROWS - first)) || tail_bytes > sizeof(((bt_a_vss*)0)->tail) ||
+        (tail_bytes && !tail)) {
+        bt_forget();
+        vk_tq_sync();
+        s_bt_real.bind_vs_constants_sparse(s_bt_real.user, rows, first, count, tail, tail_bytes, total_bytes, plan);
+        return;
+    }
+    const int spans_only = rows && count && plan && rsx_constant_plan_valid(plan, first, count) &&
+                           vk_batch_on() && vk_batch_shadow();
+    const u32 nrow = !rows ? 0u : spans_only ? plan->rows : count;
+    bt_a_vss* a = (bt_a_vss*)bt_rec(bt_x_bind_vs_constants_sparse, (u32)sizeof *a + nrow * 16u);
+    if (!a) { bt_forget(); s_bt_real.bind_vs_constants_sparse(s_bt_real.user, rows, first, count, tail, tail_bytes, total_bytes, plan); return; }
+    a->first = first; a->count = count; a->tail_bytes = tail_bytes; a->total_bytes = total_bytes;
+    a->has = rows != NULL; a->spans_only = (u32)spans_only; a->has_plan = plan != NULL; a->pad = 0;
+    if (tail_bytes) memcpy(a->tail, tail, tail_bytes);
+    if (plan) a->plan = *plan; else memset(&a->plan, 0, sizeof a->plan);
+    u8* dst = (u8*)(a + 1);
+    if (nrow) {
+        if (spans_only) {
+            for (u32 i = 0; i < plan->count; i++) {
+                const rsx_constant_span sp = plan->spans[i];
+                memcpy(dst, (const u8*)rows + (size_t)sp.first * 16u, (size_t)sp.count * 16u);
+                dst += (size_t)sp.count * 16u;
+            }
+        } else memcpy(dst, (const u8*)rows + (size_t)first * 16u, (size_t)nrow * 16u);
+    }
+    bt_commit(a);
+}
+#endif
+/* (fp3) tag_depth_offset: the backend sets a depth object's route flag, which the worker's draws read. */
+typedef struct { u32 handle, location, offset, pad; } bt_a_tag;
+static void bt_x_tag_depth_offset(const u8* p) { BT_A(bt_a_tag, p); s_bt_real.tag_depth_offset(s_bt_real.user, a->handle, a->location, a->offset); }
+static void bt_tag_depth_offset(void* u, u32 handle, u32 location, u32 offset)
+{
+    (void)u;
+    bt_a_tag* a = (bt_a_tag*)bt_rec(bt_x_tag_depth_offset, sizeof *a);
+    if (!a) { s_bt_real.tag_depth_offset(s_bt_real.user, handle, location, offset); return; }
+    a->handle = handle; a->location = location; a->offset = offset; a->pad = 0;
     bt_commit(a);
 }
 
@@ -460,6 +543,7 @@ static void bt_draw(void* u, rsx_topology topology, const void* vertices, u32 ve
     if (vbytes) memcpy(q, vertices, (size_t)vbytes);
     if (ibytes) memcpy(q + vb, indices, (size_t)ibytes);
     bt_commit(a);
+    BT_NOTE_DRAW();
 }
 static void bt_x_draw_vbuf(const u8* p)
 {
@@ -483,6 +567,7 @@ static void bt_draw_vbuf(void* u, rsx_topology topology, u32 vbuf, u32 vertex_co
     a->index_count = index_count; a->ibuf = 0; a->has_v = 0; a->has_i = indices != NULL;
     if (ibytes) memcpy(a + 1, indices, (size_t)ibytes);
     bt_commit(a);
+    BT_NOTE_DRAW();
 }
 static void bt_x_draw_vbuf_ib(const u8* p)
 {
@@ -497,11 +582,26 @@ static void bt_draw_vbuf_ib(void* u, rsx_topology topology, u32 vbuf, u32 vertex
     a->topology = (u32)topology; a->vbuf = vbuf; a->vertex_count = vertex_count; a->stride = stride;
     a->index_count = index_count; a->ibuf = ibuf; a->has_v = 0; a->has_i = 0;
     bt_commit(a);
+    BT_NOTE_DRAW();
 }
 
 /* The end of a FIFO drain (rsx_split.h g_rsx_drain_end_hook): the worker idle
  * before the frame loop touches the backend directly. */
 static void vk_bt_quiesce(void) { vk_tq_sync(); bt_forget(); }
+
+#ifdef __SWITCH__
+/* (fp3) Run first by every drain on the engine's thread (s_tq_presync): queue the worker's pending shadow
+ * draw group for flushing, so it reaches the driver before the drain returns -- where the engine thread's own
+ * group would have been flushed (its drain-end scope, or the next ordering command). A no-op on the worker. */
+static void bt_x_shadow_flush(const u8* p) { (void)p; vk_shadow_flush(); }
+static void bt_shadow_presync(void)
+{
+    if (!s_bt_shadow_dirty) return;
+    s_bt_shadow_dirty = 0;
+    void* a = bt_rec(bt_x_shadow_flush, 8u);
+    if (a) bt_commit(a);
+}
+#endif
 
 /* The table the engine gets: the backend's own, each entry it has through a
  * thunk. NULL when the switch is off or recording is not threaded. */
@@ -523,20 +623,24 @@ static const rsx_draw_backend* vk_bt_install(const rsx_draw_backend* real)
     BT_SET(light_pass) BT_SET(ssao_pass) BT_SET(ssao_half_depth) BT_SET(vbuf_create) BT_SET(vbuf_release) BT_SET(draw_vbuf)
     BT_SET(image_load) BT_SET(image_save) BT_SET(set_hud) BT_SET(set_depth_bias) BT_SET(set_depth_clamp)
     BT_SET(draw_vbuf_ib) BT_SET(vbuf_prefetch) BT_SET(vs_constants_gen)
+    BT_SET(tag_depth_offset)                                   /* (fp3) */
+#ifdef __SWITCH__
+    BT_SET(bind_vs_constants_sparse)                           /* (fp3) */
+    s_tq_presync = bt_shadow_presync;
+#endif
 #undef BT_SET
     /* (fastdraw) the fast record reads the worker's backend state: the engine
      * sends draw_vbuf_ib instead (through its thunk) */
     s_bt_be.draw_vbuf_ib_again = NULL;
+    /* (edge-gpu) its jobs wait in the backend for the next draw: not with the draws on the worker. (fp3 run 138: this stays
+     * unset under BT. With THREADED alone the backend takes the jobs; with the draws on the worker, whether a slot has room,
+     * the arena's size and the frame slot are the worker's state, which the engine thread cannot read without a race.) */
+    s_bt_be.edge_jobs = NULL;
     /* init / shutdown stay the backend's own: they run before and after */
     s_bt_on = 1;
     g_rsx_drain_end_hook = vk_bt_quiesce;
     VK_LOG("backend draw work on the recording worker (PS3RECOMP_VK_BT=0 = on this thread)\n");
     return &s_bt_be;
 }
-
-#else   /* not Windows: no recording worker */
-static const rsx_draw_backend* vk_bt_install(const rsx_draw_backend* real) { (void)real; return NULL; }
-static int s_bt_on;
-#endif
 
 #endif /* PS3RECOMP_VK_THREADED_BE_H */

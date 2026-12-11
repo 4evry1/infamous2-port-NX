@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include "spu_helpers.h"
+#include "spu_shufb_selftest.h"   /* spulean: hz_spu_shufb_selftest, the NEON spu_shufb forms against the byte loop */
 
 static uint64_t s_seed = 0x9E3779B97F4A7C15ull;
 static uint32_t next32(void) {
@@ -118,3 +119,8 @@ long hz_spu_float_selftest(long vectors, long* checked) {
     *checked = n;
     return s_bad;
 }
+
+/* spulean: spu_shufb (spu_helpers.h SPU_SHUFB_FORM) against the byte loop, with its own screen line (hz_entry.c; fp2,
+ * review finding 2: it used to be added to the float count). Returns the differences in the forms the game runs (the
+ * game is not started on one); *spare gets those in the other forms kept in the header (reported, not fatal). */
+long hz_spu_shufb_check(long* checked, long* spare) { return hz_spu_shufb_selftest(checked, spare); }

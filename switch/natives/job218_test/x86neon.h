@@ -38,6 +38,7 @@ static inline float32x4_t vmulq_f32(float32x4_t a, float32x4_t b) { return _mm_m
 static inline float32x4_t vfmaq_f32(float32x4_t a, float32x4_t b, float32x4_t c) { return _mm_fmadd_ps(b, c, a); }     /* a + b*c */
 static inline float32x4_t vfmsq_f32(float32x4_t a, float32x4_t b, float32x4_t c) { return _mm_fnmadd_ps(b, c, a); }    /* a - b*c */
 static inline float32x4_t vcvtq_f32_s32(int32x4_t v) { return _mm_cvtepi32_ps(v); }
+static inline float32x4_t vcvtq_f32_u32(uint32x4_t v) { return _mm_cvtepi32_ps(v); }                 /* v < 2^31 (the callers test < 2^24) */
 #define vcvtq_n_f32_u32(v, n) _mm_mul_ps(_mm_cvtepi32_ps(v), _mm_set1_ps(1.0f / (float)(1u << (n))))   /* v < 2^31 */
 static inline uint32x4_t vcgtq_f32(float32x4_t a, float32x4_t b) { return _mm_castps_si128(_mm_cmpgt_ps(a, b)); }
 
@@ -108,12 +109,19 @@ static inline uint32x4_t vtrn2q_u32(uint32x4_t a, uint32x4_t b)
 static inline uint64x2_t vtrn1q_u64(uint64x2_t a, uint64x2_t b) { return _mm_unpacklo_epi64(a, b); }
 static inline uint64x2_t vtrn2q_u64(uint64x2_t a, uint64x2_t b) { return _mm_unpackhi_epi64(a, b); }
 
-/* byte tables and arithmetic shifts */
+/* byte tables (ARM TBL: an index beyond the table gives 0) and arithmetic shifts */
 typedef struct { uint8x16_t val[2]; } uint8x16x2_t;
-static inline uint8x16_t vqtbl2q_u8(uint8x16x2_t t, uint8x16_t ix)      /* index < 32 here: 0..15 from val[0], 16..31 from val[1] */
+typedef struct { uint8x16_t val[4]; } uint8x16x4_t;
+static inline __m128i x86neon_tbl16(__m128i tab, __m128i ix, int base)      /* the bytes of ix in [base, base + 16) looked up in tab, 0 elsewhere */
 {
-    const __m128i lo = _mm_shuffle_epi8(t.val[0], ix), hi = _mm_shuffle_epi8(t.val[1], ix);
-    return _mm_blendv_epi8(lo, hi, _mm_slli_epi16(ix, 3));               /* bit 4 of the index -> the sign bit of the byte */
+    const __m128i d = _mm_sub_epi8(ix, _mm_set1_epi8((char)base)), valid = _mm_cmpeq_epi8(_mm_min_epu8(d, _mm_set1_epi8(15)), d);
+    return _mm_shuffle_epi8(tab, _mm_blendv_epi8(_mm_set1_epi8((char)0x80), d, valid));
+}
+static inline uint8x16_t vqtbl2q_u8(uint8x16x2_t t, uint8x16_t ix) { return _mm_or_si128(x86neon_tbl16(t.val[0], ix, 0), x86neon_tbl16(t.val[1], ix, 16)); }
+static inline uint8x16_t vqtbl4q_u8(uint8x16x4_t t, uint8x16_t ix)
+{
+    return _mm_or_si128(_mm_or_si128(x86neon_tbl16(t.val[0], ix, 0), x86neon_tbl16(t.val[1], ix, 16)),
+                        _mm_or_si128(x86neon_tbl16(t.val[2], ix, 32), x86neon_tbl16(t.val[3], ix, 48)));
 }
 #define vshrq_n_s32(a, n) _mm_srai_epi32((a), (n))
 
@@ -126,4 +134,28 @@ static inline uint8x8_t vmovn_u16(uint16x8_t q) { return _mm_shuffle_epi8(q, _mm
 static inline uint16x4_t vmovn_u32(uint32x4_t q) { return _mm_shuffle_epi8(q, _mm_setr_epi8(0, 1, 4, 5, 8, 9, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1)); }
 static inline uint16x8_t vcombine_u16(uint16x4_t lo, uint16x4_t hi) { return _mm_unpacklo_epi64(lo, hi); }
 static inline uint16x4_t vdup_n_u16(uint16_t v) { return _mm_set1_epi16((short)v); }
+
+static inline uint32x4_t vld1q_dup_u32(const uint32_t* p) { return _mm_set1_epi32((int)*p); }
+#define vld1q_lane_u32(p, v, l) _mm_insert_epi32((v), (int)*(p), (l))
+
+/* popcount, byte sums, leading zeros, 64-bit pairs (the sampler's integer stage) */
+static inline uint8x16_t vcntq_u8(uint8x16_t v)
+{
+    const __m128i lut = _mm_setr_epi8(0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4), lo = _mm_set1_epi8(0x0F);
+    return _mm_add_epi8(_mm_shuffle_epi8(lut, _mm_and_si128(v, lo)), _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(v, 4), lo)));
+}
+static inline uint8_t vaddvq_u8(uint8x16_t v)
+{
+    const __m128i s = _mm_sad_epu8(v, _mm_setzero_si128());
+    return (uint8_t)(_mm_cvtsi128_si32(s) + _mm_extract_epi16(s, 4));
+}
+static inline uint32x4_t vclzq_u32(uint32x4_t v)
+{
+    uint32_t w[4];
+    _mm_storeu_si128((__m128i*)w, v);
+    for (int i = 0; i < 4; i++) w[i] = w[i] ? (uint32_t)__builtin_clz(w[i]) : 32u;
+    return _mm_loadu_si128((const __m128i*)w);
+}
+static inline uint32x2_t vcreate_u32(uint64_t x) { return _mm_cvtsi64_si128((long long)x); }
+static inline uint32x4_t vcombine_u32(uint32x2_t lo, uint32x2_t hi) { return _mm_unpacklo_epi64(lo, hi); }
 #endif

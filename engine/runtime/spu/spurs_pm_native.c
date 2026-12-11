@@ -22,6 +22,7 @@
 #include "spu_helpers.h"
 #include "spurs_pm_native.h"
 #include "spu_jobrec.h"
+#include "../syscalls/ps3_jobwait.h"   /* PS3_JOBWAIT_NOTE_JOB: PS3_MAIN_JOBWAIT_WHO's job notes */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,6 +34,7 @@ extern void (*spu_replace_function(int image_id, uint32_t addr, void (*fn)(spu_c
 extern void spu_halt(spu_context* ctx);
 extern void spu_indirect_branch(spu_context* ctx);
 extern volatile int g_spu_jobrec_mode;
+extern int spu_stack_hint_blocks_native(uint32_t addr, int image_id);   /* spu_channels.c (wws, fp3) */
 uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel);
 #if !(defined(SPU_LS_FASTPATH) && SPU_LS_FASTPATH)   /* spu_helpers.h declares them (and redirects them to the inline forms) for the lifted TUs' flags */
 void spu_wrch(spu_context* ctx, uint32_t channel, u128 value);
@@ -290,11 +292,15 @@ static int pm_resolve(void)
         pm_fn a = spu_lookup(0x2D38u, PM_IMG), b = spu_lookup(0x2540u, PM_IMG), c = spu_lookup(0x2CA8u, PM_IMG), d = spu_lookup(0x32E8u, PM_IMG);
         int ok = a && b && c && d;
         /* SPU_DIRECT transfers of the window go through the hint table at every block; a hint on one of them would make the lifted
-         * code call spu_check_stack_reset there, which the native does not. None is set in the game; refuse the native if one ever is. */
+         * code call spu_check_stack_reset there, which the native does not. None is set in the game; refuse the native if one ever is.
+         * (fp3, console run 136) With PS3_WWS_NATIVE set the table also has the bytes of the functions the GPU light / SSAO code swaps
+         * (spu_replaced_hint_note), hashed by address alone: job 226's 0x4330 shares the byte of the window's 0x3330 and turned the window
+         * off for the whole run. spu_stack_hint_blocks_native looks at what set the byte: a swap of another image or address does not
+         * count, a stack-reset entry or a swap of image 3 at exactly this block does. Without PS3_WWS_NATIVE it is the byte, as before. */
         static const uint32_t k_blocks[] = { 0x2BD8, 0x2BE0, 0x2BF0, 0x2C00, 0x2C20, 0x2C30, 0x2CA8, 0x3230, 0x3258, 0x3268, 0x32CC, 0x32E4,
                                               0x32E8, 0x3330, 0x33C4, 0x3450, 0x2D38, 0x2540, 0x2DF8, 0x2E34, 0x1650, 0 };
         int hint = 0;
-        for (int i = 0; k_blocks[i]; i++) if (g_spu_stack_reset_hint[(k_blocks[i] >> 2) & 1023u]) hint = 1;
+        for (int i = 0; k_blocks[i]; i++) if (spu_stack_hint_blocks_native(k_blocks[i], PM_IMG)) hint = 1;
         if (ok && !hint) { s_fn_2D38 = a; s_fn_2540 = b; s_fn_2CA8 = c; s_fn_32E8 = d; }
         else fprintf(stderr, "[spurs-pm] the native window is OFF: %s\n", hint ? "a stack-reset hint is set at a window block" :
                      "a lifted policy-module function (0x2D38 0x2540 0x2CA8 0x32E8) is not registered for image 3");
@@ -725,6 +731,7 @@ static inline void pm_job_call(spu_context* ctx, int32_t si)
     ctx->host_depth++;
     spu_indirect_branch(ctx);
     spu_drain_call(ctx, PM_RET);
+    PS3_JOBWAIT_NOTE_JOB(3, 0, 0);   /* PS3_MAIN_JOBWAIT_WHO: the job the wrapper's hook noted (phase 0) has returned */
     ctx->host_depth--;
     spu_img_restore(ctx, si);
 }

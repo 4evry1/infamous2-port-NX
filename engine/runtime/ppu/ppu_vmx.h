@@ -305,7 +305,7 @@ VMX_INL void vmx_vnmsubfp_scalar(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { VM
  * flush, big-endian store. No input needs a fallback. The Switch layer's boot self-test compares
  * both forms on a million vectors of mixed specials (horizon/src/hz_spu_selftest.c).
  * -DPPU_VMX_SCALAR = the scalar forms everywhere. */
-#if defined(__aarch64__) && !defined(PPU_VMX_SCALAR)
+#if (defined(__aarch64__) || defined(PPU_VMX_NEON_FORCE)) && !defined(PPU_VMX_SCALAR)   /* PPU_VMX_NEON_FORCE: the host tests (tests/vmxneon) with a shim arm_neon.h */
 #include <arm_neon.h>
 #define PPU_VMX_NEON 1
 VMX_INL uint32x4_t vmx_ld4(const void* p) { return vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8((const uint8_t*)p))); }
@@ -425,6 +425,57 @@ VMX_INL uint32_t vmx_vcmpbfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) { VMX_ARGS_PREP
     for (int i = 0; i < 4; i++) { float x = vmx_fcmp_in(vmx_w(a, i), vscr), y = vmx_fcmp_in(vmx_w(b, i), vscr);
         uint32_t v = (!(x <= y) ? 0x80000000u : 0) | (!(x >= -y) ? 0x40000000u : 0);
         inb &= v == 0; vmx_sw(r, i, v); } VMX_OUT; return (uint32_t)(inb << 1); }
+
+/* ---- main-hot2 (2026-11-27): NEON forms of the other float helpers and of the integer shifts / word compares MAIN uses ----
+ * ppu_vmx_neon.h (the proof is engine/runtime/ppu/tests/vmxneon/ and hz_vmx_selftest.c at every boot). The lifted code's calls go to
+ * the NEON forms through the macros below; the scalar forms above stay reachable as (vmx_vaddfp)(...), which a function-like macro does
+ * not expand: the boot self-test and the host tests compare the two. -DPPU_VMX_NEON_OPS=<mask> picks the groups (default 0x1FF, 0 = none),
+ * -DPPU_VMX_SCALAR turns every NEON form off. */
+#ifdef PPU_VMX_NEON
+#include "ppu_vmx_neon.h"
+#if (PPU_VMX_NEON_OPS) & 256
+#define vmx_vmaddfp(d, a, b, c, v)  vmx_vmaddfp_nx((d), (a), (b), (c), (v))
+#define vmx_vnmsubfp(d, a, b, c, v) vmx_vnmsubfp_nx((d), (a), (b), (c), (v))
+#endif
+#if (PPU_VMX_NEON_OPS) & 1
+#define vmx_vaddfp(d, a, b, v)      vmx_vaddfp_neon((d), (a), (b), (v))
+#define vmx_vsubfp(d, a, b, v)      vmx_vsubfp_neon((d), (a), (b), (v))
+#endif
+#if (PPU_VMX_NEON_OPS) & 2
+#define vmx_vmaxfp(d, a, b, v)      vmx_vmaxfp_neon((d), (a), (b), (v))
+#define vmx_vminfp(d, a, b, v)      vmx_vminfp_neon((d), (a), (b), (v))
+#endif
+#if (PPU_VMX_NEON_OPS) & 4
+#define vmx_vrefp(d, b, v)          vmx_vrefp_neon((d), (b), (v))
+#define vmx_vrsqrtefp(d, b, v)      vmx_vrsqrtefp_neon((d), (b), (v))
+#endif
+#if (PPU_VMX_NEON_OPS) & 8
+#define vmx_vcmpeqfp(d, a, b, v)    vmx_vcmpeqfp_neon((d), (a), (b), (v))
+#define vmx_vcmpgefp(d, a, b, v)    vmx_vcmpgefp_neon((d), (a), (b), (v))
+#define vmx_vcmpgtfp(d, a, b, v)    vmx_vcmpgtfp_neon((d), (a), (b), (v))
+#endif
+#if (PPU_VMX_NEON_OPS) & 16
+#define vmx_vcfux(d, b, u)          vmx_vcfux_neon((d), (b), (u))
+#define vmx_vcfsx(d, b, u)          vmx_vcfsx_neon((d), (b), (u))
+#endif
+#if (PPU_VMX_NEON_OPS) & 32
+#define vmx_vctsxs(d, b, u, s)      vmx_vctsxs_neon((d), (b), (u), (s))
+#define vmx_vctuxs(d, b, u, s)      vmx_vctuxs_neon((d), (b), (u), (s))
+#endif
+#if (PPU_VMX_NEON_OPS) & 64
+#define vmx_vslw(d, a, b)           vmx_vslw_neon((d), (a), (b))
+#define vmx_vsrw(d, a, b)           vmx_vsrw_neon((d), (a), (b))
+#define vmx_vsraw(d, a, b)          vmx_vsraw_neon((d), (a), (b))
+#define vmx_vslb(d, a, b)           vmx_vslb_neon((d), (a), (b))
+#define vmx_vsrb(d, a, b)           vmx_vsrb_neon((d), (a), (b))
+#define vmx_vsrab(d, a, b)          vmx_vsrab_neon((d), (a), (b))
+#endif
+#if (PPU_VMX_NEON_OPS) & 128
+#define vmx_vcmpequw(d, a, b)       vmx_vcmpequw_neon((d), (a), (b))
+#define vmx_vcmpgtsw(d, a, b)       vmx_vcmpgtsw_neon((d), (a), (b))
+#define vmx_vcmpgtuw(d, a, b)       vmx_vcmpgtuw_neon((d), (a), (b))
+#endif
+#endif
 
 #ifdef __cplusplus
 }

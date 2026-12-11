@@ -27,6 +27,17 @@ run spin_native_idle_scan                          0 "$REAL" spin --trials 120 -
 PS3_MAIN_SCAN_IDLE_SLEEP_US=50 PS3_MAIN_SCAN_IDLE_SPIN=4 run spin_with_idle_sleep 0 "$REAL" spin --trials 120 --seed 6
 PS3_MAIN_SCAN_NATIVE=0 run off_by_env              0 "$REAL" off --trials 800
 env -u PS3_MAIN_SCAN_NATIVE "$REAL" off --trials 800 > "$LOGS/off_default.log" 2>&1 && echo "PASS  off_default (PS3_MAIN_SCAN_NATIVE unset: $(awk '/^RESULT/' "$LOGS/off_default.log"))" || { echo "FAIL  off_default"; fail=1; }
+# The animation LOD (HZ_ANIM_LOD).  With the hooks on, the setting off / shadow / mode 1 without the time-base proof must change nothing
+# (equiv: every trial identical to the lifted code), and the `lod` cases check the decision itself against the lifted function.
+HZ_ANIM_LOD=2 run equiv_lod_shadow                                             0 "$REAL" equiv --trials 4000 --seed 21
+HZ_ANIM_LOD=1 run equiv_lod_mode1_without_timebase_ok                          0 "$REAL" equiv --trials 4000 --seed 22
+HZ_ANIM_LOD=1 HZ_ANIM_LOD_TIMEBASE_OK=1 run equiv_lod_on_cole_absent           0 "$REAL" equiv --trials 4000 --seed 23
+run lod_off                                                                    0 "$REAL" lod
+HZ_ANIM_LOD=2 run lod_shadow                                                   0 "$REAL" lod
+HZ_ANIM_LOD=1 run lod_mode1_refused_without_timebase_ok_never_skips            0 "$REAL" lod
+HZ_ANIM_LOD=1 HZ_ANIM_LOD_TIMEBASE_OK=1 run lod_on                             0 "$REAL" lod
+HZ_ANIM_LOD=1 HZ_ANIM_LOD_TIMEBASE_OK=1 HZ_ANIM_LOD_DEBUG_ALL=1 run lod_on_debug_all 0 "$REAL" lod
+PS3_MAIN_SCAN_NATIVE=0 HZ_ANIM_LOD=1 HZ_ANIM_LOD_TIMEBASE_OK=1 run lod_ignored_without_scan_native 0 "$REAL" lod
 run NEGATIVE_nohook                                1 "$REAL" nohook --trials 2000       # no hook installed: the coverage checks must fail
 run NEGATIVE_swapped_slots                         1 "$REAL" swap --trials 2000         # hooks in the wrong slots: results must differ
 nmut=$(python3 -I -c "import sys; sys.path.insert(0, '$HERE'); import mutants; print(len(mutants.MUTANTS))")
@@ -35,8 +46,10 @@ for n in $(seq 1 "$nmut"); do
     bin="$(awk '/^link rc/ {print $NF}' "$LOGS/build_mut$n.log")"
     name="$(python3 -I -c "import sys; sys.path.insert(0, '$HERE'); import mutants; print(mutants.MUTANTS[$n-1][0])")"
     survives=$(python3 -I -c "import sys; sys.path.insert(0, '$HERE'); import mutants; print(1 if $n in mutants.SURVIVES_ON_X86 else 0)")
-    if [ "$survives" = 1 ]; then run "MUTANT_$n (survives on x86: $name)" 0 "$bin" equiv --trials 4000
-    else run "MUTANT_$n killed: $name" 1 "$bin" equiv --trials 4000; fi
+    mrun=$(python3 -I -c "import sys; sys.path.insert(0, '$HERE'); import mutants; print(mutants.MUTANT_RUN.get($n, ('equiv --trials 4000', ''))[0])")
+    menv=$(python3 -I -c "import sys; sys.path.insert(0, '$HERE'); import mutants; print(mutants.MUTANT_RUN.get($n, ('', ''))[1])")
+    if [ "$survives" = 1 ]; then run "MUTANT_$n (survives on x86: $name)" 0 env $menv "$bin" $mrun
+    else run "MUTANT_$n killed: $name" 1 env $menv "$bin" $mrun; fi
 done
 if [ "$SAN" = san ]; then
     $BUILD --san=address,undefined > "$LOGS/build_san.log" 2>&1 || { echo "BUILD FAILED (san)"; exit 1; }

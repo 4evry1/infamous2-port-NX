@@ -12,6 +12,9 @@
 #include "../../include/ps3emu/log_first.h"   /* PS3_LOG_FIRST */
 #include "rsx_draw_engine.h"
 #include "cellGcmSys.h"
+#ifdef __SWITCH__
+#include "ps3emu/rsx_ref_wake.h"
+#endif
 #include "../../runtime/platform/win32_compat.h"
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_write32 (translate + byte-swap, OOB-safe) */
 #include "../../runtime/memory/vm.h"    /* VM_HLE_INJECT_BASE */
@@ -21,8 +24,13 @@
 #include "../../include/ps3emu/ps3_ftrace.h"  /* PS3_FTRACE timeline */
 #include "../../include/ps3emu/ps3_toggles.h" /* GCM_STALL_GAP_MS, live */
 #include "gcm_fifo_decode.h"                   /* JUMP forms */
+#if defined(__SWITCH__)
+#include "ps3emu/rsx_job204_handoff.h"
+#endif
 #include "../../runtime/platform/host_place.h" /* PS3_CPU_PLACE: the draining thread's cores */
 #include "rsx_split.h"                         /* (rsx-par) PS3RECOMP_RSX_SPLIT */
+#include "rsx_hash_epoch.h"                   /* (rhash) the sync epoch moves before every guest-visible effect */
+#include "rsx_wtrack.h"                        /* (rhash) software write stamps: the writers say what they wrote */
 
 /* Guest EA of the GCM context (begin/end/current/callback) the title writes its
  * command stream into; recorded by cellGcmSetupContext, drained by the RSX. */
@@ -523,6 +531,10 @@ s32 cellGcmInit(u32 cmdSize, u32 ioSize, u32 ioAddress)
       int gcm_spu_put_is_rsx(u32 ea, u32 size);
       const char* pd = getenv("PS3RECOMP_SPU_PUT_DESC");
       g_spu_put_rsx_hook = (pd && *pd == '0') ? NULL : gcm_spu_put_is_rsx;
+#ifndef _WIN32
+      { extern void (*g_spu_atomic_put_hook)(u32 ea, u32 size);   /* (rhash) spu_channels.c, hunk A */
+        g_spu_atomic_put_hook = (rsx_wt_mode() || rsx_wt_tex_mode()) ? rsx_wt_note_write_slow : NULL; }   /* (texstamps) */
+#endif
       /* (perf17) PS3RECOMP_SPU_PUT_INLINE (default 1): the test inline against
        * the mappings' interval; 0 = the hook call for every PUT, as m17 */
       const char* pi = getenv("PS3RECOMP_SPU_PUT_INLINE");
@@ -1264,6 +1276,13 @@ static u32 nv309e_swz(u32 x, u32 y, u32 l2w, u32 l2h)
  * SPU holding a reservation on a line the row overwrites loses it and gets
  * its lost-reservation event. The two byte swaps a vm_read32/vm_write32 pair
  * does cancel, so the bytes move verbatim. */
+/* (rhash) a write of [ea, ea+len) clamped to the 4 GB guest space, for the stamps */
+static void gcm_wt_note(u64 ea, u64 len)
+{
+    if (ea >= 0x100000000ull) return;
+    if (ea + len > 0x100000000ull) len = 0x100000000ull - ea;
+    if (len) rsx_wt_note_write((u32)ea, (u32)len);
+}
 static void gcm_row_copy(u32 d, u32 s, u32 n)
 {
     extern u8* vm_base;
@@ -1273,6 +1292,7 @@ static void gcm_row_copy(u32 d, u32 s, u32 n)
         if (spu_coh_is_reserved(a)) {
             mask = spu_lockline_mask_range(d, n); spu_lockline_lock_mask(mask); locked = 1; break; }
     memmove(vm_base + d, vm_base + s, n);
+    rsx_wt_note_write(d, n);   /* (rhash) */
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     for (u32 a = l0; a <= l1; a += 128)
         if (spu_coh_is_reserved(a)) {
@@ -1433,6 +1453,7 @@ static void nv3089_blit(void)
                          srow + (u32)(su >> 20) * 4, 4);
               }
           } }
+        gcm_wt_note(dst2, ((u64)1 << (l2w + l2h)) * 4u);   /* (rhash) the swizzled square, a bound on what was written */
         { static int _n = 0; static int cap = -1;
           if (cap < 0) { const char* e = getenv("NV3089_DBG"); cap = e ? atoi(e) : 0; }
           if (cap && _n < cap) { _n++;
@@ -1533,6 +1554,7 @@ static void nv3089_blit(void)
         }
     }
 blit_done:
+    gcm_wt_note((u64)dst + (u64)out_y * dst_pitch, (u64)out_h * dst_pitch);   /* (rhash) the rows written, a bound */
     { static int _n = 0; static int cap = -1;
       if (cap < 0) { const char* e = getenv("NV3089_DBG"); cap = e ? atoi(e) : 0; }
       if (cap && _n < cap) { _n++;
@@ -1612,6 +1634,7 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
                          base + py * dst_pitch + px * 4, s_gcm2d.dst_offset,
                          s_gcm2d.dst_dma, px, py, dst_pitch, data); }
             vm_write32(base + py * dst_pitch + px * 4, data);
+            rsx_wt_note_write(base + py * dst_pitch + px * 4, 4);   /* (rhash) */
             return;
         }
         return;
@@ -1687,7 +1710,15 @@ int cellGcm_take_flip_pending_synced(void)
  * instead starved wrap recycles and wedged the backend -- don't.) */
 #define GCM_REF_QLEN 4096
 static u32 s_ref_q[GCM_REF_QLEN];
-static volatile u32 s_ref_qhead = 0, s_ref_qtail = 0;   /* single producer+consumer: the ticker */
+static _Atomic u32 s_ref_qhead, s_ref_qtail;
+
+#ifdef __SWITCH__
+bool cellGcm_ref_pending(void)
+{
+    const u32 head = atomic_load_explicit(&s_ref_qhead, memory_order_acquire);
+    return atomic_load_explicit(&s_ref_qtail, memory_order_acquire) != head;
+}
+#endif
 
 /* A JUMP/CALL whose target has no IO mapping must not be taken. Taking one
  * teleports the walker into unmapped space, where it can never reach `put`
@@ -1712,6 +1743,38 @@ static void gcm_fifo_bad_branch(const char* kind, u32 target, u32 word)
 #define GCM_TRACE_N 64
 static u32 s_tr_off[GCM_TRACE_N], s_tr_w[GCM_TRACE_N];
 static u32 s_tr_i = 0;
+
+#if defined(__SWITCH__)
+static const void* gcm_job204_mirror(void* unused, uint32_t io, uint32_t ea, uint32_t size)
+{
+    (void)unused;
+    extern u8* vm_base;
+    const uint32_t last_word = size - 4;
+    if (gcm_io2ea(io) != ea || gcm_io2ea(io + last_word) != ea + last_word) return NULL;
+    return vm_base + ea;
+}
+
+static bool gcm_job204_call(uint32_t caller_ea, uint32_t io, uint32_t target_ea, uint32_t put, int split, int* budget)
+{
+    rsx_job204_replay replay;
+    if (!rsx_job204_call(caller_ea, io, target_ea, put, (uint32_t)*budget, gcm_job204_mirror, NULL,
+                         split ? rsx_split_burst : rsx_draw_engine_burst, &replay)) return false;
+    _Static_assert(GCM_TRACE_N == RSX_JOB204_TRACE_COUNT, "handoff and FIFO trace widths match");
+    const uint32_t first = replay.steps > GCM_TRACE_N ? replay.steps - GCM_TRACE_N : 0;
+    for (uint32_t i = first; i < replay.steps; ++i) {
+        const uint32_t slot = (s_tr_i + i) % GCM_TRACE_N;
+        const rsx_job204_trace trace = replay.trace[i % GCM_TRACE_N];
+        s_tr_off[slot] = trace.io;
+        s_tr_w[slot] = trace.word;
+    }
+    s_tr_i += replay.steps;
+    if (replay.last_ring_offset) s_last_ring_off = replay.last_ring_offset;
+    s_frame_bytes += replay.method_bytes;
+    s_walk_bytes += replay.method_bytes;
+    *budget -= (int)replay.steps;
+    return true;
+}
+#endif
 
 /* A branch we cannot take leaves the walker pointing at whatever it
  * mis-decoded, and it never recovers -- get freezes for the rest of the
@@ -1822,6 +1885,7 @@ void gcm_forget_spu_blocks(void)
 static void gcm_sema_kick_if(u32 ea, u32 size);   /* (critic) below, with the kick event */
 void gcm_note_spu_put(u32 ea, u32 size)
 {
+    rsx_wt_note_write(ea, size);   /* (rhash) PS3RECOMP_WTRACK: the bytes are stored, the stamps of their pages move */
     gcm_sema_kick_if(ea, size);   /* (critic) PS3RECOMP_GCM_SEMA_KICK: a label the walker waits on */
     if (!size || size > 0x40000u) return;
     u32 room = 0;
@@ -1936,17 +2000,19 @@ static void gcm_ref_push_at(u32 v, u32 getoff)
 {
     { static int _d = -1; if (_d < 0) _d = getenv("GCM_REFLOG") ? 1 : 0;
       if (_d) fprintf(stderr, "[refq] drained fence 0x%X at getoff=%08X\n", v, getoff); }
-    u32 t = s_ref_qtail;
-    if (t - s_ref_qhead >= GCM_REF_QLEN) {   /* overflow: drop oldest (keeps liveness) */
-        s_ref_qhead++;
+    const u32 t = atomic_load_explicit(&s_ref_qtail, memory_order_relaxed);
+    if (t - atomic_load_explicit(&s_ref_qhead, memory_order_acquire) >= GCM_REF_QLEN) {
+        atomic_fetch_add_explicit(&s_ref_qhead, 1, memory_order_relaxed);
         rsx_lim_event(RSX_LIM_GCM_REFQ, 0, "fence queue full: the oldest fence is dropped");
         static int _o = 0;
         if (PS3_LOG_FIRST(_o, 4)) fprintf(stderr, "[cellGcmSys] fence queue overflow -- oldest dropped\n");
     }
     s_ref_q[t % GCM_REF_QLEN] = v;
-    __atomic_thread_fence(__ATOMIC_RELEASE);   /* (rsx-par) the value before the tail a poller reads (a compiler fence on x86) */
-    s_ref_qtail = t + 1;
-    { const u32 d = s_ref_qtail - s_ref_qhead;   /* (rsx5) PS3RECOMP_LIMITS */
+    atomic_store_explicit(&s_ref_qtail, t + 1, memory_order_release);
+#ifdef __SWITCH__
+    hz_rsx_ref_queued();
+#endif
+    { const u32 d = t + 1 - atomic_load_explicit(&s_ref_qhead, memory_order_relaxed);
       if (d > g_rsx_lim[RSX_LIM_GCM_REFQ].peak) { rsx_lim_cap(RSX_LIM_GCM_REFQ, GCM_REF_QLEN); rsx_lim_use(RSX_LIM_GCM_REFQ, d); } }
 }
 
@@ -1967,8 +2033,9 @@ unsigned long long ps3_qpc_us(void)
 
 static void gcm_ref_publish_one(void)
 {
-    u32 h = s_ref_qhead;
-    if (h == s_ref_qtail) return;
+    const u32 h = atomic_load_explicit(&s_ref_qhead, memory_order_relaxed);
+    if (h == atomic_load_explicit(&s_ref_qtail, memory_order_acquire)) return;
+    rsx_hash_epoch_bump(RSX_HE_PUBLISH);   /* (rhash) the guest sees the fence value next */
     vm_write32(GCM_CONTROL_GUEST_ADDR + 8, s_ref_q[h % GCM_REF_QLEN]);
     /* stderr, deliberately: [DRAIN] uses printf and stdout is block-buffered
      * when redirected, so its interleaving with an stderr probe is not a
@@ -1977,8 +2044,11 @@ static void gcm_ref_publish_one(void)
       if (_rd) { static unsigned long _n = 0; if (++_n <= 24)
         fprintf(stderr, "[refpub] t=%lluus #%lu wrote 0x%08X -> readback 0x%08X\n", ps3_qpc_us(), _n,
                 s_ref_q[h % GCM_REF_QLEN], vm_read32(GCM_CONTROL_GUEST_ADDR + 8)); } }
-    s_ref_qhead = h + 1;
+    atomic_store_explicit(&s_ref_qhead, h + 1, memory_order_release);
     g_gcm_ref_pub_count++;
+#ifdef __SWITCH__
+    hz_rsx_ref_published();
+#endif
 }
 
 /* Read-driven fence publication. cellGcmFinish / FIFO-space waits spin-read the
@@ -2453,6 +2523,7 @@ static void gcm_flip_word_effects(u32 w)
 }
 void gcm_split_run(u32 kind, u32 a, u32 b, u32 c)
 {
+    rsx_hash_epoch_bump(RSX_HE_SPLIT);   /* (rhash) every action here is a guest-visible effect */
     switch (kind) {
     case RSX_SPLIT_ACT_WORD: gcm_word_effects(a >> 13, a & 0x1FFCu, b, c); break;
     case RSX_SPLIT_ACT_SEMA: vm_write32(a, b); gcm_sema_kick_if(a, 4u); break;   /* (critic) */
@@ -2597,6 +2668,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
     if (fast_eng < 0) fast_eng = rsx_draw_engine_enabled();
     const int fast = fast_sw && !fast_tc && fast_burst && !gcm_fifo_dbg() && vm_inline_ok &&
                      !fast_live && fast_eng && gcm_lean_state();
+#if defined(__SWITCH__)
+    const bool job204_handoff = fast && rsx_job204_enabled();
+#endif
     const int fast_s1 = !gcm_subch1_2d();
     /* (rsx-par) PS3RECOMP_RSX_SPLIT (default 1): the draw engine on its own
      * thread (rsx_split.c), this one walks and dispatches. Only when the fast
@@ -2713,6 +2787,7 @@ walk_more:
              * frame split across 4 presents, layout flashing/zooming). */
             extern s32 cellGcmSetFlipCommand(u32 bufferId);
             s_fifo_getoff += 4;
+            rsx_hash_epoch_bump(RSX_HE_FLIP);   /* (rhash) */
             /* Count the flip WORDS the title actually writes into the FIFO,
              * separately from the presents that result. When a title stops
              * appearing on screen the first question is which side stopped:
@@ -2818,7 +2893,16 @@ walk_more:
         }
         if ((w & 3) == 2) {                    /* CALL: offset | 2 */
             { u32 tgt = w & 0x1FFFFFFCu;
-              if (!gcm_io2ea(tgt)) { gcm_fifo_bad_branch("CALL", tgt, w); gcm_fifo_dump_around(s_fifo_getoff); /* (critic2) the step trace, as for a JUMP */ gcm_fifo_resync_why("unmapped-CALL", &s_fifo_getoff, put); break; }
+              const u32 target_ea = gcm_io2ea(tgt);
+              if (!target_ea) { gcm_fifo_bad_branch("CALL", tgt, w); gcm_fifo_dump_around(s_fifo_getoff); /* (critic2) the step trace, as for a JUMP */ gcm_fifo_resync_why("unmapped-CALL", &s_fifo_getoff, put); break; }
+              rsx_draw_engine_occl_call(target_ea, split);
+#if defined(__SWITCH__)
+              if (job204_handoff && !s_fifo_calloff && !s_park_off &&
+                  gcm_job204_call(ea, tgt, target_ea, put, split, &budget)) {
+                  s_fifo_getoff += 4;
+                  continue;
+              }
+#endif
               s_fifo_calloff = s_fifo_getoff + 4;
               s_fifo_getoff  = tgt; }
             continue;
@@ -2867,6 +2951,7 @@ walk_more:
              * cellGcmGetLabelAddress hands out. */
             if (subch == 0 && (method == 0x64u || method == 0x68u || method == 0x6Cu)) {
                 int sem_blocked = 0;
+                rsx_hash_epoch_bump(RSX_HE_SEMA);   /* (rhash) a release is seen by the guest, an acquire sees the guest's writes */
                 for (u32 i = 0; i < count; i++) {
                     u32 dea = gcm_io2ea(s_fifo_getoff + 4 + i * 4);
                     if (!dea) break;
@@ -2963,6 +3048,7 @@ walk_more:
                 }
             }
             const int fifo_dbg = gcm_fifo_dbg();
+            if (!split) rsx_hash_epoch_bump(RSX_HE_WORD);   /* (rhash) the words below may act (labels, reports, 2D, user cmd) */
             for (u32 i = 0; i < count; i++) {
                 u32 dea = gcm_io2ea(s_fifo_getoff + 4 + i * 4);
                 if (!dea) break;
@@ -3143,6 +3229,9 @@ walk_more:
         }
         rsx_split_sync();
     }
+#if defined(__SWITCH__)
+    if (job204_handoff) rsx_job204_report(ps3_ms_now());
+#endif
 
     /* Walker watchdog. Everything above recovers from a *recognised* stall --
      * a branch we cannot take, a park the title abandoned. A walker that stops
@@ -3312,6 +3401,7 @@ walk_more:
      * If the overflow survives this, `get` is not what it consults. */
     { static int eq = -1;
       if (eq < 0) { const char* e = getenv("GCM_GET_EQ_PUT"); eq = e ? atoi(e) : 0; }
+      rsx_hash_epoch_bump(RSX_HE_PUBLISH);   /* (rhash) the guest sees the new GET next */
       vm_write32(GCM_CONTROL_GUEST_ADDR + 4, eq ? put : s_fifo_getoff); }
 
     AcquireSRWLockExclusive(&s_ref_pub_lock);                           /* ref */

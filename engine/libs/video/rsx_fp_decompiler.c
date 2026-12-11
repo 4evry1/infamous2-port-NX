@@ -77,6 +77,154 @@ enum {
     OP_DIVSQ=0x3B, OP_LIF=0x3C, OP_FENCT=0x3D, OP_FENCB=0x3E
 };
 
+/* ---- (rsx-state) the fused scan and its per-thread cache (rsx_fp_decompiler.h) ---------------------------------- */
+unsigned long long g_rsx_fp_state[4];
+static int s_fps_fast = -1, s_fps_verify;
+static inline int fp_state_fast(void)
+{
+    int f = __atomic_load_n(&s_fps_fast, __ATOMIC_RELAXED);
+    if (__builtin_expect(f < 0, 0)) {
+        const char* e = getenv("PS3RECOMP_ENG_STATE_FAST");
+        const char* v = getenv("PS3RECOMP_ENG_STATE_VERIFY");
+        __atomic_store_n(&s_fps_verify, v && *v && *v != '0', __ATOMIC_RELAXED);
+        f = !(e && *e == '0');
+        __atomic_store_n(&s_fps_fast, f, __ATOMIC_RELAXED);
+    }
+    return f;
+}
+void rsx_fp_set_state_fast(int fast, int verify)
+{
+    __atomic_store_n(&s_fps_verify, verify != 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_fps_fast, fast != 0, __ATOMIC_RELAXED);
+}
+static inline int fp_state_verify(void) { return __atomic_load_n(&s_fps_verify, __ATOMIC_RELAXED); }
+static inline void fp_state_count(int k) { __atomic_fetch_add(&g_rsx_fp_state[k], 1ull, __ATOMIC_RELAXED); }
+static void fp_state_diff(const char* what)
+{
+    fp_state_count(3);
+    static u32 n;
+    if (__atomic_fetch_add(&n, 1u, __ATOMIC_RELAXED) < 16u)
+        fprintf(stderr, "[state-verify] fp analysis (%s): the cached scan differs from the walk\n", what);
+}
+
+static int fp_instruction_has_constant(u32 w1, u32 w2, u32 w3);
+static u64 fp_hash_bytes(const void* data, u32 size, u64 hash);
+
+/* One walk answering what rsx_fp_structural_hash(seed), rsx_fp_texture_mask, rsx_fp_texture_units,
+ * rsx_fp_texture_gamma_units / _expand_units (all-ones masks) and rsx_fp_collect_constants_lean (the places of the
+ * payloads) ask. Their walks (a CONST source pulls the next 16 bytes in as its payload) and the unit scans' (the same, but a
+ * branch instruction pulls none) agree for a program with no branch instruction whose payloads all fit: then every one
+ * of them stops at the first end flag with the same instruction sequence. The structural hash is a serial chain of
+ * multiplies; the decoding work of the rest rides in its shadow. */
+/* `copy` (size bytes of room), when given: each 16-byte block is copied from `ucode` first and decoded and hashed from the copy, so the guest's bytes are
+ * read once and the answers are for the copy; only the blocks the walk visits are read (up to the end flag and its payload), as the old walks did.
+ * *extent: the bytes read when it answers. */
+static int fp_scan_walk(const u8* ucode, u32 size, u64 seed, rsx_fp_scan* out, u8* copy, u32* extent)
+{
+    if (!ucode || !out) return 0;
+    static const u32 structural_tag = 0x31535046u; /* "FPS1" */
+    u64 hash = fp_hash_bytes(&structural_tag, sizeof(structural_tag), seed);
+    u32 tex_mask = 0, sampled = 0, gamma = 0, expand = 0, n_payload = 0, instruction_count = 0;
+    static _Thread_local u16 blk[RSX_FP_MAX_INLINE_CONSTANTS];
+    u32 off = 0;
+    while (off + 16 <= size) {
+        if (copy) memcpy(copy + off, ucode + off, 16);
+        const u8* const ins = (copy ? copy : ucode) + off;
+        const u32 w0 = rsx_fp_read_word(ins + 0);
+        const u32 w1 = rsx_fp_read_word(ins + 4);
+        const u32 w2 = rsx_fp_read_word(ins + 8);
+        const u32 w3 = rsx_fp_read_word(ins + 12);
+        if (w2 & FP_BRANCH) return 0;
+        hash = fp_hash_bytes(ins, 16, hash);
+        instruction_count++;
+        const u32 op = (w0 >> 24) & 63u, unit_bit = 1u << ((w0 >> FP_TEX_UNIT_SHIFT) & 15u);
+        if (op == OP_TEX || op == OP_TXP || op == OP_TXD || op == OP_TXL || op == OP_TXB) tex_mask |= unit_bit;
+        if (op == OP_TEX || op == OP_TXP || op == OP_TXB || op == OP_TXL || op == OP_TXD ||
+            op == OP_TEXBEM || op == OP_TXPBEM) {
+            sampled |= unit_bit;
+            if (!(w0 & (1u << 21))) gamma |= unit_bit;
+            if (op != OP_TXD && op != OP_TEXBEM && op != OP_TXPBEM) expand |= unit_bit;
+        }
+        off += 16;
+        if (fp_instruction_has_constant(w1, w2, w3)) {
+            if (off + 16 > size || n_payload >= RSX_FP_MAX_INLINE_CONSTANTS) return 0;
+            if (copy) memcpy(copy + off, ucode + off, 16);
+            blk[n_payload++] = (u16)(off / 16u);
+            off += 16;
+        }
+        if (w0 & FP_END) {
+            hash = fp_hash_bytes(&instruction_count, sizeof(instruction_count), hash);
+            hash = fp_hash_bytes(&n_payload, sizeof(n_payload), hash);
+            out->structural = hash;
+            out->tex_mask = tex_mask; out->sampled_units = sampled;
+            out->gamma_cand = gamma; out->expand_cand = expand;
+            out->n_payload = n_payload;
+            memcpy(out->payload_blk, blk, (size_t)n_payload * sizeof blk[0]);
+            if (extent) *extent = off;
+            return 1;
+        }
+    }
+    return 0;
+}
+int rsx_fp_scan_fused(const u8* ucode, u32 size, u64 seed, rsx_fp_scan* out)
+{
+    return fp_scan_walk(ucode, size, seed, out, NULL, NULL);
+}
+
+#define FP_SC_MAX_BYTES 16384u
+typedef struct {
+    int valid;
+    u32 size, extent, cap;      /* the size asked for, the bytes of the program the walk read (to its end flag and payload), the room of `bytes` */
+    u64 seed;
+    u8* bytes;                  /* the program the answers below are for: a copy made as the walk read it */
+    rsx_fp_scan scan;
+} fp_scan_cache;
+static _Thread_local fp_scan_cache s_fpsc;
+
+/* the answers for ucode[0..size) when this thread's last structural hash was of exactly these bytes: the same size asked for, and the same bytes as far as that
+ * walk read them (the old walks never read past the end flag and its payload, and neither does this: bytes after it cannot change a result) */
+/* The compare goes block by block (16 bytes) and stops at the first block that differs. A memcmp over `extent` bytes would read past the end flag of a program
+ * SHORTER than the cached one; this cannot: while the blocks are equal the instruction / payload structure is the cached program's, so the new program's end
+ * flag, if it comes before the cached one's, sits in a block that differs from the cached block there, and the compare has stopped at it. */
+static int fp_sc_same(const u8* cached, const u8* guest, u32 extent)
+{
+    for (u32 off = 0; off < extent; off += 16) {
+        u64 a[2], b[2];
+        memcpy(a, cached + off, 16); memcpy(b, guest + off, 16);
+        if ((a[0] ^ b[0]) | (a[1] ^ b[1])) return 0;
+    }
+    return 1;
+}
+static const fp_scan_cache* fp_sc_get(const u8* ucode, u32 size)
+{
+    const fp_scan_cache* c = &s_fpsc;
+    return (c->valid && c->size == size && ucode && size && fp_sc_same(c->bytes, ucode, c->extent)) ? c : NULL;
+}
+/* one walk and the cache filled (0: the walks do not agree on this program, or it is too big to keep). The guest bytes are read once, into the cache's
+ * own copy, and the walk decodes that copy: the answers are for the bytes the cache holds even if the guest rewrites the program meanwhile. */
+static const fp_scan_cache* fp_sc_fill(const u8* ucode, u32 size, u64 seed)
+{
+    fp_scan_cache* c = &s_fpsc;
+    c->valid = 0;
+    if (!ucode || !size || size > FP_SC_MAX_BYTES) return NULL;
+    if (c->cap < size) {
+        u8* b = (u8*)realloc(c->bytes, size);
+        if (!b) return NULL;
+        c->bytes = b; c->cap = size;
+    }
+    u32 extent = 0;
+    if (!fp_scan_walk(ucode, size, seed, &c->scan, c->bytes, &extent)) return NULL;
+    c->size = size; c->extent = extent; c->seed = seed; c->valid = 1;
+    fp_state_count(0);
+    return c;
+}
+static u32 fp_mask_bits(const u8 masks[16])
+{
+    u32 b = 0;
+    for (u32 u = 0; u < 16u; u++) if (masks[u]) b |= 1u << u;
+    return b;
+}
+
 const char* rsx_fp_opcode_name(u32 op)
 {
     switch (op) {
@@ -112,7 +260,24 @@ u32 rsx_fp_read_word(const u8* p)
     return (be << 16) | (be >> 16);   /* 16-bit half-word swap */
 }
 
+static u32 fp_texture_mask_ref(const u8* ucode, u32 max_bytes);
 u32 rsx_fp_texture_mask(const u8* ucode, u32 max_bytes)
+{
+    if (ucode && fp_state_fast()) {
+        const fp_scan_cache* c = fp_sc_get(ucode, max_bytes);
+        if (c) {
+            fp_state_count(1);
+            if (fp_state_verify()) {
+                fp_state_count(2);
+                const u32 ref = fp_texture_mask_ref(ucode, max_bytes);
+                if (ref != c->scan.tex_mask) { fp_state_diff("texture mask"); return ref; }
+            }
+            return c->scan.tex_mask;
+        }
+    }
+    return fp_texture_mask_ref(ucode, max_bytes);
+}
+static u32 fp_texture_mask_ref(const u8* ucode, u32 max_bytes)
 {
     if (!ucode) return 0;
     u32 off = 0, mask = 0;
@@ -204,13 +369,44 @@ int rsx_fp_collect_constants(
 /* (rsx-vtx) The same walk and values without the clear of the whole 32 KB
  * block: past `count` the block keeps what it held, which no reader looks at
  * (every reader stops at count). */
-int rsx_fp_collect_constants_lean(
-    const u8* ucode, u32 max_bytes, rsx_fp_constant_block* out)
+static int fp_collect_constants_lean_ref(const u8* ucode, u32 max_bytes, rsx_fp_constant_block* out)
 {
     if (!ucode || !out)
         return -1;
     out->count = 0;
     return fp_collect_constants_impl(ucode, max_bytes, out);
+}
+int rsx_fp_collect_constants_lean(
+    const u8* ucode, u32 max_bytes, rsx_fp_constant_block* out)
+{
+    if (ucode && out && fp_state_fast()) {
+        const fp_scan_cache* c = fp_sc_get(ucode, max_bytes);
+        if (c) {
+            fp_state_count(1);
+            const unsigned long long nf0 = g_rsx_fp_nonfinite_constants;
+            if (fp_state_verify()) {   /* the walk fills `out` (the old answer); the cached payload places are checked against it */
+                fp_state_count(2);
+                const int n = fp_collect_constants_lean_ref(ucode, max_bytes, out);
+                const unsigned long long nf_ref = g_rsx_fp_nonfinite_constants;   /* the walk's own count of non-finite words */
+                g_rsx_fp_nonfinite_constants = nf0;
+                int bad = n != (int)c->scan.n_payload || out->count != c->scan.n_payload;
+                for (u32 k = 0; !bad && k < c->scan.n_payload; k++) {
+                    u32 v[4];
+                    rsx_fp_read_constant_vec4(ucode + (size_t)c->scan.payload_blk[k] * 16u, v);
+                    bad = memcmp(v, out->values[k], sizeof v) != 0;
+                }
+                bad = bad || g_rsx_fp_nonfinite_constants != nf_ref;
+                g_rsx_fp_nonfinite_constants = nf_ref;
+                if (bad) fp_state_diff("constants");
+                return n;
+            }
+            for (u32 k = 0; k < c->scan.n_payload; k++)
+                rsx_fp_read_constant_vec4(ucode + (size_t)c->scan.payload_blk[k] * 16u, out->values[k]);
+            out->count = c->scan.n_payload;
+            return (int)c->scan.n_payload;
+        }
+    }
+    return fp_collect_constants_lean_ref(ucode, max_bytes, out);
 }
 
 static int fp_collect_constants_impl(
@@ -251,7 +447,24 @@ static u64 fp_hash_bytes(const void* data, u32 size, u64 hash)
     return hash;
 }
 
+static u64 fp_structural_hash_ref(const u8* ucode, u32 max_bytes, u64 seed);
 u64 rsx_fp_structural_hash(const u8* ucode, u32 max_bytes, u64 seed)
+{
+    if (ucode && fp_state_fast()) {
+        const fp_scan_cache* c = fp_sc_get(ucode, max_bytes);
+        if (c && c->seed == seed) fp_state_count(1); else c = fp_sc_fill(ucode, max_bytes, seed);
+        if (c) {
+            if (fp_state_verify()) {
+                fp_state_count(2);
+                const u64 ref = fp_structural_hash_ref(ucode, max_bytes, seed);
+                if (ref != c->scan.structural) { fp_state_diff("structural hash"); return ref; }
+            }
+            return c->scan.structural;
+        }
+    }
+    return fp_structural_hash_ref(ucode, max_bytes, seed);
+}
+static u64 fp_structural_hash_ref(const u8* ucode, u32 max_bytes, u64 seed)
 {
     if (!ucode)
         return 0;
@@ -743,7 +956,24 @@ void rsx_fp_shadow_desc_from_texture(rsx_fp_shadow_desc* out, u32 format,
     if (out->enabled == 1 && !out->mode) out->soft = (u8)fp_shadow_soft();
 }
 
+static u32 fp_texture_units_ref(const u8* ucode, u32 max_bytes);
 u32 rsx_fp_texture_units(const u8* ucode, u32 max_bytes)
+{
+    if (ucode && fp_state_fast()) {
+        const fp_scan_cache* c = fp_sc_get(ucode, max_bytes);
+        if (c) {
+            fp_state_count(1);
+            if (fp_state_verify()) {
+                fp_state_count(2);
+                const u32 ref = fp_texture_units_ref(ucode, max_bytes);
+                if (ref != c->scan.sampled_units) { fp_state_diff("sampled units"); return ref; }
+            }
+            return c->scan.sampled_units;
+        }
+    }
+    return fp_texture_units_ref(ucode, max_bytes);
+}
+static u32 fp_texture_units_ref(const u8* ucode, u32 max_bytes)
 {
     u32 units = 0;
     if (!ucode) return 0;
@@ -1013,8 +1243,26 @@ static void fp_shadow_helper(Out* p, u32 unit, u32 cube_mask,
  * that decodes. EXP_TEX (DWORD0 bit 21) overrides gamma on compatible
  * normalized color formats; the metadata has already excluded formats
  * without gamma support. */
+static u32 fp_texture_gamma_units_ref(const u8* ucode, u32 max_bytes, const u8 gamma_masks[16]);
 u32 rsx_fp_texture_gamma_units(const u8* ucode, u32 max_bytes,
                                 const u8 gamma_masks[16])
+{
+    if (ucode && gamma_masks && fp_state_fast()) {
+        const fp_scan_cache* c = fp_sc_get(ucode, max_bytes);
+        if (c) {
+            fp_state_count(1);
+            const u32 r = c->scan.gamma_cand & fp_mask_bits(gamma_masks);   /* a unit counts when its mask is non-zero */
+            if (fp_state_verify()) {
+                fp_state_count(2);
+                const u32 ref = fp_texture_gamma_units_ref(ucode, max_bytes, gamma_masks);
+                if (ref != r) { fp_state_diff("gamma units"); return ref; }
+            }
+            return r;
+        }
+    }
+    return fp_texture_gamma_units_ref(ucode, max_bytes, gamma_masks);
+}
+static u32 fp_texture_gamma_units_ref(const u8* ucode, u32 max_bytes, const u8 gamma_masks[16])
 {
     if (!ucode || !gamma_masks) return 0;
     u32 units = 0;
@@ -1053,8 +1301,26 @@ static void fp_gamma_helper(Out* out)
 
 /* Texture sign expansion: which units have an EXP_TEX fetch on a unit with
  * sign flags. The same walk as the gamma one; EXP_TEX is what selects it. */
+static u32 fp_texture_expand_units_ref(const u8* ucode, u32 max_bytes, const u8 expand_masks[16]);
 u32 rsx_fp_texture_expand_units(const u8* ucode, u32 max_bytes,
                                  const u8 expand_masks[16])
+{
+    if (ucode && expand_masks && fp_state_fast()) {
+        const fp_scan_cache* c = fp_sc_get(ucode, max_bytes);
+        if (c) {
+            fp_state_count(1);
+            const u32 r = c->scan.expand_cand & fp_mask_bits(expand_masks);
+            if (fp_state_verify()) {
+                fp_state_count(2);
+                const u32 ref = fp_texture_expand_units_ref(ucode, max_bytes, expand_masks);
+                if (ref != r) { fp_state_diff("expand units"); return ref; }
+            }
+            return r;
+        }
+    }
+    return fp_texture_expand_units_ref(ucode, max_bytes, expand_masks);
+}
+static u32 fp_texture_expand_units_ref(const u8* ucode, u32 max_bytes, const u8 expand_masks[16])
 {
     if (!ucode || !expand_masks) return 0;
     u32 units = 0;

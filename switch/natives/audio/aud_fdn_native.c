@@ -419,6 +419,34 @@ int aud_fdn_exit(spu_context* ctx)
     return 0;
 }
 
+/* ---- PS3_AUD_NOREVERB (default off): the reverb module's whole job is skipped ------------------------------------------------------------
+ * The merged body of 0x16D8 (the module's one real function; the entries 0x0..0x1C only set constants and call it through 0x16C8) has an own
+ * "nothing to do" exit: after reading the buffer header of its argument it tests the halfword at byte 12 (the valid-frame count, by the look of an
+ * AkAudioBuffer: pData, channel mask, uMaxFrames at 10, uValidFrames at 12) and, when it is 0, jumps to the epilogue loc_000042D0 (stack restored,
+ * return) before any DMA, loop or state write. patch_lifted.py noreverb puts one statement before that test: `if (aud_noreverb_skip()) goto
+ * loc_000042D0;`, so with PS3_AUD_NOREVERB=1 every call of the reverb takes that exit. Nothing of the effect runs: no delay-line DMA, no 4-sample /
+ * 1-sample / all-pass loop, no coefficient code (0xB50). The module's buffers and delay memory stay as they were (valid, just not advanced) and the
+ * dry path is not touched; what the effect would have written into its output is not written (see RESULT.md for what that means to the ear).
+ * The value is read once, at the first reverb call; one stderr line then, and a count line every 10 s. */
+static int s_noreverb = -1;
+static AudLog s_nrv_log;
+static unsigned long long s_nrv_calls;
+
+int aud_noreverb_skip(void)
+{
+    int on = __atomic_load_n(&s_noreverb, __ATOMIC_RELAXED);
+    if (__builtin_expect(on < 0, 0)) {
+        const char* e = getenv("PS3_AUD_NOREVERB");
+        on = e && e[0] && e[0] != '0';
+        __atomic_store_n(&s_noreverb, on, __ATOMIC_RELAXED);
+        if (on) fprintf(stderr, "[aud-reverb] PS3_AUD_NOREVERB=1: the reverb module (relocmod_0090ce80, image 322, function 0x16D8) is skipped at its no-frames exit, its buffers are left as they are\n");
+    }
+    if (!on) return 0;
+    const unsigned long long n = __atomic_add_fetch(&s_nrv_calls, 1, __ATOMIC_RELAXED);
+    if (aud_stats_due(&s_nrv_log, n)) fprintf(stderr, "[aud-reverb] 10s stats: %llu reverb call(s) skipped so far\n", n);
+    return 1;
+}
+
 __attribute__((constructor)) static void aud_fdn_register(void)
 {
     spu_native_register((int)AUD_IMAGE, AUD_LOOP, aud_fdn_hook);

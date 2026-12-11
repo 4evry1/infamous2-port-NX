@@ -22,7 +22,8 @@
  * OTHER DEALINGS IN THE SOFTWARE.
  *
  * Switches: PS3RECOMP_NATIVE_BC11 = 1 (default) on, 0 off, 2 compare with the SPU job (logs differences);
- * PS3_SPU_NATIVE=0 turns every rewrite off. Below: the source's own description. */
+ * PS3_SPU_NATIVE=0 turns every rewrite off; HZ_SHADOW_SIZE_CULL (off by default, see above cull()) adds a size cull to the
+ * shadow views only. Below: the source's own description. */
 /* inFAMOUS 2 (BCUS98125): the scene walker that builds the visible-object
  * draw list, natively.
  *
@@ -84,7 +85,7 @@ static inline uint32_t R32(const uint8_t* p) { return (uint32_t)p[0] << 24 | p[1
 static inline void P32(uint8_t* p, uint32_t v) { p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
 static inline void P16(uint8_t* p, uint32_t v) { p[0] = v >> 8; p[1] = v; }
 static inline u128 V4(uint32_t a, uint32_t b, uint32_t c, uint32_t d) { u128 v; v._u32[0] = a; v._u32[1] = b; v._u32[2] = c; v._u32[3] = d; return v; }
-static inline u128 LQB(const uint8_t* p) { return V4(R32(p), R32(p + 4), R32(p + 8), R32(p + 12)); }
+static inline __attribute__((unused)) u128 LQB(const uint8_t* p) { return V4(R32(p), R32(p + 4), R32(p + 8), R32(p + 12)); }
 #define F1   0x3F800000u
 #define FH   0x3F000000u
 
@@ -136,10 +137,11 @@ static inline int FBAD(F4 v, int lanes)
  * MXCSR. MXCSR's sticky flags become FPSR's (bc11_flags). */
 #define BC11_HOST_FLOAT 1
 #define BC11_A64 1
+#define BC11_J210 1   /* fp3c j210: the PS3_J210_FAST walk (below) exists on this float layer only */
 #include <arm_neon.h>
 #pragma clang fp contract(off)
 typedef float32x4_t F4;
-static inline F4 F4V(u128 u) { return vreinterpretq_f32_u32(vld1q_u32(u._u32)); }
+static inline __attribute__((unused)) F4 F4V(u128 u) { return vreinterpretq_f32_u32(vld1q_u32(u._u32)); }
 static inline F4 F4W(uint32_t a, uint32_t b, uint32_t c, uint32_t d) { const uint32_t w[4] = {a, b, c, d}; return vreinterpretq_f32_u32(vld1q_u32(w)); }
 #define FLANE(v, i) ((uint32_t)vgetq_lane_u32(vreinterpretq_u32_f32(v), (i)))
 static inline u128 F4U(F4 v) { u128 u; vst1q_u32(u._u32, vreinterpretq_u32_f32(v)); return u; }
@@ -158,9 +160,15 @@ static inline F4 FSEL(F4 a, F4 b, F4 m)   /* selb by each lane's sign bit, as bl
 }
 static inline F4 FABS(F4 a) { return vreinterpretq_f32_u32(vbicq_u32(vreinterpretq_u32_f32(a), vdupq_n_u32(0x80000000u))); }
 static inline F4 FCVT(int32_t a, int32_t b, int32_t c, int32_t d) { const int32_t w[4] = {a, b, c, d}; return vcvtq_f32_s32(vld1q_s32(w)); }
-static inline int GT0(F4 a, F4 b) { return vgetq_lane_u32(vcgtq_f32(a, b), 0) != 0; }
+/* lane 0 compared with FCMP and a branch on the flags, where the vector compare cost three more instructions (narrow, move to a general register, test) on the
+ * path to the branch. The empty asm keeps the compiler from turning the scalar compare back into the vector one. Sticky flags: FCMP raises IOC for a signaling NaN
+ * only, FCMGT for any NaN; a NaN reaches a compare only after an operation that overflowed or was invalid, whose OFC / IOC the walk's fallback test (run_model) reads. */
+static inline int GT0(F4 a, F4 b)
+{ float x = vgetq_lane_f32(a, 0), y = vgetq_lane_f32(b, 0); __asm__("" : "+w"(x), "+w"(y)); return x > y; }
 static inline int FBAD(F4 v, int lanes)   /* lanes (bit mask) holding an exponent-255 word */
 {
+    if (__builtin_constant_p(lanes) && lanes == 15)   /* some |word| >= 0x7F800000: the largest magnitude of the four */
+        return vmaxvq_u32(vbicq_u32(vreinterpretq_u32_f32(v), vdupq_n_u32(0x80000000u))) >= 0x7F800000u;
     const uint32x4_t e = vdupq_n_u32(0x7F800000u);
     const uint32x4_t m = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v), e), e);
     const uint32x4_t bit = {1u, 2u, 4u, 8u};
@@ -217,6 +225,7 @@ typedef struct {
     /* header fields */
     F4 cam, h70;
     uint32_t nplanes, cur1, lim1, cur2, lim2;
+    uint32_t view_flags, ratio0, shadow_on, shadow_ratio_culled, shadow_culled;   /* HZ_SHADOW_SIZE_CULL (shadow_view_setup) */
     /* walk state */
     X4 C;                     /* current transform, sp+0xD0 */
     uint32_t ctx0, ctx1;      /* sp+0x20: item base EA, instance EA */
@@ -230,13 +239,26 @@ typedef struct {
     uint32_t gb_lo, used_gbuf, stream_end, ticks;
     uint8_t gbuf[0x8000];
     uint8_t out[0x3C00];
+#ifdef BC11_J210
+    /* fp3c j210 (PS3_J210_FAST): see the block before bc11_worker. gbq is the bound QP() tests against: gb_lo for the walk below,
+     * a value no masked address reaches for the fast walk (the stream buffers are then read from the LS itself). */
+    uint32_t gbq;
+    uint32_t out_hw;          /* bytes of out[] that hold the LS copy / the model's data; the rest of the LS buffer is never touched */
+    uint32_t ulen[2];         /* bytes of each stream buffer slot saved in ubuf before the pops wrote through into the LS */
+    uint32_t gen;             /* generation of the BSP node cache: one per job */
+    uint32_t fastdone;        /* the state above is the fast walk's (publish_f), not the base walk's */
+    uint8_t ubuf[2][0x4000];
+    struct NCe { F4 pl; uint32_t wback, wfront, gen, pad; } nc[16384];   /* BSP node cache, by LS quad */
+#else
+    uint32_t gbq;
+#endif
 } J;
 
 /* ---------------- LS reads, exactly as the job's quadword loads ---------------- */
 static inline const uint8_t* QP(const J* j, uint32_t a)
 {
     a &= 0x3FFF0u;
-    return a - j->gb_lo < 0x8000u ? j->gbuf + (a - j->gb_lo) : j->ls + a;
+    return a - j->gbq < 0x8000u ? j->gbuf + (a - j->gbq) : j->ls + a;
 }
 /* lqx/lqd of the quad holding A, rotqby by B: the preferred word */
 static inline uint32_t FW(const J* j, uint32_t A, uint32_t B)
@@ -244,7 +266,12 @@ static inline uint32_t FW(const J* j, uint32_t A, uint32_t B)
     const uint8_t* q = QP(j, A); const uint32_t o = B & 15;
     return (uint32_t)q[o] << 24 | (uint32_t)q[(o + 1) & 15] << 16 | (uint32_t)q[(o + 2) & 15] << 8 | q[(o + 3) & 15];
 }
+#ifdef BC11_A64
+/* a quad as one vector load and a byte reverse of each word (the scalar form loaded and swapped four words, then moved them into a vector) */
+static inline F4 LQ(const J* j, uint32_t a) { return vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(QP(j, a)))); }
+#else
 static inline F4 LQ(const J* j, uint32_t a) { return F4V(LQB(QP(j, a))); }
+#endif
 /* the record field idioms (r = record LS address, 4-aligned) */
 #define BYTE1(r)  (FW(j, (r) + 1, (r) + 14) & 255)
 #define HALF2(r)  (FW(j, (r) + 2, (r) + 16) & 0xFFFF)
@@ -301,11 +328,17 @@ static uint32_t guest_atomic_add(J* j, uint32_t ea, uint32_t v)
  * center, byte 4 = extent shift, bytes 5-7 unsigned extent. */
 static void box_q(const J* j, uint32_t p, F4* mn, F4* mx)
 {
-    const uint32_t s0 = FW(j, p, p + 13) & 255, s1 = FW(j, p + 4, p + 17) & 255;
-    const int32_t c1 = (int8_t)(FW(j, p + 1, p + 14) & 255), c2 = (int8_t)(FW(j, p + 2, p + 15) & 255),
-                  c3 = (int8_t)(FW(j, p + 3, p + 16) & 255);
-    const int32_t e1 = (int32_t)(FW(j, p + 5, p + 18) & 255), e2 = (int32_t)(FW(j, p + 6, p + 19) & 255),
-                  e3 = (int32_t)(FW(j, p + 7, p + 20) & 255);
+    uint32_t s0, s1;
+    int32_t c1, c2, c3, e1, e2, e3;
+    if (!(p & 3)) {   /* the common case: two aligned words, four bytes each (every byte below is one of their bytes, as the FW of the byte's own address gave it) */
+        const uint32_t w0 = FW(j, p, p), w1 = FW(j, p + 4, p + 4);
+        s0 = w0 >> 24; c1 = (int8_t)(w0 >> 16); c2 = (int8_t)(w0 >> 8); c3 = (int8_t)w0;
+        s1 = w1 >> 24; e1 = (int32_t)((w1 >> 16) & 255); e2 = (int32_t)((w1 >> 8) & 255); e3 = (int32_t)(w1 & 255);
+    } else {
+        s0 = FW(j, p, p + 13) & 255; s1 = FW(j, p + 4, p + 17) & 255;
+        c1 = (int8_t)(FW(j, p + 1, p + 14) & 255); c2 = (int8_t)(FW(j, p + 2, p + 15) & 255); c3 = (int8_t)(FW(j, p + 3, p + 16) & 255);
+        e1 = (int32_t)(FW(j, p + 5, p + 18) & 255); e2 = (int32_t)(FW(j, p + 6, p + 19) & 255); e3 = (int32_t)(FW(j, p + 7, p + 20) & 255);
+    }
     const F4 c = FCVT(SHL(c1, s0), SHL(c2, s0), SHL(c3, s0), SHL(c3, s0));
     const F4 e = FCVT(SHL(e1, s1), SHL(e2, s1), SHL(e3, s1), SHL(e3, s1));
     *mx = FADD(c, e); *mn = FSUB(c, e);
@@ -342,10 +375,12 @@ static int bsp(J* j, uint32_t P, F4 mn, F4 mx, uint32_t n)
         const F4 a = FMUL(pl, mn1), b = FMUL(pl, mx1);
         const F4 hi = FSEL(b, a, FGT(a, b));
         if (GT0(FSPL(pl, 3), HSUM3(hi))) return 0;
-        N += FW(j, N + 16, 4) << 5;          /* rotqbyi 4 of the quad at N+16: w(N+0x14) */
+        N += R32(QP(j, N + 16) + 4) << 5;    /* rotqbyi 4 of the quad at N+16: w(N+0x14) */
     }
     uint32_t stk[BC11_BSPSTACK]; int sp = 0;
+#ifndef BC11_A64
     const F4 z = F4W(0, 0, 0, 0);
+#endif
     for (uint32_t it = 0; ; it++) {
         if (it > 1000000u) { j->fallback |= FB_BSP; return 0; }
         const F4 pl = LQ(j, N);
@@ -354,11 +389,20 @@ static int bsp(J* j, uint32_t P, F4 mn, F4 mx, uint32_t n)
         const F4 g = FGT(a, b);
         const F4 hi = FSEL(b, a, g), lo = FSEL(a, b, g);
         const F4 d = FSPL(pl, 3);
-        const F4 mind = FSUB(HSUM3(lo), d), maxd = FSUB(HSUM3(hi), d);    /* lanes 0 of r3 and its rotate */
-        const uint32_t wback = FW(j, N + 16, 0), wfront = FW(j, N + 16, 4);
+        const uint8_t* const lk = QP(j, N + 16);   /* the quad at N+16, read as FW(N+16, 0) and FW(N+16, 4) */
+        const uint32_t wback = R32(lk), wfront = R32(lk + 4);
         int front;
+#ifdef BC11_A64
+        /* The job's mind = HSUM3(lo) - d > 0 and 0 > maxd = HSUM3(hi) - d, as the aarch64 compiler has always made them: HSUM3(lo) > d, then
+         * d > HSUM3(hi) (the differences themselves are never formed, and the second sum only when the first test fails; the other float layers
+         * below keep the subtractions) */
+        if (GT0(HSUM3(lo), d)) front = 1;
+        else if (GT0(d, HSUM3(hi))) front = 0;
+#else
+        const F4 mind = FSUB(HSUM3(lo), d), maxd = FSUB(HSUM3(hi), d);    /* lanes 0 of r3 and its rotate */
         if (GT0(mind, z)) front = 1;
         else if (GT0(z, maxd)) front = 0;
+#endif
         else {                                  /* straddles: the back half later */
             if (wback) {
                 if (sp >= BC11_BSPSTACK) { j->fallback |= FB_BSP; return 0; }
@@ -379,6 +423,163 @@ static int bsp(J* j, uint32_t P, F4 mn, F4 mx, uint32_t n)
     }
 }
 
+/* HZ_SHADOW_SIZE_CULL=<0.001..0.5> (default off, read once): a size cull for shadow views only. The header's flag word (hdr+0x38, bits 0..5) is
+ * 0x29 for the camera view, 4 for the water clip view and 2 for the shadow casters in the captured jobs; exactly 2 means a shadow view. There the
+ * ratio the job already tests (hdr+0x78: a box is culled when dist^2 * ratio > size^2, size = its world box diagonal, dist = to the camera, ratio =
+ * threshold^2) is raised to at least threshold^2 and the job's own cull path does the rest: no other view, header lane or output format changes.
+ * Off under PS3RECOMP_NATIVE_BC11=2 (that mode compares with the SPU job). Counters, only when on: shadow_ratio_culled = boxes the ratio test culls
+ * in shadow views, shadow_culled = those the raised ratio rejects and the header's own ratio would have kept. Everything new is a noinline call with
+ * its gate inside, so the hot functions keep the control flow (and the PGO profile) they had with the setting off. */
+#define BC11_SHADOW_FLAG_BITS  0x3Fu
+#define BC11_SHADOW_FLAG_VALUE 0x02u
+static unsigned long long s_shadow_jobs, s_shadow_items, s_shadow_ratio_culled, s_shadow_culled, s_flag_jobs[64], s_flag_items[64];
+static uint32_t shadow_ratio_bits(void)   /* threshold^2 as float bits; 0 = off */
+{
+    static uint32_t bits, done, logged;
+    if (__builtin_expect(__atomic_load_n(&done, __ATOMIC_ACQUIRE), 1)) return __atomic_load_n(&bits, __ATOMIC_RELAXED);
+    const char* e = getenv("HZ_SHADOW_SIZE_CULL"); const char* m = getenv("PS3RECOMP_NATIVE_BC11");
+    const double t = e && *e ? atof(e) : 0.0;
+    uint32_t v = 0;
+    if (t >= 0.001 && t <= 0.5 && !(m && atoi(m) == 2)) { const float k = (float)(t * t); memcpy(&v, &k, sizeof v); }
+    if (e && *e && !__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED))
+        fprintf(stderr, "[bc11] HZ_SHADOW_SIZE_CULL=%s: %s\n", e, v ? "shadow views drop boxes under that fraction of their camera distance" : "ignored (outside 0.001..0.5, or PS3RECOMP_NATIVE_BC11=2)");
+    __atomic_store_n(&bits, v, __ATOMIC_RELAXED); __atomic_store_n(&done, 1, __ATOMIC_RELEASE);
+    return v;
+}
+/* HZ_SHADOW_CACHE_PROBE (engine/libs/video/shcache_probe.inc, read once, default off): counters of the shadow views for the far-cascade cache design.
+ * shprobe_setup_job runs from shadow_view_setup, before the walk reads its stream, and hashes what the walk will read (the root stream and the header
+ * fields that can change a cull) and reads the 148-byte view object there, as the cache would, before the walk; shprobe_count_job runs from
+ * shadow_count_job, once per native job, and reads it again after the walk so the probe can tell a change during the walk. The gate is inside both and
+ * nothing here changes what the job emits. */
+#include "ps3emu/shcache_probe.h"
+#define BC11_HDR_GROUP_MASK    0x10u
+#define BC11_HDR_GROUP_BYTES   0x20u
+#define BC11_HDR_NODE_COUNT    0x30u
+#define BC11_HDR_ROOT_BYTES    0x34u
+#define BC11_HDR_FLAGS         0x38u
+#define BC11_HDR_VIEW_CONSTANT 0x3Cu
+#define BC11_HDR_COUNTER       0x40u
+#define BC11_HDR_LOD_FIELDS    0x54u
+#define BC11_HDR_LOD_BYTES     0x2Cu
+#define BC11_HDR_HEIGHT_SCALE  0x70u
+#define BC11_HDR_MIN_SIZE_SQ   0x74u
+#define BC11_HDR_RATIO         0x78u
+#define BC11_HDR_CLIP_HEIGHT   0x7Cu
+#define BC11_HDR_CLIP_BYTES    0x80u
+#define BC11_HDR_CLIP_BYTE_COUNT 2u
+#define BC11_LOD_BANDS_LOGGED  7u
+#define BC11_STREAM_MAX_BYTES  0x8000u
+#define BC11_WORD_BYTES        4u
+#define BC11_BYTE_ROTATE       13u
+static int shprobe_read_view_object(uint32_t view_constant, uint8_t view_object[SHPROBE_VIEW_OBJECT_BYTES])
+{
+    const uint64_t first = (uint64_t)view_constant + SHPROBE_VIEW_OBJECT_FIRST_OFFSET;
+    if (first > UINT32_MAX || !ea_ok((uint32_t)first, SHPROBE_VIEW_OBJECT_BYTES)) return 0;
+    memcpy(view_object, vm_base + first, SHPROBE_VIEW_OBJECT_BYTES);
+    return 1;
+}
+static float shprobe_float_of_word(uint32_t word) { float value; memcpy(&value, &word, sizeof value); return value; }
+static uint32_t shprobe_ls_byte(const J* j, uint32_t address) { return FW(j, address, address + BC11_BYTE_ROTATE) & 255u; }
+static void shprobe_fill_header_image(const J* j, shprobe_setup_note* note)
+{
+    static const shprobe_header_range ranges[] = {
+        { BC11_HDR_GROUP_MASK, BC11_HDR_GROUP_BYTES }, { BC11_HDR_LOD_FIELDS, BC11_HDR_LOD_BYTES }, { BC11_HDR_CLIP_BYTES, BC11_HDR_CLIP_BYTE_COUNT } };
+    note->range_count = (uint32_t)(sizeof ranges / sizeof ranges[0]);
+    for (uint32_t range = 0; range < note->range_count; range++) {
+        note->ranges[range] = ranges[range];
+        for (uint32_t byte = 0; byte < ranges[range].byte_count; byte++)
+            note->header_image[note->header_image_bytes++] = (uint8_t)shprobe_ls_byte(j, j->hdr + ranges[range].header_offset + byte);
+    }
+}
+static void shprobe_hash_root_stream(const J* j, shprobe_setup_note* note)
+{
+    const uint32_t length = WORD(j->hdr, BC11_HDR_ROOT_BYTES);
+    const uint32_t hashed = length < BC11_STREAM_MAX_BYTES ? length : BC11_STREAM_MAX_BYTES;
+    uint64_t hash = shprobe_hash_word(SHPROBE_HASH_SEED, length);
+    for (uint32_t offset = 0; offset < hashed; offset += BC11_WORD_BYTES) hash = shprobe_hash_word(hash, FW(j, j->stream + offset, j->stream + offset));
+    note->stream_hash = hash;
+    note->stream_bytes = hashed;
+}
+static __attribute__((noinline)) void shprobe_setup_job(const J* j)
+{
+    if (!shprobe_enabled()) return;
+    uint8_t view_object[SHPROBE_VIEW_OBJECT_BYTES];
+    shprobe_setup_note note;
+    memset(&note, 0, sizeof note);
+    note.job_kind = SHPROBE_JOB_210;
+    note.view_flags = WORD(j->hdr, BC11_HDR_FLAGS);
+    note.is_shadow_view = (note.view_flags & BC11_SHADOW_FLAG_BITS) == BC11_SHADOW_FLAG_VALUE;
+    if (!note.is_shadow_view) return;
+    note.view_constant = WORD(j->hdr, BC11_HDR_VIEW_CONSTANT);
+    note.header_counter = WORD(j->hdr, BC11_HDR_COUNTER);
+    if (shprobe_read_view_object(note.view_constant, view_object)) note.view_object = view_object;
+    shprobe_fill_header_image(j, &note);
+    shprobe_hash_root_stream(j, &note);
+    shprobe_note_setup(&note);
+}
+static __attribute__((noinline)) void shprobe_log_far_header(const J* j)
+{
+    char radii[160] = ""; size_t length = 0;
+    for (uint32_t band = 0; band < BC11_LOD_BANDS_LOGGED && length < sizeof radii; band++)
+        length += (size_t)snprintf(radii + length, sizeof radii - length, " %g", shprobe_float_of_word(WORD(j->hdr, BC11_HDR_LOD_FIELDS + 4u * band)));
+    fprintf(stderr, "[shprobe] far view 0x%08X job 210 header: flags 0x%02X, ratio %g, minimum size^2 %g, height scale %g, clip height %g, clip bytes %u %u, lod radii%s, bsp nodes %u, root stream %u bytes\n",
+            WORD(j->hdr, BC11_HDR_VIEW_CONSTANT), WORD(j->hdr, BC11_HDR_FLAGS) & 0xFFu, shprobe_float_of_word(WORD(j->hdr, BC11_HDR_RATIO)),
+            shprobe_float_of_word(WORD(j->hdr, BC11_HDR_MIN_SIZE_SQ)), shprobe_float_of_word(WORD(j->hdr, BC11_HDR_HEIGHT_SCALE)),
+            shprobe_float_of_word(WORD(j->hdr, BC11_HDR_CLIP_HEIGHT)), shprobe_ls_byte(j, j->hdr + BC11_HDR_CLIP_BYTES),
+            shprobe_ls_byte(j, j->hdr + BC11_HDR_CLIP_BYTES + 1u), radii, WORD(j->hdr, BC11_HDR_NODE_COUNT), WORD(j->hdr, BC11_HDR_ROOT_BYTES));
+}
+static __attribute__((noinline)) void shprobe_count_job(const J* j)
+{
+    if (!shprobe_enabled()) return;
+    uint8_t view_object[SHPROBE_VIEW_OBJECT_BYTES];
+    shprobe_job_note note;
+    memset(&note, 0, sizeof note);
+    note.job_kind = SHPROBE_JOB_210;
+    note.view_flags = WORD(j->hdr, BC11_HDR_FLAGS);
+    note.is_shadow_view = (note.view_flags & BC11_SHADOW_FLAG_BITS) == BC11_SHADOW_FLAG_VALUE;
+    note.view_constant = WORD(j->hdr, BC11_HDR_VIEW_CONSTANT);
+    note.header_counter = WORD(j->hdr, BC11_HDR_COUNTER);
+    note.items_emitted = j->items_total;
+    if (note.is_shadow_view && shprobe_read_view_object(note.view_constant, view_object)) note.view_object = view_object;
+    shprobe_note_job(&note);
+    if (note.is_shadow_view && shprobe_claim_far_header_log(note.view_constant)) shprobe_log_far_header(j);
+}
+static __attribute__((noinline)) void shadow_view_setup(J* j)   /* after the header floats are loaded and checked; the gate is inside */
+{
+    shprobe_setup_job(j);
+    j->view_flags = FW(j, j->hdr + 0x30, 8); j->shadow_on = j->shadow_ratio_culled = j->shadow_culled = 0;
+    const uint32_t kbits = shadow_ratio_bits();
+    if (!kbits || (j->view_flags & BC11_SHADOW_FLAG_BITS) != BC11_SHADOW_FLAG_VALUE) return;
+    j->shadow_on = 1; j->ratio0 = FLANE(j->h70, 2);
+    if (GT0(F4W(kbits, kbits, kbits, kbits), FSPL(j->h70, 2))) j->h70 = FSET(j->h70, 2, kbits);
+}
+static __attribute__((noinline)) void shadow_count_ratio_test(J* j, F4 dist, F4 s)   /* called before the ratio test of every box that reaches it; the gate is inside */
+{
+    if (!j->shadow_on || !GT0(FMUL(FSPL(dist, 0), FSPL(j->h70, 2)), FSPL(s, 0))) return;
+    j->shadow_ratio_culled++;
+    const F4 k0 = F4W(j->ratio0, j->ratio0, j->ratio0, j->ratio0);
+    if (!(GT0(k0, F4W(0, 0, 0, 0)) && GT0(FMUL(FSPL(dist, 0), k0), FSPL(s, 0)))) j->shadow_culled++;
+}
+static __attribute__((noinline)) void shadow_count_job(const J* j)   /* once per job that did not fall back; the gate is inside */
+{
+    shprobe_count_job(j);
+    if (!shadow_ratio_bits()) return;
+    __atomic_fetch_add(&s_flag_jobs[j->view_flags & 63], 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&s_flag_items[j->view_flags & 63], j->items_total, __ATOMIC_RELAXED);
+    if (!j->shadow_on) return;
+    __atomic_fetch_add(&s_shadow_jobs, 1, __ATOMIC_RELAXED); __atomic_fetch_add(&s_shadow_items, j->items_total, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&s_shadow_ratio_culled, j->shadow_ratio_culled, __ATOMIC_RELAXED); __atomic_fetch_add(&s_shadow_culled, j->shadow_culled, __ATOMIC_RELAXED);
+}
+static __attribute__((noinline)) void shadow_print_stats(void)   /* totals since start, like the stats line: subtract the previous line for one 10 s window */
+{
+    if (!shadow_ratio_bits()) return;
+    char views[500] = ""; int v = 0;
+    for (int i = 0; i < 64 && v < (int)sizeof views - 40; i++)
+        if (s_flag_jobs[i]) v += snprintf(views + v, sizeof views - v, " %02X:%llu(%llu)", i, s_flag_jobs[i], s_flag_items[i]);
+    fprintf(stderr, "[bc11] shadow size cull: shadow-view jobs %llu, items %llu, boxes culled by the ratio test %llu, of which only by the rule %llu; jobs(items) by hdr+0x38 flags:%s\n",
+            s_shadow_jobs, s_shadow_items, s_shadow_ratio_culled, s_shadow_culled, v ? views : " none");
+}
+
 /* 0x4030: height clip, size and distance thresholds, then the BSP */
 static int cull(J* j, F4 mn, F4 mx, const X4* X)
 {
@@ -396,6 +597,7 @@ static int cull(J* j, F4 mn, F4 mx, const X4* X)
         F4 d = FMS_(FADD(wmn, wmx), F4W(FH, FH, FH, FH), j->cam);
         d = FSET(d, 2, FLANE(FMUL(FSPL(d, 2), FSPL(j->h70, 0)), 0));   /* height scaled by hdr+0x70 */
         const F4 dist = HSUM3(FMUL(d, d));
+        shadow_count_ratio_test(j, dist, s);
         if (GT0(FMUL(FSPL(dist, 0), FSPL(j->h70, 2)), FSPL(s, 0))) return 0;
     }
     return bsp(j, j->planes, wmn, wmx, j->nplanes) & 255;
@@ -617,13 +819,14 @@ static int op10_visible(J* j, uint32_t r)
 static __attribute__((noinline)) void walk(J* j)
 {
     const uint32_t ls1 = j->ls1;
-    j->gb_lo = ls1 + 0x4000u;
+    j->gb_lo = j->gbq = ls1 + 0x4000u;
     memcpy(j->gbuf, j->ls + j->gb_lo, 0x8000);
     memcpy(j->out, j->ls + j->ls2, sizeof j->out);
     memset(j->out, 0, 0x180);         /* 0x4414: memset(buf2, 0, 0x180) */
     const uint32_t H = j->hdr;
     j->cam = LQ(j, H); j->h70 = LQ(j, H + 0x70);
     if (FBAD(j->cam, 7) || FBAD(j->h70, 15)) { j->fallback |= FB_FLOAT; return; }
+    shadow_view_setup(j);
     j->nplanes = FW(j, H + 0x30, 0);
     j->cur1 = FW(j, H + 0x40, 4); j->lim1 = FW(j, H + 0x40, 8); j->cur2 = FW(j, H + 0x40, 12); j->lim2 = FW(j, H + 0x50, 0);
     /* the cursors' lines must be guest memory: the MFC refuses an atomic on
@@ -916,8 +1119,503 @@ static void check_layout(J* j)
     }
 }
 
+#ifdef BC11_J210
+/* ======================================================================================================================================
+ * PS3_J210_FAST (fp3c j210, 2026-12-06): the same walk, with less work around the same float operations. Default off: with the switch
+ * off the functions above run as before and nothing below is called.
+ *
+ *  1. The private copy of the stream buffers is gone. The pops write through into the LS itself (ctx->ls), after saving the bytes they
+ *     overwrite (ubuf, per slot, grown to the largest pop). The LS is then what the job's own LS would be, so every QP() read is a plain
+ *     LS read (gbq = a bound no masked address reaches) and the publish needs no 32 KB copy back. A job that is not published (a
+ *     fallback, a layout reject, a redo) gets its bytes back (j210_undo) before the SPU runs it. Reads outside the buffers see the same
+ *     bytes as before (the LS is not written there), reads inside them see what the pops wrote: the same bytes as the private copy.
+ *  2. out[] (the output buffer's private copy, 15 KB) is read from the LS lazily: out_hw bytes are valid, the rest of the LS buffer is
+ *     neither read nor written back. The header and the first batch need 0x380 bytes + the list rounded up to 128 bytes.
+ *  3. A record is read as bytes at ls + r when r is 4-aligned and not within 80 bytes of the end of the LS (every field of the job's
+ *     records is at its natural alignment then, and FW()'s quadword + rotate gives the same bytes). Otherwise walk_f gives up and the job is
+ *     redone from the start by the base walk (nothing outside J and the undo log has been touched).
+ *  4. The visibility BSP's nodes (plane quad, back and front words) are decoded once per job (a cache by LS quad, outside the stream
+ *     buffers, where the LS cannot change during the walk) instead of at every visit: no byte swap, no exponent-255 test, no QP() choice.
+ *     A node with an exponent-255 word is never cached: every visit takes the slow path and falls back as before.
+ * Check mode (PS3_J210_FAST=2) runs the base walk first, then the fast one on the same job, compares everything the publish would use
+ * and publishes the base result. ===================================================================================================== */
+static int s_j210;                                   /* 0 off, 1 on, 2 check */
+static unsigned long long s_j210_redo, s_j210_cmp, s_j210_bad, s_j210_fast;
+
+static inline F4 LQL(const uint8_t* p) { return vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(p))); }
+#define RH(k) ((uint32_t)rp[(k)] << 8 | rp[(k) + 1])
+#define RW(k) R32(rp + (k))
+
+static inline void out_ensure(J* j, uint32_t n)
+{
+    if (n > j->out_hw) { memcpy(j->out + j->out_hw, j->ls + j->ls2 + j->out_hw, n - j->out_hw); j->out_hw = n; }
+}
+
+/* box_q's aligned case on a pointer to the record's box (4 bytes of shifts and centers, 4 of extents) */
+static void box_q_l(const uint8_t* q, F4* mn, F4* mx)
+{
+    const uint32_t w0 = R32(q), w1 = R32(q + 4);
+    const uint32_t s0 = w0 >> 24, s1 = w1 >> 24;
+    const int32_t c1 = (int8_t)(w0 >> 16), c2 = (int8_t)(w0 >> 8), c3 = (int8_t)w0;
+    const int32_t e1 = (int32_t)((w1 >> 16) & 255), e2 = (int32_t)((w1 >> 8) & 255), e3 = (int32_t)(w1 & 255);
+    const F4 c = FCVT(SHL(c1, s0), SHL(c2, s0), SHL(c3, s0), SHL(c3, s0));
+    const F4 e = FCVT(SHL(e1, s1), SHL(e2, s1), SHL(e3, s1), SHL(e3, s1));
+    *mx = FADD(c, e); *mn = FSUB(c, e);
+}
+
+/* the node at N as the base bsp() reads it (the quad N & 0x3FFF0, then back and front from the quad after it); NULL = the plane has an
+ * exponent-255 word. A node outside the stream buffers goes into the cache. */
+static __attribute__((noinline)) const struct NCe* bsp_fill(J* j, uint32_t N, struct NCe* tmp)
+{
+    const uint32_t a = N & 0x3FFF0u, b = (a + 16u) & 0x3FFF0u;
+    const F4 pl = LQL(j->ls + a);
+    if (FBAD(pl, 15)) return NULL;
+    const uint8_t* const lk = j->ls + b;
+    struct NCe* e = (a - j->gb_lo >= 0x8000u && b - j->gb_lo >= 0x8000u) ? &j->nc[a >> 4] : tmp;
+    e->pl = pl; e->wback = R32(lk); e->wfront = R32(lk + 4);
+    if (e != tmp) e->gen = j->gen;
+    return e;
+}
+static inline const struct NCe* bsp_node(J* j, uint32_t N, struct NCe* tmp)
+{
+    const struct NCe* const e = &j->nc[(N & 0x3FFF0u) >> 4];
+    if (__builtin_expect(e->gen == j->gen, 1)) return e;
+    return bsp_fill(j, N, tmp);
+}
+
+/* bsp() on the node cache */
+static int bsp_f(J* j, uint32_t P, F4 mn, F4 mx, uint32_t n)
+{
+    if (!n) return 1;
+    const F4 mn1 = FSET(mn, 3, F1), mx1 = FSET(mx, 3, F1);
+    uint32_t N = P;
+    struct NCe tmp;
+    for (int k = 0; k < 4; k++) {
+        const struct NCe* const e = bsp_node(j, N, &tmp);
+        if (!e) { j->fallback |= FB_FLOAT; return 0; }
+        const F4 pl = e->pl;
+        const F4 a = FMUL(pl, mn1), b = FMUL(pl, mx1);
+        const F4 hi = FSEL(b, a, FGT(a, b));
+        if (GT0(FSPL(pl, 3), HSUM3(hi))) return 0;
+        N += e->wfront << 5;
+    }
+    uint32_t stk[BC11_BSPSTACK]; int sp = 0;
+    for (uint32_t it = 0; ; it++) {
+        if (it > 1000000u) { j->fallback |= FB_BSP; return 0; }
+        const struct NCe* const e = bsp_node(j, N, &tmp);
+        if (!e) { j->fallback |= FB_FLOAT; return 0; }
+        const F4 pl = e->pl;
+        const F4 a = FMUL(pl, mn), b = FMUL(pl, mx);
+        const F4 g = FGT(a, b);
+        const F4 hi = FSEL(b, a, g), lo = FSEL(a, b, g);
+        const F4 d = FSPL(pl, 3);
+        const uint32_t wback = e->wback, wfront = e->wfront;
+        int front;
+        if (GT0(HSUM3(lo), d)) front = 1;
+        else if (GT0(d, HSUM3(hi))) front = 0;
+        else {                                  /* straddles: the back half later */
+            if (wback) {
+                if (sp >= BC11_BSPSTACK) { j->fallback |= FB_BSP; return 0; }
+                stk[sp++] = N + (wback << 5);
+            }
+            front = 1;
+        }
+        if (front) {
+            if (!wfront) return 1;
+            N += wfront << 5;
+        } else {
+            N += wback << 5;
+            if (!wback) {
+                if (!sp) return 0;
+                N = stk[--sp];
+            }
+        }
+    }
+}
+
+/* cull() on bsp_f; the height-clip byte is hdr+0x81 (FW(hdr+0x80, 14) of a 16-aligned header) */
+static int cull_f(J* j, F4 mn, F4 mx, const X4* X)
+{
+    F4 wmn, wmx;
+    box_xform(mn, mx, X, &wmn, &wmx);
+    if (j->ls[((j->hdr + 0x80u) & 0x3FFF0u) + 1]) {
+        const F4 t = FSPL(j->h70, 3);
+        if (GT0(t, FSPL(wmx, 2))) return 0;
+        if (GT0(t, FSPL(wmn, 2))) wmn = FSET(wmn, 2, FLANE(j->h70, 3));
+    }
+    const F4 e = FSUB(wmx, wmn);
+    const F4 s = HSUM3(FMUL(e, e));
+    if (GT0(FSPL(j->h70, 1), FSPL(s, 0))) return 0;
+    if (GT0(FSPL(j->h70, 2), F4W(0, 0, 0, 0))) {
+        F4 d = FMS_(FADD(wmn, wmx), F4W(FH, FH, FH, FH), j->cam);
+        d = FSET(d, 2, FLANE(FMUL(FSPL(d, 2), FSPL(j->h70, 0)), 0));
+        const F4 dist = HSUM3(FMUL(d, d));
+        shadow_count_ratio_test(j, dist, s);
+        if (GT0(FMUL(FSPL(dist, 0), FSPL(j->h70, 2)), FSPL(s, 0))) return 0;
+    }
+    return bsp_f(j, j->planes, wmn, wmx, j->nplanes) & 255;
+}
+
+/* pop() with the GET written through into the LS (the bytes it overwrites saved first) */
+static int pop_f(J* j, int k)
+{
+    if (!j->qn) return 0;
+    const QE* e = &j->q[--j->qn];
+    Slot* s = &j->slot[k];
+    s->xf = e->xf; s->ctx0 = e->ctx0; s->ctx1 = e->ctx1; s->ea = e->ea; s->size = e->size; s->lod = e->lod;
+    s->lscur = s->lsbuf + (e->ea & 15);
+    const uint32_t ea = e->ea & ~15u, sz = ((e->ea & 15) + e->size + 15) & ~15u;
+    if (sz > 0x4000u) { j->fallback |= FB_GET; return 1; }
+    if (!sz) return 1;
+    if (!ea_ok(ea, sz)) {
+        if (!(j->fallback & FB_EA)) { j->bad_ea = ea; j->bad_size = sz; }
+        j->fallback |= FB_EA; return 1;
+    }
+    static const uint8_t edge_sig[16] = { 0, 0, 0, 0, 0x05, 0x00, 0x02, 0xD0, 0xBF, 0x80, 0, 0, 0x3F, 0x80, 0, 0 };
+    if (sz == 0x80 && !memcmp(vm_base + ea, edge_sig, 16)) { j->fallback |= FB_GET; return 1; }
+    const uint32_t slot = (s->lsbuf - j->gb_lo) >> 14;          /* 0: gb_lo, 1: gb_lo + 0x4000 */
+    uint8_t* const dst = (uint8_t*)j->ls + s->lsbuf;
+    if (sz > j->ulen[slot]) { memcpy(j->ubuf[slot] + j->ulen[slot], dst + j->ulen[slot], sz - j->ulen[slot]); j->ulen[slot] = sz; }
+    memcpy(dst, vm_base + ea, sz);
+    j->used_gbuf = 1;
+    return 1;
+}
+static void j210_undo(J* j)
+{
+    for (uint32_t k = 0; k < 2; k++)
+        if (j->ulen[k]) { memcpy((uint8_t*)j->ls + j->gb_lo + 0x4000u * k, j->ubuf[k], j->ulen[k]); j->ulen[k] = 0; }
+}
+
+static void close_batch_f(J* j)
+{
+    if (!j->n) return;
+    out_ensure(j, 0x380u + ((j->n * 8 + 127) & ~127u));
+    sort_into_out(j);
+    if (j->fallback) return;
+    if (j->nbatch == BC11_BATCHES) { j->fallback |= FB_BATCH; return; }
+    Batch* b = &j->batch[j->nbatch];
+    b->n = j->n; b->list_size = (j->n * 8 + 127) & ~127u;
+    memcpy(b->hdr, j->out + 0x180, 512);
+    if (!b->list) b->list = (uint8_t*)malloc(BC11_ITEMS * 8);
+    if (!b->list) { j->fallback |= FB_MEM; return; }
+    memcpy(b->list, j->out + 0x380, b->list_size);
+    j->nbatch++;
+    j->items_total += j->n;
+    j->n = 0;
+}
+static inline void emit_f(J* j, const uint8_t* rp)
+{
+    if (j->n + 1 > BC11_ITEMS) { close_batch_f(j); if (j->fallback) return; }
+    j->ib[j->n] = rp[1];
+    j->iw2[j->n] = j->ctx0 + (RH(2) << 4);
+    j->iw3[j->n] = j->ctx1;
+    j->n++;
+    if (j->n > j->maxn) j->maxn = j->n;
+}
+
+/* walk() on the above. Returns 0 when it met a record it does not read (see 3.): the caller undoes and runs walk(). */
+static __attribute__((noinline)) int walk_f(J* j)
+{
+    const uint32_t ls1 = j->ls1;
+    j->gb_lo = ls1 + 0x4000u;
+    j->gbq = 0x80000u;                                  /* QP(): the LS itself */
+    j->ulen[0] = j->ulen[1] = 0;
+    if (++j->gen == 0) { memset(j->nc, 0, sizeof j->nc); j->gen = 1; }
+    j->out_hw = 0;
+    out_ensure(j, 0x380u);
+    memset(j->out, 0, 0x180);
+    const uint32_t H = j->hdr;
+    j->cam = LQ(j, H); j->h70 = LQ(j, H + 0x70);
+    if (FBAD(j->cam, 7) || FBAD(j->h70, 15)) { j->fallback |= FB_FLOAT; return 1; }
+    shadow_view_setup(j);
+    j->nplanes = FW(j, H + 0x30, 0);
+    j->cur1 = FW(j, H + 0x40, 4); j->lim1 = FW(j, H + 0x40, 8); j->cur2 = FW(j, H + 0x40, 12); j->lim2 = FW(j, H + 0x50, 0);
+    if (!ea_ok(j->cur1 & ~127u, 128) || !ea_ok(j->cur2 & ~127u, 128)) {
+        j->bad_ea = j->cur1; j->bad_size = 128; j->fallback |= FB_EA; return 1;
+    }
+    P32(j->out + 0x180, FW(j, H + 0x30, 12));
+    P32(j->out + 0x184, FW(j, H + 0x40, 0));
+    j->out[0x18C] = (uint8_t)(FW(j, H + 0x80, 13) & 255);
+    j->out[0x18E] = j->out[0x18F] = 0;
+
+    X4 I4;
+    I4.x[0] = F4W(F1, 0, 0, 0); I4.x[1] = F4W(0, F1, 0, 0); I4.x[2] = F4W(0, 0, F1, 0); I4.x[3] = F4W(0, 0, 0, F1);
+    j->slot[0].xf = j->slot[1].xf = I4;
+    j->slot[0].lsbuf = ls1 + 0x4000u; j->slot[1].lsbuf = ls1 + 0x8000u;
+    j->C = I4; j->ctx0 = j->ctx1 = 0;
+    uint32_t lod = 7;
+    uint32_t r = j->stream, end = j->stream + FW(j, H + 0x30, 4);
+    j->stream_end = end;
+    int cur = 1, pre = 0;
+    for (;;) {
+        while (end > r) {
+            if (j->fallback) return 1;
+            if ((r & 3u) | (uint32_t)(r > 0x3FFB0u)) return 0;
+            const uint8_t* const rp = j->ls + r;
+            const uint32_t op = rp[0];
+            switch (op) {
+            case 0: { const uint32_t h = RH(2); if (!h) { j->fallback |= FB_SKIP0; return 1; } r += h; break; }
+            case 1: case 2: {
+                F4 mn, mx; box_q_l(rp + 4, &mn, &mx);
+                const int vis = cull_f(j, mn, mx, &j->C);
+                if (op == 1) r += vis ? 12 : 12 + RH(2);
+                else { if (vis) push(j, RH(2), RW(12), j->ctx0, j->ctx1, &j->C, lod); r += 16; }
+                break;
+            }
+            case 3: {
+                const int32_t x = (int16_t)RH(2), y = (int16_t)RH(4), z = (int16_t)RH(6);
+                const F4 c = FMUL(FCVT(x, y, z, 0), F4W(0x40800000u, 0x40800000u, 0x40800000u, 0x40800000u));
+                const uint32_t b = rp[1];
+                if (lod_in(j, b, lod, c, &j->C)) r += 12;
+                else r += 12 + RH(8);
+                break;
+            }
+            case 4: {
+                const int32_t x = (int16_t)RH(2), y = (int16_t)RH(4), z = (int16_t)RH(6);
+                const F4 c = FMUL(FCVT(x, y, z, 0), F4W(0x40800000u, 0x40800000u, 0x40800000u, 0x40800000u));
+                const uint32_t b = rp[1];
+                if (lod_in(j, b, lod, c, &j->C)) {
+                    const uint32_t l = lod & 255;
+                    push(j, RH(8), RW(12), j->ctx0, j->ctx1, &j->C, l > b ? b : l);
+                }
+                r += 16;
+                break;
+            }
+            case 6:
+                if (!mask_bit(j, rp[22])) {
+                    push(j, RH(20), RW(16), j->ctx0, j->ctx1, &j->C, lod);
+                    r += 24;
+                    break;
+                }
+                /* fall through */
+            case 5: {
+                const int32_t x = (int16_t)RH(2), y = (int16_t)RH(4), z = (int16_t)RH(6);
+                const F4 c = FMUL(FCVT(x, y, z, 0), F4W(0x40800000u, 0x40800000u, 0x40800000u, 0x40800000u));
+                const uint32_t b = rp[1];
+                if (lod_in(j, b, lod, c, &j->C)) {
+                    const uint32_t l = lod & 255;
+                    push(j, RH(8), RW(12), j->ctx0, j->ctx1, &j->C, l > b ? b : l);
+                } else
+                    push(j, RH(20), RW(16), j->ctx0, j->ctx1, &j->C, lod);
+                r += 24;
+                break;
+            }
+            case 7: emit_f(j, rp); r += 8; break;
+            case 10:
+                if (op10_visible(j, r)) push(j, RH(2), RW(4), j->ctx0, j->ctx1, &j->C, lod);
+                r += 24;
+                break;
+            case 15: {
+                const uint32_t ea = RW(8);
+                if (ea) push(j, 512, ea, j->ctx0, j->ctx1, &j->C, 7);
+                r += 12;
+                break;
+            }
+            case 16:
+                push(j, RH(2), RW(4), j->ctx0, j->ctx1, &j->C, 7);
+                r += 8;
+                break;
+            case 19: {
+                const int32_t x = (int16_t)RH(2), y = (int16_t)RH(4), z = (int16_t)RH(6);
+                const F4 c = FMUL(FCVT(x, y, z, 0), F4W(0x40800000u, 0x40800000u, 0x40800000u, 0x40800000u));
+                const uint32_t rw = RW(8);
+                if (FBAD(F4W(rw, 0, 0, 0), 1)) { j->fallback |= FB_FLOAT; return 1; }
+                if (sphere_in(j, rw, c, &j->C))
+                    push(j, RH(20), RW(12), j->ctx0, j->ctx1, &j->C, lod);
+                else
+                    push(j, RH(22), RW(16), j->ctx0, j->ctx1, &j->C, lod);
+                r += 24;
+                break;
+            }
+            case 8: case 9: r += FW(j, 0x6BE0 + 4 * op, 0x6BE0 + 4 * op); break;
+            case 11: {
+                const F4 R0 = F4W(RW(16), RW(20), RW(24), 0), R1 = F4W(RW(28), RW(32), RW(36), 0),
+                         R2 = F4W(RW(40), RW(44), RW(48), 0), T = F4W(RW(52), RW(56), RW(60), F1);
+                if (FBAD(R0, 7) || FBAD(R1, 7) || FBAD(R2, 7) || FBAD(T, 7)) { j->fallback |= FB_FLOAT; return 1; }
+                const X4* Cx = &j->C; X4 M;
+                M.x[3] = FADD(FMA_(Cx->x[2], FSPL(T, 2), FMA_(Cx->x[1], FSPL(T, 1), FMUL(Cx->x[0], FSPL(T, 0)))), Cx->x[3]);
+                M.x[0] = FMA_(Cx->x[2], FSPL(R0, 2), FMA_(Cx->x[1], FSPL(R0, 1), FMUL(Cx->x[0], FSPL(R0, 0))));
+                M.x[1] = FMA_(Cx->x[2], FSPL(R1, 2), FMA_(Cx->x[1], FSPL(R1, 1), FMUL(Cx->x[0], FSPL(R1, 0))));
+                M.x[2] = FMA_(Cx->x[2], FSPL(R2, 2), FMA_(Cx->x[1], FSPL(R2, 1), FMUL(Cx->x[0], FSPL(R2, 0))));
+                int vis = 1;
+                if (rp[1]) { F4 mn, mx; box_q_l(rp + 64, &mn, &mx); vis = cull_f(j, mn, mx, &M); }
+                if (vis) push(j, RH(2), RW(4), RW(8), RW(12), &M, lod);
+                r += 72;
+                break;
+            }
+            case 12: {
+                const F4 c = F4W(RW(8), RW(12), RW(16), RW(16));
+                if (FBAD(c, 7)) { j->fallback |= FB_FLOAT; return 1; }
+                const uint32_t b = rp[1];
+                if (lod_in(j, b, lod, c, &j->C)) {
+                    const uint32_t l = lod & 255;
+                    push(j, RH(2), RW(4), j->ctx0, j->ctx1, &j->C, l > b ? b : l);
+                }
+                r += 20;
+                break;
+            }
+            case 14: {
+                if (!mask_bit(j, rp[26])) {
+                    push(j, RH(24), RW(20), j->ctx0, j->ctx1, &j->C, lod);
+                    r += 28;
+                    break;
+                }
+            }   /* fall through */
+            case 13: {
+                const F4 c = F4W(RW(8), RW(12), RW(16), RW(16));
+                if (FBAD(c, 7)) { j->fallback |= FB_FLOAT; return 1; }
+                const uint32_t b = rp[1];
+                if (lod_in(j, b, lod, c, &j->C)) {
+                    const uint32_t l = lod & 255;
+                    push(j, RH(2), RW(4), j->ctx0, j->ctx1, &j->C, l > b ? b : l);
+                } else
+                    push(j, RH(24), RW(20), j->ctx0, j->ctx1, &j->C, lod);
+                r += 28;
+                break;
+            }
+            case 17: {
+                const F4 c = F4W(RW(4), RW(8), RW(12), RW(12));
+                if (FBAD(c, 7)) { j->fallback |= FB_FLOAT; return 1; }
+                const uint32_t b = rp[1];
+                if (lod_in(j, b, lod, c, &j->C)) r += 16;
+                else r += 16 + RH(2);
+                break;
+            }
+            case 18: {
+                const uint32_t ea = RW(4);
+                if (ea) {
+                    const uint32_t a = rp[1], b = rp[3];
+                    push(j, a * b + 8, ea, j->ctx0, j->ctx1, &j->C, 7);
+                }
+                r += 8;
+                break;
+            }
+            case 20: r += 8; break;
+            default: j->fallback |= FB_OP; j->bad_op = op; return 1;
+            }
+        }
+        if (j->fallback) return 1;
+        if (!pre && !pop_f(j, cur)) break;
+        const int other = 1 - cur;
+        pre = pop_f(j, other);
+        if (j->fallback) return 1;
+        j->C = j->slot[cur].xf; j->ctx0 = j->slot[cur].ctx0; j->ctx1 = j->slot[cur].ctx1;
+        r = j->slot[cur].lscur; end = r + j->slot[cur].size; lod = j->slot[cur].lod;
+        cur = other;
+    }
+    close_batch_f(j);
+    return 1;
+}
+
+static int run_model_f(J* j)
+{
+    const uint64_t cr = bc11_fpcr(), sr = bc11_fpsr();
+    bc11_set_fpcr(BC11_FPCR_FAST(cr));
+    bc11_set_fpsr(0);
+    const int ok = walk_f(j);
+    const uint64_t fl = bc11_fpsr();
+    bc11_set_fpsr(sr);
+    bc11_set_fpcr(cr);
+    if (ok && (fl & 0x5u)) j->fallback |= FB_FLOAT;
+    return ok;
+}
+
+/* publish() for the fast walk's state: the stream buffers are in the LS already, only the bytes of out[] that were used go back */
+static void publish_f(J* j)
+{
+    spu_context* ctx = j->ctx;
+    uint32_t line = 0;
+    for (uint32_t k = 0; k < j->nbatch; k++) {
+        Batch* b = &j->batch[k];
+        const uint32_t hea = guest_atomic_add(j, j->cur1, 512);
+        line = j->cur1;
+        if (hea == 0 || hea + 512 > j->lim1) {
+            memcpy(j->out + 0x190, b->hdr + 0x10, 496);
+            continue;
+        }
+        uint32_t lea = guest_atomic_add(j, j->cur2, b->list_size);
+        line = j->cur2;
+        if (lea + b->list_size > j->lim2) lea = 0;
+        if (!lea) memset(b->hdr + 0x10, 0, 496);
+        P32(b->hdr + 8, lea);
+        if (ea_ok(hea, 512)) guest_put(j, hea, b->hdr, 512);
+        memcpy(j->out + 0x180, b->hdr, 512);
+        if (lea) {
+            uint32_t left = b->list_size, o = 0, e = 0;
+            while (left) {
+                const uint32_t c = left > 16384 ? 16384 : left;
+                P32(j->out + 0xE0 + e, c); P32(j->out + 0xE4 + e, lea + o);
+                if (ea_ok(lea + o, c)) guest_put(j, lea + o, b->list + o, c);
+                o += c; left -= c; e += 8;
+            }
+        }
+    }
+    P32(j->out, j->ticks);
+    memcpy((uint8_t*)ctx->ls + j->ls2, j->out, j->out_hw);
+    if (line) memcpy(ctx->ls + 0x80, vm_base + (line & ~127u), 128);
+    for (uint32_t i = 0; i < j->maxn; i++) {
+        uint8_t* it = ctx->ls + j->ls3 + 16 * i;
+        it[0] = j->ib[i]; P32(it + 8, j->iw2[i]); P32(it + 12, j->iw3[i]);
+    }
+    j->ulen[0] = j->ulen[1] = 0;      /* the stream buffers stay as the pops left them */
+}
+
+/* check mode: what the publish would use, fast against base (b was run first; the LS holds the fast walk's stream buffers) */
+static int j210_same(const J* f, const J* b)
+{
+    if (f->fallback != b->fallback) return 1;
+    if (f->fallback) return 0;
+    if (f->nbatch != b->nbatch || f->items_total != b->items_total || f->maxn != b->maxn || f->used_gbuf != b->used_gbuf || f->n != b->n) return 2;
+    for (uint32_t k = 0; k < f->nbatch; k++) {
+        if (f->batch[k].n != b->batch[k].n || f->batch[k].list_size != b->batch[k].list_size) return 3;
+        if (memcmp(f->batch[k].hdr, b->batch[k].hdr, 512) || memcmp(f->batch[k].list, b->batch[k].list, f->batch[k].list_size)) return 3;
+    }
+    for (uint32_t i = 0; i < f->maxn; i++) if (f->ib[i] != b->ib[i] || f->iw2[i] != b->iw2[i] || f->iw3[i] != b->iw3[i]) return 4;
+    if (memcmp(f->out, b->out, f->out_hw) || memcmp(b->out + f->out_hw, f->ls + f->ls2 + f->out_hw, sizeof f->out - f->out_hw)) return 5;
+    if (f->used_gbuf && memcmp(f->ls + f->gb_lo, b->gbuf, 0x8000)) return 6;
+    if (f->cur1 != b->cur1 || f->lim1 != b->lim1 || f->cur2 != b->cur2 || f->lim2 != b->lim2 || f->stream_end != b->stream_end) return 7;
+    return 0;
+}
+
+/* The model of one job up to the publish: the J holding the result (j, or j2 in check mode); its fastdone says which publish. */
+static J* job_model(J* j, spu_context* ctx, J* j2)
+{
+    j->fastdone = 0;
+    if (s_j210 == 2 && j2) {
+        j2->fastdone = 0;
+        if (job_init(j2, ctx)) { run_model(j2); if (!j2->fallback) check_layout(j2); }
+        if (job_init(j, ctx)) {
+            const uint32_t gl = j->ls1 + 0x4000u;
+            memcpy(j->gbuf, j->ls + gl, 0x8000);              /* the stream buffers as the job found them (the fast walk does not use j->gbuf): the undo must give them back */
+            int bad = 0;
+            if (run_model_f(j)) {
+                if (!j->fallback) check_layout(j);
+                bad = j210_same(j, j2);
+                __atomic_fetch_add(&s_j210_cmp, 1, __ATOMIC_RELAXED);
+            } else __atomic_fetch_add(&s_j210_redo, 1, __ATOMIC_RELAXED);
+            j210_undo(j);
+            if (!bad && memcmp(j->gbuf, j->ls + gl, 0x8000)) bad = 8;
+            if (bad) { if (__atomic_add_fetch(&s_j210_bad, 1, __ATOMIC_RELAXED) <= 8) fprintf(stderr, "[bc11] j210 fast walk differs (%d): fallback %X / %X, %u batches, %u items\n", bad, j->fallback, j2->fallback, j2->nbatch, j2->items_total); }
+        }
+        return j2;
+    }
+    if (!job_init(j, ctx)) return j;
+    if (!run_model_f(j)) {                                     /* a record the fast walk does not read: the base walk from the start */
+        __atomic_fetch_add(&s_j210_redo, 1, __ATOMIC_RELAXED);
+        j210_undo(j);
+        if (job_init(j, ctx)) { run_model(j); if (!j->fallback) check_layout(j); }
+        return j;
+    }
+    if (!j->fallback) check_layout(j);
+    if (j->fallback) j210_undo(j);
+    else { j->fastdone = 1; __atomic_fetch_add(&s_j210_fast, 1, __ATOMIC_RELAXED); }
+    return j;
+}
+#endif /* BC11_J210 */
+
 #ifndef BC11_NO_RUNTIME
 static _Thread_local J* t_j;
+static _Thread_local J* t_j2;
 static _Thread_local int t_bypass;
 static int s_mode = -1;
 static unsigned long long s_native, s_fallback, s_cmp, s_bad, s_ns_nat, s_ns_spu, s_items;
@@ -945,6 +1643,10 @@ static void stats(void)
             s_items, s_mode == 2 ? "" : "\n");
     if (s_mode == 2) fprintf(stderr, ", compared %llu, differ %llu; per compared job native %.1f us, SPU %.1f us\n",
                              s_cmp, s_bad, s_cmp ? s_ns_nat / 1e3 / s_cmp : 0.0, s_cmp ? s_ns_spu / 1e3 / s_cmp : 0.0);
+#ifdef BC11_J210
+    if (s_j210) fprintf(stderr, "[bc11] j210 fast: %llu jobs, redone by the base walk %llu, checked %llu, differ %llu\n", s_j210_fast, s_j210_redo, s_j210_cmp, s_j210_bad);
+#endif
+    shadow_print_stats();
     if (s_ophist > 0) {
         char ops[600] = ""; int k = 0;
         for (int i = 0; i < 256 && k < (int)sizeof ops - 16; i++)
@@ -995,12 +1697,30 @@ static int bc11_worker(spu_context* ctx)
         fprintf(stderr, "[bc11] native scene walker: %s\n", s_mode == 2 ? "compare with the SPU job" : s_mode ? "on" : "off");
         const char* h = getenv("PS3RECOMP_BC11_OPHIST");
         s_ophist = h && atoi(h) > 0;
+#ifdef BC11_J210
+        /* PS3_J210_FAST (fp3c j210): 1 = the fast walk (see the block above job_model), 2 = check: the base walk and the fast walk on every
+         * job, compared, the base result published (the 10 s line counts them); 0 or unset = the base walk only, as before */
+        const char* f = getenv("PS3_J210_FAST");
+        int v = f ? atoi(f) : 0;
+        if (v && s_mode == 2) { v = 0; fprintf(stderr, "[bc11] PS3_J210_FAST ignored: PS3RECOMP_NATIVE_BC11=2 compares the SPU job with the base walk\n"); }
+        if (v < 0 || v > 2) v = 1;
+        if (v) fprintf(stderr, "[bc11] PS3_J210_FAST=%d: %s\n", v, v == 2 ? "check (base walk + fast walk compared, base result used)" :
+                       "fast walk (stream buffers in the LS, lazy output buffer, linear record reads, BSP node cache)");
+        __atomic_store_n(&s_j210, v, __ATOMIC_RELAXED);   /* one store, after the checks: another SPU thread never sees a half-decided value */
+#endif
     }
     if (!s_mode) return 0;
     if (!t_j) { t_j = (J*)calloc(1, sizeof(J)); if (!t_j) return 0; }
     J* j = t_j;
     stats();
     const uint64_t t0 = now_ns();
+#ifdef BC11_J210
+    if (s_j210) {
+        if (s_j210 == 2 && !t_j2) t_j2 = (J*)calloc(1, sizeof(J));
+        if (s_j210 == 2 && !t_j2) return 0;
+        j = job_model(j, ctx, t_j2);
+    } else
+#endif
     if (job_init(j, ctx)) { run_model(j); if (!j->fallback) check_layout(j); }
     const uint64_t t1 = now_ns();
     j->ticks = (uint32_t)((t1 - t0) * 798 / 10000);   /* 79.8 MHz timebase */
@@ -1036,6 +1756,10 @@ static int bc11_worker(spu_context* ctx)
         ctx->pc = ctx->gpr[0]._u32[0];
         return 1;
     }
+    shadow_count_job(j);
+#ifdef BC11_J210
+    if (j->fastdone) publish_f(j); else
+#endif
     publish(j);
     __atomic_fetch_add(&s_native, 1, __ATOMIC_RELAXED);
     __atomic_fetch_add(&s_items, j->items_total, __ATOMIC_RELAXED);

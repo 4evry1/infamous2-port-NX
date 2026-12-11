@@ -190,7 +190,30 @@ typedef struct spu_channel {
 /* Independently streamed code buffers resident at once (a job batch can stage
  * eight or nine relocatable modules beside the policy module). */
 #define SPU_RESIDENT_CODE_SLOTS 32   /* hz-0.131: 16 ran out for the audio relocmods at full detail (run92 "spu_code_slots FULL") */
+#ifndef SPU_IB_CACHE_SIZE   /* (the three sizes can be set by -D for a test build: tiny tables make the outer table answer real traffic) */
 #define SPU_IB_CACHE_SIZE 256   /* spu_indirect_branch inline cache entries (power of two) */
+#endif
+/* hz-0.141: a second, outer table behind the inline cache. A miss in the inline cache (two ways per set) probes the 4 ways of
+ * an outer set before the full resolution; the full resolution fills both. Sets are indexed by (pc >> 2). */
+#ifndef SPU_IB_OUTER_SETS
+#define SPU_IB_OUTER_SETS 256   /* power of two */
+#endif
+#ifndef SPU_IB_OUTER_WAYS
+#define SPU_IB_OUTER_WAYS 4
+#endif
+
+/* One branch-cache entry (32 bytes: 3 x 4 + 4 x 2 + 4 bytes, then an 8-byte pointer). See spu_context.ib_cache. */
+struct spu_context;
+typedef struct spu_ib_entry {
+    uint32_t pc, gen, reg_gen;
+    int16_t  img, ovl, task, slot;
+    uint32_t special;   /* bit 0: pc is a policy-mode service address (a hit needs !policy_mode); bit 1: the job-return address
+                         * (a hit needs policy_mode); bit 3: the full resolution that filled the entry set code_base (it came
+                         * from a relocatable slot's own module). Bits 0-1 are the gates of the cache-hit path that depend on
+                         * state outside the key; bit 3 is read on outer-table hits (spu_channels.c, spu_indirect_branch).
+                         * Fills what was padding: same layout. */
+    void (*fn)(struct spu_context*);
+} spu_ib_entry;
 
 typedef struct spu_context {
     /* 128 general-purpose 128-bit registers */
@@ -488,12 +511,12 @@ typedef struct spu_context {
      * entry whenever two hot targets shared an index (console run 52: a third of spu_indirect_branch's
      * samples on the entry's first load). img/ovl/task/slot fit 16 bits; a resolution with one that does
      * not is simply not cached. No alignment attribute: contexts come from malloc (16-byte aligned), and
-     * raising the struct's alignment would let the compiler assume more than it gets. */
-    struct {
-        uint32_t pc, gen, reg_gen;
-        int16_t  img, ovl, task, slot;
-        void (*fn)(struct spu_context*);
-    } ib_cache[SPU_IB_CACHE_SIZE / 2][2];
+     * raising the struct's alignment would let the compiler assume more than it gets.
+     * hz-0.141: the tables are used from a 64-byte aligned base inside these arrays (one set of slack each;
+     * spu_ib_l1 / spu_ib_outer in spu_channels.c), so a pair of ways is one cache line whatever the context's address:
+     * with the 16-byte alignment of malloc a pair straddled two lines in three contexts of four. */
+    spu_ib_entry ib_cache[SPU_IB_CACHE_SIZE / 2 + 1][2];
+    spu_ib_entry ib_outer[SPU_IB_OUTER_SETS + 1][SPU_IB_OUTER_WAYS];
     /* PS3_SPU_WAKE_DEFER (spu_coherency.c): host wakes a lock-line notifier
      * has queued for this context and not yet issued. The notifier counts one
      * up while it holds a stripe (so the context is still registered), issues

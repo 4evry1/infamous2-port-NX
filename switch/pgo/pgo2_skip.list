@@ -1,0 +1,6 @@
+# Functions left out of the pgo2 instrumentation (and so of the profile), for clang -fprofile-list (IR PGO = the [llvm] section).
+# Entries are matched by function NAME in every unit (function:<glob>=skip), so use this only for a name that is unique enough.
+# Empty on purpose: the three units where the Switch clang 22.1.8 crashed in AArch64 instruction selection (SelectionDAG::DeleteNode)
+# on instrumented functions are handled by GEN_UNIT_EXTRA in pgo2_build.py (-do-counter-promotion=false for those units).
+# Both the training and the use build pass this list.
+[llvm]

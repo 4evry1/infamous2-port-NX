@@ -7,6 +7,8 @@
                                                        native entry at the head of relocmod_00907980's function 0x30, the
                                                        statement the lifter's SPU_NATIVE_FILE emits for a function start
     python -I patch_lifted.py flt4 <spu_recomp.c>     the same for relocmod_008f4300's function 0x30 (aud_flt4_native.c)
+    python -I patch_lifted.py noreverb <spu_recomp.c> relocmod_0090ce80: the PS3_AUD_NOREVERB skip (aud_noreverb_skip in aud_fdn_native.c): one statement before
+                                                       the "no frames" test of the merged body 0x16D8 that takes its epilogue exit when the toggle is on
     (more function-head hooks: the HEADS table below)
     python -I patch_lifted.py gain <spu_recomp.c>     relocmod_00905b00: the native channel gain curve (aud_gain_native.c): a hook after the label
                                                        loc_00001328 of the float block in function 0x30 (the BLOCKS table below; the block's text
@@ -121,13 +123,27 @@ def patch_twin(src):
 HEADS = {
     "biquad": ("relocmod_00907980", 0x30, "aud_biquad_native.c", "native biquad filter bank"),
     "flt4": ("relocmod_008f4300", 0x30, "aud_flt4_native.c", "native four-state filter"),
+    "bits1068": ("relocmod_008f7300", 0x1068, "aud_bits_native.c", "native decoder bit-stream loop"),
+    "bitsef0": ("relocmod_008f7300", 0x0EF0, "aud_bits_native.c", "native decoder vector dequantiser"),
+    "bits1b78": ("relocmod_008f7300", 0x1B78, "aud_bits_native.c", "native decoder codebook run"),
+    "bits1888": ("relocmod_008f7300", 0x1888, "aud_bits_native.c", "native decoder two-channel codebook run"),
+    "out4398": ("relocmod_008f7300", 0x4398, "aud_out_native.c", "native decoder sample output"),
 }
+# a head native written from the lifted text states the digest of the statements it was written for (funcgen.py digest_of, hooks ignored): `#define <name> "<digest>"`
+# in its source; a lift whose function text differs stops the lift step instead of running a stale model
+HEAD_SHA = {"bits1068": "AUD_BIT1068_SHA", "bitsef0": "AUD_BITEF0_SHA", "bits1b78": "AUD_BIT1B78_SHA", "bits1888": "AUD_BIT1888_SHA", "out4398": "AUD_OUT4398_SHA"}
 
 
 def patch_head(src, mode):
     module, addr, native, what = HEADS[mode]
     mark = "switch/natives/audio/" + native
     fn = "void %s_spu_func_%08X(spu_context* ctx) {" % (module, addr)
+    if mode in HEAD_SHA:
+        import os, re as _re
+        want = _funcgen().digest_of(src.split("\n"), "%s_spu_func_%08X" % (module, addr))[0]
+        m = _re.search(r'#define %s "([0-9a-f]+)"' % HEAD_SHA[mode], open(os.path.join(os.path.dirname(os.path.abspath(__file__)), native)).read())
+        if not m or m.group(1) != want:
+            sys.exit("FAIL: the lifted %s_spu_func_%08X hashes to %s but %s says %s: the native's model of the function must be re-checked" % (module, addr, want, native, m and m.group(1)))
     hook = "    if (spu_native_entry(ctx, 0x%Xu)) { SPU_RET(ctx); }   /* %s (%s) */" % (addr, what, mark)
     lines = src.split("\n")
     at = [i for i, l in enumerate(lines) if l == fn]
@@ -360,9 +376,129 @@ def patch_dec(src):
     return "\n".join(lines)
 
 
+# ---- PS3_AUD_NOREVERB (aud_fdn_native.c, aud_noreverb_skip): the reverb module's own "no frames" exit taken on request ----------------------------
+# In the merged body of 0x16D8 the label loc_00001904 is followed by `if (r114.u16[0] == 0) goto loc_000042D0;` (r114 = halfword at byte 12 of the argument's
+# buffer header: the valid-frame count; loc_000042D0 = the epilogue). One statement goes between the label and that test; with the env value off it is a call
+# that returns 0. Idempotent; stops on any other text.
+NRV_LABEL = "loc_00001904:"
+NRV_TEST = "        if (ctx->gpr[114]._u16[0] == 0) goto loc_000042D0;"
+NRV_HOOK = ("    { extern int aud_noreverb_skip(void); if (__builtin_expect(aud_noreverb_skip(), 0)) goto loc_000042D0; }"
+            "   /* PS3_AUD_NOREVERB (switch/natives/audio/aud_fdn_native.c) */")
+
+
+def patch_noreverb(src):
+    lines = src.split("\n")
+    s, e = function_span(lines, 0x16D8)
+    lab = [i for i in range(s, e) if lines[i] == NRV_LABEL]
+    named = [i for i in range(s, e) if "aud_noreverb_skip" in lines[i]]
+    if len(lab) != 1:
+        sys.exit("FAIL: the merged body of 0x16D8 has %d %s labels (expected 1)" % (len(lab), NRV_LABEL))
+    if named:
+        if named != [lab[0] + 1] or lines[named[0]] != NRV_HOOK or lines[lab[0] + 2] != NRV_TEST:
+            sys.exit("FAIL: the noreverb hook of 0x16D8 is not where / what this patch makes it")
+        return src
+    if lines[lab[0] + 1] != NRV_TEST:
+        sys.exit("FAIL: the line after %s is not the expected no-frames test: %r" % (NRV_LABEL, lines[lab[0] + 1]))
+    if not any(l == "loc_000042D0:" for l in lines[s:e]):
+        sys.exit("FAIL: the merged body of 0x16D8 has no loc_000042D0 epilogue label")
+    return "\n".join(lines[:lab[0] + 1] + [NRV_HOOK] + lines[lab[0] + 1:])
+
+
+# ---- chunk-head hooks (aud_cbook_native.c): relocmod_008ff380 is lifted as ~290 chunk functions that hand over with SPU_DIRECT -----------------
+# A loop that crosses two chunks is hooked at the head of its first chunk: `if (spu_native_entry(ctx, KEY)) { SPU_DIRECT(ctx, <exit chunk>); }` (the native
+# ran the whole loop; the lifted code would end it by that very transfer), and at the head of the exit chunk the check run's guarded comparison hook.
+# The text of every chunk the native models must hash like AUD_CBOOK_*_SHA in the native (a different lift stops the lift step).
+CHUNKS = {
+    "cbookwalk": dict(module="relocmod_008ff380", entry=0xC24, target=0xC88, exit_key=0xC89, native="aud_cbook_native.c", what="native codebook tree walk",
+                      sha=((0xC24, "AUD_CBOOK_C24_SHA"), (0xBD0, "AUD_CBOOK_BD0_SHA")), module_sha="AUD_CBOOK_MODULE_SHA"),
+    "cbookmark": dict(module="relocmod_008ff380", entry=0xDF8, target=0xAF4, exit_key=0xAF5, native="aud_cbook_native.c", what="native codebook marker loop",
+                      sha=((0xDF8, "AUD_CBOOK_DF8_SHA"), (0xDD4, "AUD_CBOOK_DD4_SHA")), module_sha="AUD_CBOOK_MODULE_SHA"),
+}
+CHUNK_MODES = ("cbookwalk", "cbookmark")
+
+
+def module_digest(lines, module):
+    """digest of every function of the module (funcgen.py digest_of per function, hook lines ignored), for the proof that covers the module"""
+    import hashlib
+    fg = _funcgen()
+    lines = [l for l in lines if "g_h_stop" not in l]               # (the replay test's stop statements are not the lift's text)
+    names = [m.group(1) for m in (re.match(r"^void (%s_spu_func_[0-9A-F]+)\(spu_context\* ctx\) \{$" % module, l) for l in lines) if m]
+    h = hashlib.sha256()
+    for n in names:
+        h.update(("%s %s %d\n" % ((n,) + tuple(fg.digest_of(lines, n)))).encode())
+    return h.hexdigest()[:16]
+
+
+def patch_chunks(src, mode, twin=False):
+    """the entry hook at the head of the loop's first chunk and the check run's exit hook at the head of the exit chunk (twin: also a stop there, for the replay
+    test, which runs the standalone chunks and compares the state where the lifted loop hands over)"""
+    import os
+    c = CHUNKS[mode]
+    fn = "%s_spu_func_%08X"
+    lines = src.split("\n")
+    native = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), c["native"])).read()
+    for addr, macro in c["sha"]:
+        want = _funcgen().digest_of(lines, fn % (c["module"], addr))[0]
+        m = re.search(r'#define %s "([0-9a-f]+)"' % macro, native)
+        if not m or m.group(1) != want:
+            sys.exit("FAIL: the lifted %s hashes to %s but %s says %s: the native's model of the chunk must be re-checked" % (fn % (c["module"], addr), want, c["native"], m and m.group(1)))
+    if "module_sha" in c:        # the whole module: the lane proof (test/run_proof_cbook.sh) covers everything reachable from the loops' exits
+        m = re.search(r'#define %s "([0-9a-f]+)"' % c["module_sha"], native)
+        want = module_digest(lines, c["module"])
+        if not m or m.group(1) != want:
+            sys.exit("FAIL: the lifted %s hashes to %s but %s says %s: re-run test/run_proof_cbook.sh (chunklanes.py) on it, then update the digest" % (c["module"], want, c["native"], m and m.group(1)))
+    mark = "switch/natives/audio/" + c["native"]
+    entry = ("    if (spu_native_entry(ctx, 0x%Xu)) { SPU_DIRECT(ctx, (ctx->code_base + 0x%Xu), %s); }   /* %s (%s) */"
+             % (c["entry"], c["target"], fn % (c["module"], c["target"]), c["what"], mark))
+    exit_h = ("    { extern int g_aud_cbook_check; if (__builtin_expect(g_aud_cbook_check, 0)) (void)spu_native_entry(ctx, 0x%Xu); }   /* the check run's comparison (%s) */"
+              % (c["exit_key"], mark))
+    for addr, want_lines in ((c["entry"], [entry]), (c["target"], [exit_h] + ([STOP] if twin else []))):
+        head = "void %s(spu_context* ctx) {" % (fn % (c["module"], addr))
+        at = [i for i, l in enumerate(lines) if l == head]
+        if len(at) != 1:
+            sys.exit("FAIL: expected one definition of %s, found %d" % (fn % (c["module"], addr), len(at)))
+        s = at[0]
+        e = next(i for i in range(s + 1, len(lines)) if lines[i] == "}")
+        keys = ["spu_native_entry(ctx, 0x%Xu)" % c["entry"], "spu_native_entry(ctx, 0x%Xu)" % c["exit_key"], "g_h_stop"]
+        named = [i for i in range(s, e) if any(k in lines[i] for k in keys)]
+        have = [lines[i] for i in named]
+        if named != list(range(s + 1, s + 1 + len(named))):
+            sys.exit("FAIL: the hook statements of %s are not its first statements" % (fn % (c["module"], addr)))
+        if have == want_lines:
+            continue
+        if have and not (twin and have == want_lines[:-1] and want_lines[-1] == STOP):
+            sys.exit("FAIL: %s has hook line(s) %r, not the expected %r" % (fn % (c["module"], addr), have, want_lines))
+        lines = lines[:s + 1] + want_lines + lines[s + 1 + len(named):]
+    return "\n".join(lines)
+
+
+def patch_cbook(src, twin=False):
+    for m in CHUNK_MODES:
+        src = patch_chunks(src, m, twin)
+    return src
+
+
 if __name__ == "__main__":
     mode = sys.argv[1]
-    if mode == "merged":
+    if mode in ("cbook", "cbook-twin"):
+        p = sys.argv[2]
+        src = open(p, errors="replace").read()
+        new = patch_cbook(src, twin=mode == "cbook-twin")
+        if mode == "cbook-twin":
+            open(sys.argv[3], "w").write(new)
+        else:
+            if new != src:
+                open(p, "w").write(new)
+            print("audio cbook hooks:", "already there" if new == src else "added", "in", p)
+        sys.exit(0)
+    if mode == "noreverb":
+        p = sys.argv[2]
+        src = open(p, errors="replace").read()
+        new = patch_noreverb(src)
+        if new != src:
+            open(p, "w").write(new)
+        print("audio noreverb hook:", "already there" if new == src else "added", "in", p)
+    elif mode == "merged":
         p = sys.argv[2]
         src = open(p, errors="replace").read()
         new = patch_merged(src)

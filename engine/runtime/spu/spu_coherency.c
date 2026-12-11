@@ -22,10 +22,14 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stddef.h>
+#include <string.h>
+#include <time.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+extern uint8_t* vm_base;   /* the guest address space (the lock-line commands' memory) */
 
 /* PS3_COH_FAST (default 1 under __SWITCH__, 0 elsewhere; -DPS3_COH_FAST=1 turns it on in a host build; build the unit tests both ways):
  * the reservation walks that every lock-line command makes, without the cost the Switch's Cortex-A57 charges for them.
@@ -367,6 +371,72 @@ static inline int wake_defer_on(void)
     const int v = __atomic_load_n(&s_wake_defer, __ATOMIC_RELAXED);
     return __builtin_expect(v >= 0, 1) ? v : wake_defer_init();
 }
+/* ---------------------------------------------------------------------------
+ * PS3_SPU_WAKE_ELIDE (default 0; 1 = on; 2 = count only)
+ * hz-0.159: default off on the Switch too. Console A/B run122 (on) vs run123 (off), hz-0.158: spu_mfc_atomic_body was
+ * 2.2% / 2.6% of SPU worker busy with this and PS3_SPU_PUTLLC_SAME on, 1.6% / 2.0% with both off -- they cost more than
+ * they save on the A57.
+ * It acts only with PS3_SPU_PUTLLC_SAME=1: the owed mark is set by spu_coh_notify_write_same, which only a skipped
+ * (no-change) PUTLLC calls. With PUTLLC_SAME off, 1 and 2 print their mode below but change and count nothing.
+ *
+ * A PUTLLC that commits the bytes the line already holds (the SPURS kernel's workload select and poll write their
+ * line back unchanged in about nine passes of ten) still breaks every peer's reservation and raises SPU_EVENT_LR on
+ * it: that is guest-visible and stays exactly as it was (spu_coh_notify_write_same). What this switch changes is the
+ * HOST wake of a peer that is asleep in spu_ch_wait waiting for that event. The peer's reservation was valid, so the
+ * line held the bytes the peer had read when it went to sleep, and it holds them now: the pass the peer would run
+ * on waking reads the bytes it already decided on. The wake costs a syscall in the writer (about a third of the
+ * worker samples of the wake / yield classes in the console profiles) and a cold restart of the sleeper, which
+ * finds nothing to do and sleeps again.
+ *
+ * So the writer does not wake it. It records, in bit 1 of the peer's coh_parked word (bit 0 = asleep, see spu_ch_wait),
+ * that a wake is OWED, under the line's stripe. Every other notify of that line -- a PUTLLC that changes bytes, a
+ * PUTLLUC, a DMA PUT, a PPU store, a store-conditional, anything that goes through spu_coh_notify_write /
+ * _except / _from_ppu -- finds the mark on a context whose broken reservation still names the line (the dropped
+ * reservation word keeps its address), clears it and queues the usual deferred wake; and the sleeper's own 10 ms
+ * re-poll (spu_ch_wait) reads the event bit it already holds. The event bit, the dropped reservation, the order of
+ * every operation and the memory contents are as before; only WHEN a parked host thread resumes can differ, which
+ * is a legal schedule of a peer that was slow to run (a peer descheduled by the OS for a few milliseconds, as on a
+ * four-core console running eight threads, behaves the same way).
+ *
+ * The mark is set only after a full fence that follows the event raise, and only when the peer is seen parked: the
+ * same store-then-test pairing the deferred wake uses (spu_ch_wait stores coh_parked, fences, then tests the event;
+ * a notifier that sees the peer not parked is therefore seen by it, and the peer does not sleep).
+ * 2 = the old behaviour, plus a count of the wakes that 1 would have elided (a check for a first console run).
+ * -------------------------------------------------------------------------*/
+unsigned long g_spu_wake_same_brk;     /* reservations broken by a no-change PUTLLC (counted in mode 2 only) */
+unsigned long g_spu_wake_elided;       /* ... of which the peer was parked: host wake replaced by an owed mark (mode 1) / counted (mode 2) */
+unsigned long g_spu_wake_owed;         /* owed marks consumed: the wake a later notify of the line issued */
+static int s_wake_elide = -1;
+static __attribute__((noinline, cold)) int wake_elide_init(void)
+{
+    const char* e = getenv("PS3_SPU_WAKE_ELIDE");
+    int v = (e && *e) ? atoi(e) : 0;   /* hz-0.159: 0 on every build (was 1 under __SWITCH__; see above) */
+    if (v < 0 || v > 2) v = 0;
+    static int s_said;
+    if (!__atomic_exchange_n(&s_said, 1, __ATOMIC_ACQ_REL))
+        fprintf(stderr, "[spu-coh] wake elide (PS3_SPU_WAKE_ELIDE): %s\n",
+                v == 1 ? "on (a no-change PUTLLC marks a parked peer owed instead of waking it)" :
+                v == 2 ? "count only (every wake as before)" : "off");
+    __atomic_store_n(&s_wake_elide, v, __ATOMIC_RELAXED);
+    return v;
+}
+static inline int wake_elide_mode(void)
+{
+    const int v = __atomic_load_n(&s_wake_elide, __ATOMIC_RELAXED);
+    return __builtin_expect(v >= 0, 1) ? v : wake_elide_init();
+}
+static void coh_elide_report(void)
+{
+    fprintf(stderr, "[spu-coh] wake elide: %lu reservations broken by no-change PUTLLCs (mode 2 only), %lu of them with the peer parked (%s), %lu owed wakes issued by later notifies\n",
+            __atomic_load_n(&g_spu_wake_same_brk, __ATOMIC_RELAXED), __atomic_load_n(&g_spu_wake_elided, __ATOMIC_RELAXED),
+            wake_elide_mode() == 1 ? "elided" : "counted, still woken", __atomic_load_n(&g_spu_wake_owed, __ATOMIC_RELAXED));
+}
+static inline void coh_elide_count(unsigned long* ctr)
+{
+    const unsigned long n = __atomic_add_fetch(ctr, 1ul, __ATOMIC_RELAXED);
+    if (ctr == &g_spu_wake_elided && (n & 0xFFFFul) == 1) coh_elide_report();   /* the first one, then every 65536 */
+}
+
 static inline void coh_relax(void)
 {
 #if defined(_MSC_VER)
@@ -385,7 +455,7 @@ static __attribute__((noinline)) void coh_defer_flush(void)
         spu_context* c = d->c[--d->n];
         /* Only a thread that may be asleep needs the OS: a running or
          * spinning SPU reads its event bit itself (spu_ch_wait). */
-        if (__atomic_load_n(&c->coh_parked, __ATOMIC_SEQ_CST)) spu_ch_wake_sync(c);
+        if (__atomic_load_n(&c->coh_parked, __ATOMIC_SEQ_CST) & 1) spu_ch_wake_sync(c);
         __atomic_fetch_sub(&c->coh_wake_ref, 1, __ATOMIC_RELEASE);
     }
 }
@@ -551,6 +621,127 @@ static ps3_lim s_lim_coh_ppu = PS3_LIM_INIT("spu_coh_ppu", 256);
 #define COH_CTX_HI() __atomic_load_n(&s_coh_ctx_hi, __ATOMIC_ACQUIRE)
 
 unsigned long g_spu_lr_raise = 0;
+
+/* ---------------------------------------------------------------------------
+ * PS3_SPU_COH_FILTER (default 0 = off, behaviour as before; 1 = on; read once at the first use and cached): a presence filter in
+ * front of the context walk of a PPU store (spu_coh_notify_write_from_ppu -> notify_spus). The walk reads the reservation word of
+ * every registered context, cache lines those contexts' own cores write at every GETLLAR, and it runs on every PPU store to a
+ * line that was ever reserved (the bitmap is never cleared), most of them lines no context holds any more. The filter is a
+ * table of counters indexed by a hash of the 128-byte line: a context holds one token, the counter of the bucket of its latest
+ * GETLLAR. A PPU store whose line's counter is zero skips the walk.
+ *   - A token is taken (coh_filter_take) in spu_coh_reserve, which every GETLLAR calls before it reads the line and before it
+ *     publishes the reservation word: a read-modify-write of the bucket's counter, a swap of the context's held bucket, a full
+ *     fence, then the release of the bucket held before. Taking the same bucket again costs one load.
+ *   - A token is released only by the same context's next GETLLAR of another bucket (which dropped the old reservation first, RESV_DROP
+ *     precedes spu_coh_reserve at both GETLLAR sites), or when the context leaves the registry (spu_coh_unregister, spu_coh_forget_range).
+ *     A reservation that a notify broke keeps its token until then, so a counter is never below the number of live reservations
+ *     of its bucket; an unreleased token only makes later stores walk when they need not.
+ *   - Why a skipped walk is safe. A PPU store S writes the data, runs a full fence (the first statement of ppu_resv_clear, which
+ *     spu_coh_notify_write_from_ppu runs just before), then loads the counter. A GETLLAR G does its counter read-modify-write and a full
+ *     fence, then reads the line, then publishes. The two fences are totally ordered. G's fence first: S's load follows it and
+ *     sees G's token (still held, see above), so S walks as it always did. S's fence first: G's read of the line follows it and
+ *     sees S's data, so the reservation starts after the store and there is nothing to break, which is what a GETLLAR that follows
+ *     a store gets on the hardware. A counter that reads zero therefore never hides a reservation whose snapshot predates the store.
+ *     A GETLLAR that finds its bucket already held takes nothing and runs no fence of its own: the token has been held since an earlier
+ *     GETLLAR of the same context, whose read-modify-write and fence precede this read, so the counter was not zero at any point since.
+ *     This does not use the stripe, so it holds for stores made with or without it. The PUTLLC value compare against the snapshot and the
+ *     lost-reservation poll (spu_resv_lost_poll) stay behind it as before.
+ *   - The held-bucket cell of a slot is written by the context's own thread (take) and, with every stripe held, by the thread that removes
+ *     the context from the registry, as the registry slot itself is; the counters are atomics.
+ *   - Off whenever PS3_SPU_WAKE_ELIDE is 1: the owed wake a no-change PUTLLC leaves is paid by the next walk of the line.
+ * Only the walk of a PPU store is filtered; the notifies an SPU's PUTLLC / PUTLLUC / DMA PUT make walk as before.
+ * With the filter on, spu_coh_filter_stats counts the walks done and skipped, and a "[spu-coh] presence filter" line says so every 10 s.
+ * ---------------------------------------------------------------------------*/
+#define COH_FILTER_BUCKETS_LOG2  10u
+#define COH_FILTER_BUCKETS       (1u << COH_FILTER_BUCKETS_LOG2)
+#define COH_FILTER_REPORT_MS     10000
+#define COH_FILTER_FLUSH_MASK    63u
+static uint32_t s_coh_filter_cnt[COH_FILTER_BUCKETS];
+/* the bucket (plus one; 0 = none) a registry slot's context holds a token for, one host line per slot */
+static struct { uint32_t bucket_plus_one; char pad[124]; } __attribute__((aligned(128))) s_coh_held[SPU_COH_MAX_CTX];
+static struct { int v; char pad[60]; } __attribute__((aligned(64))) s_coh_filter_line = { -1, { 0 } };   /* -1 = not read yet */
+#ifdef _WIN32
+static __declspec(thread) unsigned t_coh_filter_calls, t_coh_filter_walked, t_coh_filter_skipped;
+#else
+static __thread unsigned t_coh_filter_calls, t_coh_filter_walked, t_coh_filter_skipped;
+#endif
+static unsigned long s_coh_filter_walked_total, s_coh_filter_skipped_total;     /* the threads' tallies, flushed */
+static unsigned long s_coh_filter_walked_last, s_coh_filter_skipped_last;       /* the totals at the previous report */
+static long long s_coh_filter_next_report_ms;
+
+static __attribute__((noinline, cold)) int coh_filter_init(void)
+{
+    const char* e = getenv("PS3_SPU_COH_FILTER");
+    int on = e && atoi(e) == 1;
+    const int elide_owes_wakes = on && wake_elide_mode() == 1;
+    if (elide_owes_wakes) on = 0;
+    static int s_said;
+    if (e && *e && !__atomic_exchange_n(&s_said, 1, __ATOMIC_ACQ_REL))
+        fprintf(stderr, "[spu-coh] presence filter (PS3_SPU_COH_FILTER): %s\n",
+                on ? "on (a PPU store to a line no context holds a token for skips the context walk)" :
+                elide_owes_wakes ? "off (PS3_SPU_WAKE_ELIDE=1: the walk pays the wakes it owes)" : "off");
+    __atomic_store_n(&s_coh_filter_line.v, on, __ATOMIC_RELAXED);
+    return on;
+}
+static inline int coh_filter_on(void)
+{
+    const int v = __atomic_load_n(&s_coh_filter_line.v, __ATOMIC_RELAXED);
+    return __builtin_expect(v >= 0, 1) ? v : coh_filter_init();
+}
+static inline uint32_t coh_filter_bucket(uint32_t ea)
+{
+    return ((ea >> SPU_COH_LINE_SHIFT) * 0x9E3779B1u) >> (32u - COH_FILTER_BUCKETS_LOG2);
+}
+/* The context in registry slot `slot` is about to read and reserve the line at `ea`: hold the line's bucket (see above). */
+static void coh_filter_take_slot(int slot, uint32_t ea)
+{
+    const uint32_t want = coh_filter_bucket(ea) + 1u;
+    if (__atomic_load_n(&s_coh_held[slot].bucket_plus_one, __ATOMIC_RELAXED) == want) return;
+    __atomic_fetch_add(&s_coh_filter_cnt[want - 1u], 1u, __ATOMIC_SEQ_CST);
+    const uint32_t old = __atomic_exchange_n(&s_coh_held[slot].bucket_plus_one, want, __ATOMIC_ACQ_REL);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (old) __atomic_fetch_sub(&s_coh_filter_cnt[old - 1u], 1u, __ATOMIC_RELEASE);
+}
+/* The context of registry slot `slot` has just been removed from the registry: it holds no token any more. */
+static __attribute__((noinline)) void coh_filter_release(int slot)
+{
+    if (__builtin_expect(!coh_filter_on(), 1)) return;
+    const uint32_t old = __atomic_exchange_n(&s_coh_held[slot].bucket_plus_one, 0u, __ATOMIC_ACQ_REL);
+    if (old) __atomic_fetch_sub(&s_coh_filter_cnt[old - 1u], 1u, __ATOMIC_RELEASE);
+}
+static long long coh_filter_now_ms(void)
+{
+#ifdef _WIN32
+    return (long long)GetTickCount64();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+#endif
+}
+/* Add this thread's tallies to the totals; the thread whose flush finds the report time past prints the line. */
+static __attribute__((noinline, cold)) void coh_filter_flush(void)
+{
+    const unsigned long walked = __atomic_add_fetch(&s_coh_filter_walked_total, t_coh_filter_walked, __ATOMIC_RELAXED);
+    const unsigned long skipped = __atomic_add_fetch(&s_coh_filter_skipped_total, t_coh_filter_skipped, __ATOMIC_RELAXED);
+    t_coh_filter_walked = 0;
+    t_coh_filter_skipped = 0;
+    const long long now = coh_filter_now_ms();
+    long long next = __atomic_load_n(&s_coh_filter_next_report_ms, __ATOMIC_RELAXED);
+    if (!next) { __atomic_compare_exchange_n(&s_coh_filter_next_report_ms, &next, now + COH_FILTER_REPORT_MS, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED); return; }
+    if (now < next || !__atomic_compare_exchange_n(&s_coh_filter_next_report_ms, &next, now + COH_FILTER_REPORT_MS, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        return;
+    fprintf(stderr, "[spu-coh] presence filter: PPU-store notifies in the last %.1f s: %lu walked the contexts, %lu skipped the walk (totals %lu / %lu)\n",
+            (double)(COH_FILTER_REPORT_MS + (now - next)) / 1000.0, walked - s_coh_filter_walked_last, skipped - s_coh_filter_skipped_last, walked, skipped);
+    s_coh_filter_walked_last = walked;
+    s_coh_filter_skipped_last = skipped;
+}
+void spu_coh_filter_stats(unsigned long* walked, unsigned long* skipped)
+{
+    coh_filter_flush();
+    *walked = __atomic_load_n(&s_coh_filter_walked_total, __ATOMIC_RELAXED);
+    *skipped = __atomic_load_n(&s_coh_filter_skipped_total, __ATOMIC_RELAXED);
+}
 
 /* A memory barrier executed on behalf of every thread of the process: when it
  * returns, each thread has passed a full barrier since this call began. The
@@ -810,10 +1001,12 @@ static __declspec(thread) int t_coh_slot_hint;
 static __thread int t_coh_slot_hint;
 #endif
 static void coh_register(spu_context* ctx);
+static __attribute__((noinline)) void coh_filter_take(spu_context* ctx, uint32_t ea);
 static inline __attribute__((always_inline)) void coh_reserve_inl(spu_context* ctx, uint32_t ea)
 {
     coh_mark_line(ea);
     if (!ctx) return;
+    coh_filter_take(ctx, ea);   /* PS3_SPU_COH_FILTER: a plain call, so that this function's control flow stays what it was */
     /* The hint is a slot index below SPU_COH_MAX_CTX (it is only ever set from one); this is a plain read of that one
      * slot. Found = the context is a member, which is all the scan below answers before it goes on to look for a free
      * slot. */
@@ -828,7 +1021,7 @@ const uint32_t* spu_coh_getllar_enter(spu_context* ctx, uint32_t ea)
 }
 static __attribute__((noinline)) void coh_register(spu_context* ctx)
 #else
-void spu_coh_reserve(spu_context* ctx, uint32_t ea)
+static void coh_reserve_register(spu_context* ctx, uint32_t ea)
 #endif
 {
 #if !PS3_COH_FAST
@@ -893,7 +1086,29 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
                  "receive lock-line events", s_coh_ctx_cap, ctx->spu_id);
 }
 
+/* PS3_SPU_COH_FILTER: the context is about to read and reserve the line at `ea`; it holds the line's bucket from here (see the comment at the
+ * filter). The first reservation of a context joins it to the registry first (the caller's own registration then finds it a member). */
+static __attribute__((noinline)) void coh_filter_take(spu_context* ctx, uint32_t ea)
+{
+    if (__builtin_expect(!coh_filter_on(), 1)) return;
+#if PS3_COH_FAST
+    if (__atomic_load_n(&s_coh_ctxs[t_coh_slot_hint], __ATOMIC_RELAXED) != ctx) coh_register(ctx);
+    const int slot = t_coh_slot_hint;
+    if (__atomic_load_n(&s_coh_ctxs[slot], __ATOMIC_RELAXED) != ctx) return;   /* the registry is full: nobody walks this context either */
+#else
+    int slot = 0;
+    while (slot < SPU_COH_MAX_CTX && __atomic_load_n(&s_coh_ctxs[slot], __ATOMIC_ACQUIRE) != ctx) slot++;
+    if (slot == SPU_COH_MAX_CTX) return;
+#endif
+    coh_filter_take_slot(slot, ea);
+}
+
 #if !PS3_COH_FAST
+void spu_coh_reserve(spu_context* ctx, uint32_t ea)
+{
+    coh_reserve_register(ctx, ea);
+    if (ctx) coh_filter_take(ctx, ea);
+}
 const uint32_t* spu_coh_getllar_enter(spu_context* ctx, uint32_t ea)
 {
     spu_coh_reserve(ctx, ea);
@@ -937,8 +1152,10 @@ void spu_coh_unregister(spu_context* ctx)
      * spu_coh_notify_write, reading a freed thread stack. */
     spu_lockline_lock();
     for (int i = 0; i < SPU_COH_MAX_CTX; i++)
-        if (__atomic_load_n(&s_coh_ctxs[i], __ATOMIC_RELAXED) == ctx)
+        if (__atomic_load_n(&s_coh_ctxs[i], __ATOMIC_RELAXED) == ctx) {
             __atomic_store_n(&s_coh_ctxs[i], NULL, __ATOMIC_RELEASE);
+            coh_filter_release(i);
+        }
     spu_lockline_unlock();
     /* PS3_SPU_WAKE_DEFER: a notifier that found ctx before it left (under a
      * stripe this lock waited for) may still be about to wake it. */
@@ -962,6 +1179,7 @@ void spu_coh_forget_range(uintptr_t lo, uintptr_t hi)
                 fprintf(stderr, "[spu-coh] leaked ctx %p (img=%d) dropped at thread exit\n",
                         (void*)c, ((spu_context*)c)->image_id);
             __atomic_store_n(&s_coh_ctxs[i], NULL, __ATOMIC_RELEASE);
+            coh_filter_release(i);
             spu_lockline_unlock();
             coh_wait_unpinned((spu_context*)c);   /* PS3_SPU_WAKE_DEFER, as in unregister */
             spu_lockline_lock();
@@ -1003,10 +1221,25 @@ static inline int coh_resv_break(spu_context* c, uint32_t line)
 #  define coh_resv_break spu_resv_break
 #endif
 
+/* PS3_SPU_WAKE_ELIDE: a context that a no-change PUTLLC of this line broke and left asleep carries an owed-wake mark
+ * (bit 1 of coh_parked) and a dropped reservation word that still names the line. A notify of the line that is not
+ * itself a no-change PUTLLC pays the wake it owes: clear the mark (once: the first notify to find it) and queue the
+ * deferred wake, which reaches the OS only if the context is still asleep when the notifier drops its stripes. */
+static inline void coh_owed_wake(spu_context* c, uint32_t line)
+{
+    if (((uint32_t)__atomic_load_n(&c->resv_word, __ATOMIC_RELAXED) & ~127u) != line) return;
+    if (!(__atomic_load_n(&c->coh_parked, __ATOMIC_RELAXED) & 2)) return;
+    if (__atomic_fetch_and(&c->coh_parked, ~2L, __ATOMIC_ACQ_REL) & 2) {
+        coh_elide_count(&g_spu_wake_owed);
+        coh_wake(c);
+    }
+}
+
 void spu_coh_notify_write_except(uint32_t ea, const void* self)
 {
     uint32_t line = ea & ~127u;
     ppu_resv_clear(line, -1);
+    const int owed_on = wake_elide_mode() == 1;
     const int hi = COH_CTX_HI();
     for (int i = 0; i < hi; i++) {
         spu_context* c = __atomic_load_n(&s_coh_ctxs[i], COH_SCAN_ORDER);
@@ -1015,11 +1248,14 @@ void spu_coh_notify_write_except(uint32_t ea, const void* self)
             spu_ev_raise(c, SPU_EVENT_LR);
             __atomic_fetch_add(&g_spu_lr_raise, 1ul, __ATOMIC_RELAXED);   /* raised under different stripes */
             coh_wake(c);
+        } else if (owed_on) {
+            coh_owed_wake(c, line);
         }
     }
 }
 
 static void notify_spus(uint32_t line);
+static void notify_spus_same(uint32_t line);
 
 void spu_coh_notify_write(uint32_t ea)
 {
@@ -1027,15 +1263,40 @@ void spu_coh_notify_write(uint32_t ea)
     notify_spus(ea & ~127u);
 }
 
+/* A PUTLLC that committed the bytes the line already held (spu_channels.c, atom_putllc): the same notify, and the
+ * same event, reservation and PPU-reservation effects as spu_coh_notify_write; only the host wake of a parked peer
+ * may be replaced by an owed mark (see PS3_SPU_WAKE_ELIDE above). */
+void spu_coh_notify_write_same(uint32_t ea)
+{
+    ppu_resv_clear(ea & ~127u, -1);
+    notify_spus_same(ea & ~127u);
+}
+
+/* PS3_SPU_COH_FILTER: the context walk of a PPU store, unless no context holds a token for the line's bucket (see the comment at
+ * the filter). Reached only from spu_coh_notify_write_from_ppu, right after ppu_resv_clear's full fence: the writer's half of the pair. */
+static __attribute__((noinline)) void notify_spus_from_ppu(uint32_t line)
+{
+    if (__builtin_expect(coh_filter_on(), 0)) {
+        const int nobody_holds_the_line = __atomic_load_n(&s_coh_filter_cnt[coh_filter_bucket(line)], __ATOMIC_RELAXED) == 0u;
+        if (nobody_holds_the_line) t_coh_filter_skipped++; else t_coh_filter_walked++;
+        if ((++t_coh_filter_calls & COH_FILTER_FLUSH_MASK) == 0) coh_filter_flush();
+        if (nobody_holds_the_line) return;
+    }
+    notify_spus(line);
+}
+
 /* A store by the current PPU thread: its own reservation survives it. */
 void spu_coh_notify_write_from_ppu(uint32_t ea)
 {
     ppu_resv_clear(ea & ~127u, t_ppu_slot);
-    notify_spus(ea & ~127u);
+    notify_spus_from_ppu(ea & ~127u);
 }
 
+/* The notify of a write that may have changed the line: break every live reservation of the line and raise SPU_EVENT_LR
+ * (guest-visible), queue the host wakes, and pay the wakes that earlier no-change notifies left owed (PS3_SPU_WAKE_ELIDE). */
 static void notify_spus(uint32_t line)
 {
+    const int owed_on = wake_elide_mode() == 1;
     const int hi = COH_CTX_HI();
     for (int i = 0; i < hi; i++) {
         /* A slot is cleared only under every stripe (spu_coh_unregister) and the caller holds this line's, so a
@@ -1062,6 +1323,52 @@ static void notify_spus(uint32_t line)
              * straggling store costs latency and not the wakeup itself.
              * PS3_SPU_WAKE_DEFER: issued once this thread drops its stripes. */
             coh_wake(c);
+        } else if (owed_on) {
+            coh_owed_wake(c, line);
+        }
+    }
+}
+
+/* The same notify for a PUTLLC that committed the bytes the line already held. Same break, same event, same counters; for a context that is
+ * ASLEEP and whose snapshot is the line, the host wake is replaced by an owed mark (mode 1) -- see PS3_SPU_WAKE_ELIDE. Mode 2 counts
+ * those and wakes as before; mode 0 is notify_spus. (SPU_PUTLLC_WHY sends every command down the full path, which never calls this.) */
+static void notify_spus_same(uint32_t line)
+{
+    const int mode = wake_elide_mode();
+    spu_context* brk[COH_DEFER_MAX];                  /* the contexts whose reservation this notify broke */
+    int nbrk = 0;
+    const int hi = COH_CTX_HI();
+    for (int i = 0; i < hi; i++) {
+        spu_context* c = __atomic_load_n(&s_coh_ctxs[i], COH_SCAN_ORDER);   /* see notify_spus */
+        if (!c) continue;
+        if (coh_resv_break(c, line)) {
+            spu_ev_raise(c, SPU_EVENT_LR);
+            __atomic_fetch_add(&g_spu_lr_raise, 1ul, __ATOMIC_RELAXED);   /* raised under different stripes */
+            if (mode == 2) {                      /* the check mode: count what mode 1 would have done, wake as before */
+                __atomic_fetch_add(&g_spu_wake_same_brk, 1ul, __ATOMIC_RELAXED);
+                if (__atomic_load_n(&c->coh_parked, __ATOMIC_RELAXED) & 1) coh_elide_count(&g_spu_wake_elided);
+            }
+            if (mode == 1 && nbrk < COH_DEFER_MAX) brk[nbrk++] = c;
+            else coh_wake(c);
+        }
+    }
+    if (nbrk) {
+        /* The event raises above, then a full fence, then the reads of coh_parked: the other half of spu_ch_wait's
+         * store-then-test (it stores coh_parked, fences, then reads the event). A context seen parked is owed a wake;
+         * one seen not parked finds the event itself before it sleeps. */
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        for (int k = 0; k < nbrk; k++) {
+            spu_context* c = brk[k];
+            if (!(__atomic_load_n(&c->coh_parked, __ATOMIC_RELAXED) & 1)) continue;       /* not asleep: it reads its event itself */
+            /* Owe the wake only if the line holds what the sleeper last read. Its reservation was valid, so nobody else wrote
+             * the line since its GETLLAR -- but its OWN DMA PUT does not break its own reservation (spu_coh_notify_write_except),
+             * so the snapshot can be older than the line; then the pass a wake starts would read different bytes: wake it. */
+            if (!memcmp(c->resv_line, vm_base + line, 128)) {
+                __atomic_fetch_or(&c->coh_parked, 2L, __ATOMIC_ACQ_REL);
+                coh_elide_count(&g_spu_wake_elided);
+            } else {
+                coh_wake(c);
+            }
         }
     }
 }

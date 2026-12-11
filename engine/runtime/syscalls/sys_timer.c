@@ -13,6 +13,34 @@
 #include <stdatomic.h> /* PS3_TB_SCALE: the scaled clock's lock */
 #include <stdlib.h>
 
+#ifdef __SWITCH__
+#include "ps3emu/rsx_ref_wake.h"
+#include "cellGcmSys.h"
+#include "../memory/guest_mem_atomic.h"
+
+static bool rsx_ref_wait_from_usleep(const ppu_context *ctx, uint64_t usec)
+{
+    enum { MAIN_THREAD_ID = 1, RSX_REF_WAIT_LR = 0x0013C280, RSX_REF_SLEEP_US = 5 };
+    if (usec != RSX_REF_SLEEP_US || ctx->thread_id != MAIN_THREAD_ID ||
+        ctx->lr != RSX_REF_WAIT_LR || !hz_rsx_ref_enabled() || !vm_base)
+        return false;
+
+    /* The lifted poll reads the control pointer through r28 and compares
+     * its reference to r31 with a signed, wrapping 32-bit subtraction. */
+    const uint64_t holder = ctx->gpr[28];
+    if (holder < VM_MAIN_MEM_BASE ||
+        holder > VM_MAIN_MEM_BASE + VM_MAIN_MEM_SIZE - sizeof(uint32_t) ||
+        holder % sizeof(uint32_t))
+        return false;
+    const uint32_t control = cellGcm_control_guest_addr();
+    if (__builtin_bswap32(gm_load32(vm_to_host((uint32_t)holder))) != control)
+        return false;
+
+    return hz_rsx_ref_wait(vm_to_host(control + offsetof(CellGcmControl, ref)),
+                           (uint32_t)ctx->gpr[31], cellGcm_ref_pending);
+}
+#endif
+
 /* ---------------------------------------------------------------------------
  * Globals
  * -----------------------------------------------------------------------*/
@@ -148,8 +176,9 @@ static void write_be64(uint32_t addr, uint64_t val)
  * sys_timer_usleep
  *
  * r3 = microseconds
+ * (sys_timer_usleep itself is below: it times this body for PS3_USLEEP_CENSUS)
  * -----------------------------------------------------------------------*/
-int64_t sys_timer_usleep(ppu_context* ctx)
+static int64_t sys_timer_usleep_body(ppu_context* ctx)
 {
     uint64_t usec = LV2_ARG_U64(ctx, 0);
     { extern unsigned long long ps3_qpc_us(void);
@@ -295,6 +324,9 @@ int64_t sys_timer_usleep(ppu_context* ctx)
      * sync row until an SPU write to it makes the loop's exit condition true, or PS3_MAIN_JOBWAIT_US passes. The
      * loop re-checks the condition itself, so only the timing of the return changes. Off: one call that returns 0. */
     if (ps3_jobwait_usleep(ctx, usec)) return CELL_OK;
+#ifdef __SWITCH__
+    if (rsx_ref_wait_from_usleep(ctx, usec)) return CELL_OK;
+#endif
 
 #ifdef _WIN32
     /* PS3_USLEEP_EARLY_US=<m> (default 250; 0 = the two timer paths below as they
@@ -513,6 +545,115 @@ int64_t sys_timer_usleep(ppu_context* ctx)
 #endif
 
     return CELL_OK;
+}
+
+/* PS3_USLEEP_CENSUS=<s> (default 0 = off): every usleep is timed and charged to its guest thread and call site
+ * (ctx->lr: the lifted code issues the syscall inline, so lr is the caller's own address, as the poll sites of
+ * ps3_jobwait.c show). Every <s> seconds one [usleep-census] line lists the window's 16 sites that slept longest:
+ * calls, wall time inside sys_timer_usleep (including PS3_MAIN_JOBWAIT's parked waits and the Horizon short-sleep
+ * lengthening) and the time the guest asked for. It says which waits fill a thread's frame. Measurement only.
+ * 256 sites are kept; more are counted as dropped. */
+#define USC_N 256u
+typedef struct { uint64_t key, calls, us, asked_us; } usc_cell;   /* key = 1 << 63 | tid << 32 | lr; 0 = free */
+static usc_cell s_usc[USC_N];
+static uint64_t s_usc_dropped, s_usc_next_us, s_usc_start_us;
+
+static void usc_add(uint32_t tid, uint32_t lr, uint64_t us, uint64_t asked_us)
+{
+    const uint64_t key = (1ull << 63) | ((uint64_t)(tid & 0x7FFFFFFFu) << 32) | lr;
+    const uint32_t h = (uint32_t)((key * 0x9E3779B97F4A7C15ull) >> 56);
+    for (uint32_t i = 0; i < USC_N; i++) {
+        usc_cell* c = &s_usc[(h + i) & (USC_N - 1u)];
+        uint64_t k = __atomic_load_n(&c->key, __ATOMIC_ACQUIRE);
+        if (k == 0) {
+            uint64_t z = 0;
+            k = __atomic_compare_exchange_n(&c->key, &z, key, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? key : z;
+        }
+        if (k != key) continue;
+        __atomic_fetch_add(&c->calls, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&c->us, us, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&c->asked_us, asked_us, __ATOMIC_RELAXED);
+        return;
+    }
+    __atomic_fetch_add(&s_usc_dropped, 1, __ATOMIC_RELAXED);
+}
+
+static void usc_tick(uint64_t now_us, uint32_t every_s)
+{
+    uint64_t due = __atomic_load_n(&s_usc_next_us, __ATOMIC_RELAXED);
+    if (due == 0) {   /* the first call starts the clock */
+        uint64_t z = 0;
+        if (__atomic_compare_exchange_n(&s_usc_next_us, &z, now_us + (uint64_t)every_s * 1000000ull, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            s_usc_start_us = now_us;
+        return;
+    }
+    if (now_us < due) return;
+    if (!__atomic_compare_exchange_n(&s_usc_next_us, &due, now_us + (uint64_t)every_s * 1000000ull, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        return;
+    /* only the thread that moved the deadline gets here: the `prev` copies and the snapshot need no lock */
+    static uint64_t p_calls[USC_N], p_us[USC_N], p_asked[USC_N], p_t;
+    static usc_cell snap[USC_N];   /* one read of every cell: the line and the next `prev` come from the same moment */
+    for (uint32_t i = 0; i < USC_N; i++) {
+        snap[i].key = __atomic_load_n(&s_usc[i].key, __ATOMIC_RELAXED);
+        snap[i].calls = __atomic_load_n(&s_usc[i].calls, __ATOMIC_RELAXED);
+        snap[i].us = __atomic_load_n(&s_usc[i].us, __ATOMIC_RELAXED);
+        snap[i].asked_us = __atomic_load_n(&s_usc[i].asked_us, __ATOMIC_RELAXED);
+    }
+    uint32_t top[16]; uint64_t top_us[16]; int n = 0;
+    uint32_t sites = 0;
+    for (uint32_t i = 0; i < USC_N; i++) {
+        const uint64_t d = snap[i].us - p_us[i];
+        if (!snap[i].key || !d) continue;
+        sites++;
+        int k;
+        if (n < 16) k = n++;
+        else { if (top_us[15] >= d) continue; k = 15; }
+        top[k] = i; top_us[k] = d;
+        while (k > 0 && top_us[k - 1] < top_us[k]) {
+            const uint32_t ti = top[k - 1]; const uint64_t tu = top_us[k - 1];
+            top[k - 1] = top[k]; top_us[k - 1] = top_us[k]; top[k] = ti; top_us[k] = tu; k--;
+        }
+    }
+    char buf[2400]; int o = 0;
+    o += snprintf(buf + o, sizeof buf - (size_t)o, "[usleep-census] t=%llus last %llu ms: %u sites slept (dropped %llu) | top by wall time "
+                  "(tid lr: calls, ms slept, ms asked):", (unsigned long long)((now_us - s_usc_start_us) / 1000000ull),
+                  (unsigned long long)((now_us - (p_t ? p_t : s_usc_start_us)) / 1000ull), sites,
+                  (unsigned long long)__atomic_load_n(&s_usc_dropped, __ATOMIC_RELAXED));
+    for (int j = 0; j < n && o < (int)sizeof buf - 100; j++) {
+        const uint32_t i = top[j];
+        const uint64_t key = snap[i].key, calls = snap[i].calls, asked = snap[i].asked_us;
+        o += snprintf(buf + o, sizeof buf - (size_t)o, " | %u 0x%08X: %llu, %llu, %llu", (unsigned)((key >> 32) & 0x7FFFFFFFu), (unsigned)key,
+                      (unsigned long long)(calls - p_calls[i]), (unsigned long long)(top_us[j] / 1000ull),
+                      (unsigned long long)((asked - p_asked[i]) / 1000ull));
+    }
+    fprintf(stderr, "%s\n", buf);
+    fflush(stderr);
+    for (uint32_t i = 0; i < USC_N; i++) { p_calls[i] = snap[i].calls; p_us[i] = snap[i].us; p_asked[i] = snap[i].asked_us; }
+    p_t = now_us;
+}
+
+int64_t sys_timer_usleep(ppu_context* ctx)
+{
+    static int s_every = -1;   /* PS3_USLEEP_CENSUS seconds; 0 = off */
+    int every = __atomic_load_n(&s_every, __ATOMIC_RELAXED);
+    if (__builtin_expect(every < 0, 0)) {
+        const char* e = getenv("PS3_USLEEP_CENSUS");
+        const int v = e ? atoi(e) : 0;
+        int unset = -1;
+        if (__atomic_compare_exchange_n(&s_every, &unset, v > 0 ? v : 0, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && v > 0)
+            fprintf(stderr, "[usleep-census] ON: every usleep timed by guest thread and call site, a line every %d s (PS3_USLEEP_CENSUS)\n", v);
+        every = __atomic_load_n(&s_every, __ATOMIC_RELAXED);   /* one banner: only the thread that set it prints */
+    }
+    if (!every) return sys_timer_usleep_body(ctx);
+    extern unsigned long long ps3_qpc_us(void);
+    const uint64_t asked = LV2_ARG_U64(ctx, 0);
+    const uint32_t lr = (uint32_t)ctx->lr, tid = (uint32_t)ctx->thread_id;
+    const uint64_t t0 = ps3_qpc_us();
+    const int64_t rc = sys_timer_usleep_body(ctx);
+    const uint64_t t1 = ps3_qpc_us();
+    usc_add(tid, lr, t1 - t0, asked);
+    usc_tick(t1, (uint32_t)every);
+    return rc;
 }
 
 /* ---------------------------------------------------------------------------

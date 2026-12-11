@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "ppu_vmx.h"
+#include "ppu_vmx_neon_selftest.h"   /* main-hot2: the other NEON forms of ppu_vmx_neon.h against their scalar forms */
 
 #ifndef PPU_VMX_NEON
 long hz_vmx_selftest(long vectors, long* checked) { (void)vectors; *checked = 0; return 0; }
@@ -100,6 +101,12 @@ long hz_vmx_selftest(long vectors, long* checked) {
         }
     }
     *checked = n;
+    {   /* the NEON forms of vaddfp vsubfp vmaxfp vminfp vrefp vrsqrtefp vcmp{eq,ge,gt}fp vcfux vcfsx vctsxs vctuxs the word / byte shifts and
+         * the word compares (ppu_vmx_neon.h): every pair of special words, then random rounds; a difference stops the game like the above */
+        long lanes = 0;
+        bad += ppu_vmx_neon_selftest(vectors / 16 + 1, &lanes);
+        *checked += lanes;
+    }
     return bad;
 }
 #endif

@@ -1,5 +1,7 @@
-/* rsx_wtrack.c -- see rsx_wtrack.h. Windows only; elsewhere every query says
- * "not clean" and the caches hash as before. */
+/* rsx_wtrack.c -- see rsx_wtrack.h. Windows: page protection. Elsewhere (Horizon,
+ * the x86 host tests): software stamps from the writers' notes (rsx_wtrack_soft.inc),
+ * off unless PS3RECOMP_WTRACK is set; every query says "not clean" while off and
+ * the caches hash as before. */
 #define RSX_WTRACK_IMPLEMENTATION
 #include "rsx_wtrack.h"
 
@@ -232,15 +234,8 @@ void rsx_wt_report_miss(const char* what, const void* p, size_t n)
                 k, what, (unsigned)((const uint8_t*)p - vm_base), n);
 }
 
-#else  /* !_WIN32: no tracking */
+#else  /* !_WIN32: software write stamps (rsx_wtrack_soft.inc; off unless PS3RECOMP_WTRACK is set) */
 
-int  rsx_wt_mode(void) { return 0; }
-int  rsx_wt_query(const void* p, size_t n, uint64_t* stamp) { (void)p; (void)n; (void)stamp; return 0; }
-int  rsx_wt_arm(const void* p, size_t n, uint64_t* stamp) { (void)p; (void)n; (void)stamp; return 0; }
-void rsx_wt_frame(uint32_t frame) { (void)frame; }
-void rsx_wt_report_miss(const char* what, const void* p, size_t n) { (void)what; (void)p; (void)n; }
-void rsx_wt_note_verified(void) {}
-void rsx_wt_host_io_begin(uint32_t ea, uint32_t len) { (void)ea; (void)len; }
-void rsx_wt_host_io_end(uint32_t ea, uint32_t len) { (void)ea; (void)len; }
+#include "rsx_wtrack_soft.inc"
 
 #endif
