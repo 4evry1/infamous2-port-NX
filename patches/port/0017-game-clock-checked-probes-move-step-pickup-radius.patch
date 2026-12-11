@@ -1,0 +1,405 @@
+diff --git a/game_clock.c b/game_clock.c
+--- a/game_clock.c
++++ b/game_clock.c
+@@ -24,12 +24,22 @@
+  *   PS3_GCLOCK_LOG=<file>      one line per presented frame: host time (s),
+  *                              the fields above, the 1/15 flag, PS3_TB_SCALE
+  *                              (toolkit; the guest timebase rate) and probes
+- *   PS3_GCLOCK_PROBE=<ea>[@<off>...]:<n>[,...]  also log n big-endian floats
++ *   PS3_GCLOCK_PROBE=<ea>[@<off>...]:<n>[x][,...]  also log n big-endian floats
+  *                              at each ea (hex); each @<off> loads the u32
+- *                              there and adds off (a pointer chain)
++ *                              there and adds off (a pointer chain). An x
++ *                              after the count logs the n words raw instead
++ *                              (" %08x"; " --------" when the chain does not
++ *                              resolve or a word is not readable). Every
++ *                              pointer and word is checked first
++ *                              (guest_word_readable): a bad one ends the
++ *                              chain (floats print 0.000), it never faults
+  *   PS3_MEMSNAP=<ea>:<len>[+<ea>;<len>...]:<prefix>:<s>[/<s>...]  raw dumps
+  *                              of guest memory, <prefix>_<s>_<ea>.bin, at <s>
+  *                              seconds after start (hex ea/len)
++ *   PS3_GAME_MOVE_DT_MS=<ms>   34..1000: small game steps (both step floats) only while Cole's mover runs a scripted move;
++ *                              with 70 ms steps the pickup slide ends 3.3 units off, outside the 2.0 arrival radius
++ *   PS3_PICKUP_ARRIVE_RADIUS=<units>  2.0 < units <= 16.0: the pickup skill's arrival test (guest 0xB30E60, 2.0) uses <units>;
++ *                              its MoveToPoint child already accepts 5.0 as arrived, so 5.0 makes the two agree
+  */
+ #include <stdint.h>
+ #include <stdio.h>
+@@ -50,12 +60,66 @@
+ #define GCLOCK_EA      0x00A2C500u
+ #define GCLOCK_FLAG_EA 0x00A7F556u   /* byte 6 of the object at 0xA7F550 */
+ 
++#define GCLOCK_GUEST_LOW   0x00010000u   /* below this the guest has no mapped memory (the null page) */
++#define GCLOCK_GUEST_HIGH  0xE0000000u   /* end of the guest space the lifted code reads inline */
++#define GCLOCK_WORD_BYTES  4u
++
++extern uint32_t ppu_vm_size;   /* ppu_loader.cpp: 0 = the whole guest space is backed, else the end of the backed range */
++#if defined(__SWITCH__)
++/* switch/horizon hz_mman.c: is the address in the guest window, and does a committed slab lie behind it? */
++extern int hz_mman_query(const void* address, int* committed) __attribute__((weak));
++#endif
++
+ static uint32_t rd32(uint32_t ea)
+ {
+     const uint8_t* p = vm_base + ea;
+     return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+ }
+-static float rdf(uint32_t ea) { uint32_t u = rd32(ea); float f; memcpy(&f, &u, 4); return f; }
++static float float_from_bits(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
++static float rdf(uint32_t ea) { return float_from_bits(rd32(ea)); }
++
++/* Horizon reserves the guest window and commits 2 MiB slabs on demand, so an address in range can still be unmapped;
++ * hz_mman_query is what the engine asks for that. The other hosts back the whole space: Windows commits a page on its
++ * first touch (main.cpp's vm_commit_veh), Linux and macOS map it lazily (guest_vm_map_flat). */
++static int guest_byte_backed(uint32_t ea)
++{
++#if defined(__SWITCH__)
++    int committed = 0;
++    if (!hz_mman_query) return 1;
++    return hz_mman_query(vm_base + ea, &committed) && committed;
++#else
++    (void)ea;
++    return 1;
++#endif
++}
++
++/* The engine's own range test for guest loads (vm_inl_ok in ppu_recomp.h: from 0x10000 to 0xE0000000, and inside
++ * ppu_vm_size when that is set). */
++static int guest_span_inside_window(uint32_t ea, uint32_t length)
++{
++    const uint64_t end = (uint64_t)ea + length;
++    return vm_base && ea >= GCLOCK_GUEST_LOW && end <= GCLOCK_GUEST_HIGH && !(ppu_vm_size && end > ppu_vm_size);
++}
++
++/* Can the 4 bytes at ea be read? The range test plus that every byte of the word is backed. */
++static int guest_word_readable(uint32_t ea)
++{
++    if (!guest_span_inside_window(ea, GCLOCK_WORD_BYTES)) return 0;
++    if (!guest_byte_backed(ea)) return 0;
++    return !(ea & (GCLOCK_WORD_BYTES - 1u)) || guest_byte_backed(ea + GCLOCK_WORD_BYTES - 1u);
++}
++static int read_guest_word(uint32_t ea, uint32_t* word)
++{
++    if (!guest_word_readable(ea)) return 0;
++    *word = rd32(ea);
++    return 1;
++}
++static int read_guest_byte(uint32_t ea, uint8_t* byte)
++{
++    if (!guest_span_inside_window(ea, 1u) || !guest_byte_backed(ea)) return 0;
++    *byte = vm_base[ea];
++    return 1;
++}
+ 
+ /* Seconds since the process started (the clock PAD_SCRIPT times use too). */
+ static double now_s(void)
+@@ -78,27 +142,240 @@
+ #define MAX_DEREF 4
+ static uint32_t s_probe_ea[MAX_PROBES]; static int s_probe_n[MAX_PROBES]; static int s_nprobes;
+ static uint32_t s_probe_off[MAX_PROBES][MAX_DEREF]; static int s_probe_nderef[MAX_PROBES];
++static int s_probe_raw_hex[MAX_PROBES];
+ 
+-/* <ea>@<off>@<off>: load the u32 at ea, add off, repeat. 0 on a null or
+- * out-of-range pointer. */
++/* <ea>@<off>@<off>: load the u32 at ea, add off, repeat. 0 on a null,
++ * out-of-range or unreadable pointer. */
+ static uint32_t probe_addr(int i)
+ {
+     uint32_t a = s_probe_ea[i];
+     for (int k = 0; k < s_probe_nderef[i]; k++) {
+-        if (a < 0x10000u || a > 0xFFFFFFF0u) return 0;
+-        a = rd32(a);
+-        if (!a) return 0;
+-        a += s_probe_off[i][k];
++        uint32_t pointer;
++        if (!read_guest_word(a, &pointer) || !pointer) return 0;
++        a = pointer + s_probe_off[i][k];
+     }
+     return a;
+ }
+ 
++static void log_probe_word(FILE* out, int is_raw_hex, int is_readable, uint32_t word)
++{
++    if (is_raw_hex) {
++        if (is_readable) fprintf(out, " %08x", word); else fputs(" --------", out);
++    } else {
++        fprintf(out, " %.3f", is_readable ? float_from_bits(word) : 0.0f);
++    }
++}
++
+ #define MAX_SNAPS 32
+ #define MAX_SNAP_REGIONS 4
+ static uint32_t s_snap_ea[MAX_SNAP_REGIONS], s_snap_len[MAX_SNAP_REGIONS]; static int s_snap_regions;
+ static char s_snap_prefix[512];
+ static double s_snap_at[MAX_SNAPS]; static int s_nsnaps, s_snap_next;
+ 
++#define GCLOCK_COLE_POINTER_EA     0x00A6E9E4u   /* big-endian u32: Cole's object */
++#define GCLOCK_MOVER_MODE_OFFSET   0x1CACu       /* [Cole + 0x1CAC]: 0xFFFFFFFF idle, 0 or 3 while a scripted move runs */
++#define GCLOCK_MOVER_IDLE          0xFFFFFFFFu
++#define GCLOCK_STEP_FLOAT_COUNT    2
++#define GCLOCK_MOVE_DT_MIN_MS      34.0
++#define GCLOCK_MOVE_DT_MAX_MS      1000.0
++#define GCLOCK_MS_PER_SECOND       1000.0
++#define GCLOCK_MOVE_LOG_LINES_MAX  32
++/* Presented frames a scripted move may hold the small step: longer than the pickup skill's 5.04 s state-1 timeout at the
++ * port's roughly 10 presented frames per second. */
++#define GCLOCK_MOVE_ACTIVE_FRAMES_MAX  80u
++
++/* func_0046D6E4 (CUseStimulusSkill update, state 1) builds its arrival radius once into a function-local static of the block
++ * at 0xB30E20 (TOC slot 0x9AEEA4, .bss): a guard byte at +0x30 and the radius splatted over one 16-byte vector at +0x40. */
++#define GCLOCK_ARRIVE_GUARD_EA         0x00B30E50u
++#define GCLOCK_ARRIVE_RADIUS_EA        0x00B30E60u
++#define GCLOCK_ARRIVE_LANE_COUNT       4
++#define GCLOCK_ARRIVE_GUARD_BUILT      1
++#define GCLOCK_ARRIVE_GAME_RADIUS      2.0
++#define GCLOCK_ARRIVE_RADIUS_MAX       16.0
++#define GCLOCK_ARRIVE_LOG_LINES_MAX    8
++
++/* The game's two step limits: the gameplay clamp (1/15 s) and the other one (1/30 s), see func_00089610 above. */
++static const uint32_t s_step_float_ea[GCLOCK_STEP_FLOAT_COUNT] = {0x009A0AD4u, 0x009A0ADCu};
++
++/* PS3_GAME_MOVE_DT_MS: bits of the move step in seconds (a big-endian float's value); 0 = off. */
++static uint32_t s_move_step_bits;
++static int s_move_is_active;
++static int s_move_is_capped;
++static uint32_t s_move_saved_step_bits[GCLOCK_STEP_FLOAT_COUNT];
++static unsigned s_move_active_frames;
++static int s_move_log_lines;
++
++/* PS3_PICKUP_ARRIVE_RADIUS: bits of the radius (a big-endian float's value); 0 = off. */
++static uint32_t s_arrive_radius_bits;
++static int s_arrive_log_lines;
++
++/* One aligned 32-bit store of the word as the guest's big-endian bytes; the game's own loads see the old or the new
++ * value, never a mix. Callers only pass addresses they just read through read_guest_word. */
++static void write_guest_word(uint32_t ea, uint32_t word)
++{
++    const uint8_t bytes[GCLOCK_WORD_BYTES] = {(uint8_t)(word >> 24), (uint8_t)(word >> 16), (uint8_t)(word >> 8), (uint8_t)word};
++    uint32_t stored; memcpy(&stored, bytes, sizeof stored);
++#if defined(_MSC_VER)
++    *(volatile uint32_t*)(vm_base + ea) = stored;
++#else
++    __atomic_store_n((uint32_t*)(vm_base + ea), stored, __ATOMIC_RELAXED);
++#endif
++}
++
++/* One byte store that no earlier store of ours can be seen after (release): the guard byte goes in behind its value. */
++static void write_guest_byte_after_prior_stores(uint32_t ea, uint8_t byte)
++{
++#if defined(_MSC_VER)
++    *(volatile uint8_t*)(vm_base + ea) = byte;
++#else
++    __atomic_store_n((uint8_t*)(vm_base + ea), byte, __ATOMIC_RELEASE);
++#endif
++}
++
++static float step_bits_in_ms(uint32_t bits) { return float_from_bits(bits) * (float)GCLOCK_MS_PER_SECOND; }
++
++static int log_line_is_allowed(int* lines_used, int lines_max)
++{
++    if (*lines_used >= lines_max) return 0;
++    (*lines_used)++;
++    return 1;
++}
++
++static int move_log_line_is_allowed(void)
++{
++    return log_line_is_allowed(&s_move_log_lines, GCLOCK_MOVE_LOG_LINES_MAX);
++}
++
++static int cole_mover_is_running_scripted_move(void)
++{
++    uint32_t cole, mode;
++    if (!read_guest_word(GCLOCK_COLE_POINTER_EA, &cole) || !cole) return 0;
++    if (!read_guest_word(cole + GCLOCK_MOVER_MODE_OFFSET, &mode)) return 0;
++    return mode != GCLOCK_MOVER_IDLE;
++}
++
++static void begin_scripted_move(void)
++{
++    uint32_t originals[GCLOCK_STEP_FLOAT_COUNT];
++    for (int i = 0; i < GCLOCK_STEP_FLOAT_COUNT; i++)
++        if (!read_guest_word(s_step_float_ea[i], &originals[i])) return;
++    for (int i = 0; i < GCLOCK_STEP_FLOAT_COUNT; i++) {
++        s_move_saved_step_bits[i] = originals[i];
++        write_guest_word(s_step_float_ea[i], s_move_step_bits);
++    }
++    s_move_is_active = 1;
++    s_move_active_frames = 1;
++    if (move_log_line_is_allowed())
++        fprintf(stderr, "[gclock] scripted move: game step %.1f ms (was %.1f ms)\n",
++                step_bits_in_ms(s_move_step_bits), step_bits_in_ms(originals[0]));
++}
++
++/* A step float that no longer holds our value was changed by someone else (the game reloaded its data, or
++ * hz_game_step_patch raced us): that value becomes the one to give back, and ours goes in again. */
++static void reassert_move_step(void)
++{
++    for (int i = 0; i < GCLOCK_STEP_FLOAT_COUNT; i++) {
++        uint32_t current;
++        if (!read_guest_word(s_step_float_ea[i], &current) || current == s_move_step_bits) continue;
++        s_move_saved_step_bits[i] = current;
++        write_guest_word(s_step_float_ea[i], s_move_step_bits);
++    }
++}
++
++/* Gives the saved value back unless the float was changed meanwhile; returns the value the guest holds afterwards. */
++static uint32_t restore_step_float(int i)
++{
++    uint32_t current;
++    if (!read_guest_word(s_step_float_ea[i], &current)) return s_move_saved_step_bits[i];
++    if (current != s_move_step_bits) return current;
++    write_guest_word(s_step_float_ea[i], s_move_saved_step_bits[i]);
++    return s_move_saved_step_bits[i];
++}
++
++/* Gives both floats back; returns the gameplay step (0x009A0AD4) the guest holds afterwards. */
++static uint32_t end_move_step(void)
++{
++    const uint32_t gameplay_step_bits = restore_step_float(0);
++    restore_step_float(1);
++    s_move_is_active = 0;
++    return gameplay_step_bits;
++}
++
++static void end_scripted_move(void)
++{
++    const uint32_t gameplay_step_bits = end_move_step();
++    if (move_log_line_is_allowed())
++        fprintf(stderr, "[gclock] scripted move over after %u frames: game step back to %.1f ms\n",
++                s_move_active_frames, step_bits_in_ms(gameplay_step_bits));
++}
++
++/* A move that never reads idle (a stuck mover) must not hold the small step for good: give the step back and stay out
++ * until the mover has been idle once. Every cap hit is reported, past the line limit too. */
++static void cap_scripted_move(void)
++{
++    const uint32_t gameplay_step_bits = end_move_step();
++    s_move_is_capped = 1;
++    fprintf(stderr, "[gclock] scripted move still running after %u frames: game step back to %.1f ms until the mover is idle\n",
++            s_move_active_frames, step_bits_in_ms(gameplay_step_bits));
++}
++
++/* hz_game_step_patch (switch/horizon/src/hz_entry.c, PS3_GAME_MAX_DT_MS) rewrites both step floats once, and only
++ * while both still hold the game's own 1/15 s and 1/30 s, retrying every 100 ms until then. Saving what is there when
++ * a move begins and giving it back when the move ends keeps that right in either order: if the patch has not run yet,
++ * the originals are saved and restored and the patch applies later (while a move runs it sees our value and waits);
++ * if it ran first, its 70 ms is saved and restored. */
++static void follow_cole_scripted_move(void)
++{
++    const int is_moving = cole_mover_is_running_scripted_move();
++    if (!is_moving) {
++        s_move_is_capped = 0;
++        if (s_move_is_active) end_scripted_move();
++        return;
++    }
++    if (s_move_is_capped) return;
++    if (!s_move_is_active) {
++        begin_scripted_move();
++        return;
++    }
++    if (s_move_active_frames >= GCLOCK_MOVE_ACTIVE_FRAMES_MAX) {
++        cap_scripted_move();
++        return;
++    }
++    s_move_active_frames++;
++    reassert_move_step();
++}
++
++static uint32_t arrival_lane_ea(int lane) { return GCLOCK_ARRIVE_RADIUS_EA + GCLOCK_WORD_BYTES * (uint32_t)lane; }
++
++/* The first lane that does not hold our radius, or -1. */
++static int arrival_lane_that_is_not_ours(const uint32_t lanes[GCLOCK_ARRIVE_LANE_COUNT])
++{
++    for (int lane = 0; lane < GCLOCK_ARRIVE_LANE_COUNT; lane++)
++        if (lanes[lane] != s_arrive_radius_bits) return lane;
++    return -1;
++}
++
++/* Lets the pickup skill's arrival test use PS3_PICKUP_ARRIVE_RADIUS. The game builds its 2.0 once: it stores the radius in
++ * all four lanes, then sets the guard byte. Ours goes in the same way, value first and then the guard, so the game never
++ * sees the guard set over a zero vector. If the game's own build runs between our two steps (the guard was still 0 when
++ * it looked) it stores 2.0 and the guard itself, and the next frame puts ours back over it. */
++static void keep_pickup_arrival_radius(void)
++{
++    uint32_t lanes[GCLOCK_ARRIVE_LANE_COUNT];
++    for (int lane = 0; lane < GCLOCK_ARRIVE_LANE_COUNT; lane++)
++        if (!read_guest_word(arrival_lane_ea(lane), &lanes[lane])) return;
++    const int stale_lane = arrival_lane_that_is_not_ours(lanes);
++    if (stale_lane >= 0) {
++        for (int lane = 0; lane < GCLOCK_ARRIVE_LANE_COUNT; lane++)
++            write_guest_word(arrival_lane_ea(lane), s_arrive_radius_bits);
++        if (log_line_is_allowed(&s_arrive_log_lines, GCLOCK_ARRIVE_LOG_LINES_MAX))
++            fprintf(stderr, "[gclock] arrival radius set (was %g)\n", (double)float_from_bits(lanes[stale_lane]));
++    }
++    uint8_t guard;
++    if (!read_guest_byte(GCLOCK_ARRIVE_GUARD_EA, &guard) || guard) return;
++    write_guest_byte_after_prior_stores(GCLOCK_ARRIVE_GUARD_EA, GCLOCK_ARRIVE_GUARD_BUILT);
++}
++
+ void infamous2_gclock_frame(void)
+ {
+     static int init; static FILE* log;
+@@ -115,9 +392,13 @@
+             s_probe_nderef[s_nprobes] = 0;
+             while (*end == '@' && s_probe_nderef[s_nprobes] < MAX_DEREF)
+                 s_probe_off[s_nprobes][s_probe_nderef[s_nprobes]++] = (uint32_t)strtoul(end + 1, &end, 16);
+-            if (*end == ':') n = (int)strtol(end + 1, &end, 10);
++            int is_raw_hex = 0;
++            if (*end == ':') {
++                n = (int)strtol(end + 1, &end, 10);
++                if (*end == 'x') { is_raw_hex = 1; end++; }
++            }
+             if (n < 1) n = 1; if (n > 16) n = 16;
+-            s_probe_ea[s_nprobes] = ea; s_probe_n[s_nprobes] = n; s_nprobes++;
++            s_probe_ea[s_nprobes] = ea; s_probe_n[s_nprobes] = n; s_probe_raw_hex[s_nprobes] = is_raw_hex; s_nprobes++;
+             p = strchr(end, ','); if (p) p++;
+         }
+         const char* s = getenv("PS3_MEMSNAP");
+@@ -140,6 +421,22 @@
+                     s_snap_at[s_nsnaps++] = atof(t);
+             }
+         }
++        const char* move_dt = getenv("PS3_GAME_MOVE_DT_MS");
++        const double move_dt_ms = move_dt ? atof(move_dt) : 0.0;
++        if (move_dt_ms >= GCLOCK_MOVE_DT_MIN_MS && move_dt_ms <= GCLOCK_MOVE_DT_MAX_MS) {
++            const float move_step_s = (float)(move_dt_ms / GCLOCK_MS_PER_SECOND);
++            memcpy(&s_move_step_bits, &move_step_s, sizeof s_move_step_bits);
++            if (move_log_line_is_allowed())
++                fprintf(stderr, "[gclock] PS3_GAME_MOVE_DT_MS=%g: small game steps while Cole's mover runs a scripted move\n", move_dt_ms);
++        }
++        const char* arrive_text = getenv("PS3_PICKUP_ARRIVE_RADIUS");
++        const double arrive_radius = arrive_text ? atof(arrive_text) : 0.0;
++        if (arrive_radius > GCLOCK_ARRIVE_GAME_RADIUS && arrive_radius <= GCLOCK_ARRIVE_RADIUS_MAX) {
++            const float arrive_radius_f = (float)arrive_radius;
++            memcpy(&s_arrive_radius_bits, &arrive_radius_f, sizeof s_arrive_radius_bits);
++            fprintf(stderr, "[gclock] PS3_PICKUP_ARRIVE_RADIUS=%g: interaction arrival radius %.1f -> %g (guest 0x%X)\n",
++                    arrive_radius, GCLOCK_ARRIVE_GAME_RADIUS, arrive_radius, GCLOCK_ARRIVE_RADIUS_EA);
++        }
+     }
+     if (!vm_base) return;
+     const double t = now_s();
+@@ -153,6 +450,8 @@
+         }
+         s_snap_next++;
+     }
++    if (s_move_step_bits) follow_cole_scripted_move();
++    if (s_arrive_radius_bits) keep_pickup_arrival_radius();
+     if (!log) return;
+     const uint32_t c = GCLOCK_EA;
+     fprintf(log, "%.6f %.6f %.6f %.6f %.6f %d %d %d %g %g %g %u",
+@@ -162,8 +461,11 @@
+     fprintf(log, " %d", &ps3_tb_scale_pct ? ps3_tb_scale_pct : 100);
+     for (int i = 0; i < s_nprobes; i++) {
+         const uint32_t a = probe_addr(i);
+-        for (int k = 0; k < s_probe_n[i]; k++)
+-            fprintf(log, " %.3f", a ? rdf(a + 4u * (uint32_t)k) : 0.0f);
++        for (int k = 0; k < s_probe_n[i]; k++) {
++            uint32_t word = 0;
++            const int is_readable = a && read_guest_word(a + 4u * (uint32_t)k, &word);
++            log_probe_word(log, s_probe_raw_hex[i], is_readable, word);
++        }
+     }
+     fputc('\n', log);
+     static unsigned n; if ((++n & 63) == 0) fflush(log);
