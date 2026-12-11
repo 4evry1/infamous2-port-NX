@@ -116,9 +116,12 @@ enum {
 
 /* ---- job side (any thread; several threads at once) ----------------------------------------------- */
 
-/* What job 204 knows about the view its list is built for. */
+/* What job 204 knows about the view its list is built for. view0 (IN+0x2C) names the camera and is the same in every
+ * frame: it is the only view word that identifies a camera across frames. view1 (IN+0x30) is a per-frame view serial,
+ * not a view id: every view takes the next number each frame (+5 per frame per camera in the shipped game), so it
+ * identifies the view of one RSX frame only. */
 typedef struct hz_occl_view {
-    uint32_t view0, view1;    /* the view id words at IN+0x2C and IN+0x30, host-endian values */
+    uint32_t view0, view1;    /* the words at IN+0x2C (camera name) and IN+0x30 (per-frame view serial), host-endian values */
     uint32_t bucket;          /* low byte of IN1+0 */
     uint32_t cls;             /* HZ_OCCL_CLS_* of this job's material */
     uint32_t relative;        /* IN1[0x178] != 0: object matrices have IN+0xC0 subtracted (om_body 533) */
@@ -151,8 +154,9 @@ typedef struct hz_occl_ticket {
 /* Once per job, before its first item. Never blocks: the lookup is lock-free, and a grid is built only
  * by a thread that called hz_occl_thread_may_build and only if it wins a try-lock; everybody else gets
  * an older grid of the same (view, matrix) that is still within HZ_OCCL_MAXAGE, or {NULL, 0}.
- * Returns {NULL, 0} when: mode off, breaker open, the (view0, view1, bucket) pair is
- * not permitted, the newest snapshot is not of this view or is older than HZ_OCCL_MAXAGE RSX frames,
+ * Returns {NULL, 0} when: mode off, breaker open, the (view0, bucket) pair is not permitted
+ * (view1 is a per-frame serial and is not part of the permission key), the newest snapshot is not of this
+ * view0 or is older than HZ_OCCL_MAXAGE RSX frames,
  * coverage after reprojection is under 25 %, a matrix word is not finite (rule 2), or the pool is full.
  *
  * Relative views (IN1[0x178] != 0) are tested since J1b: the origin is part of the projection identity.
@@ -203,7 +207,9 @@ typedef struct hz_occl_call_state {
  * only if block0_ea == target_ea, its first16 equal host16, and it was noted at most 2 RSX frames ago.
  * Paired lists teach permission and define the projection of `zeta` for this frame; if two paired
  * non-relative lists that wrote the same zeta since the last flip disagree on (view0, view1, vp_be,
- * viewport), that zeta is ambiguous until the next flip and its snapshot is dropped. */
+ * viewport), that zeta is ambiguous until the next flip and its snapshot is dropped (within one frame view1
+ * is the same for every list of a view). Across frames a camera is identified by view0 alone: permission
+ * is kept per (view0, bucket) and a list is clean only against the last snapshot of its view0. */
 void hz_occl_fifo_call(uint32_t target_ea, const uint8_t* host16, const hz_occl_call_state* state);
 
 /* Once per presented frame, in FIFO order (the engine's present). Advances the RSX frame counter that

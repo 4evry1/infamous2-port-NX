@@ -11,7 +11,7 @@ enum {
     LIST_TABLE_ENTRIES = 1024,
     LIST_BLOCK_SHIFT = 12,
     PAIRING_MAX_AGE_FRAMES = 2,
-    PERMISSION_ENTRIES = 64,
+    PERMISSION_ENTRIES = 256,
     PERMISSION_CLEAN_LISTS = 64,
     PROJECTION_SET_ENTRIES = 8,
     LAST_SNAPSHOT_ENTRIES = 8,
@@ -85,6 +85,19 @@ enum {
     DRAWN_SPU_FLOAT
 };
 
+enum {
+    CALL_CLEAN = 0,
+    CALL_BAD_NO_SNAPSHOT,
+    CALL_BAD_ZETA_ZERO,
+    CALL_BAD_DEPTH_TEST,
+    CALL_BAD_DEPTH_FUNC,
+    CALL_BAD_VIEWPORT_SCALE,
+    CALL_BAD_STENCIL,
+    CALL_BAD_ZETA,
+    CALL_BAD_VIEWPORT,
+    CALL_REASON_COUNT
+};
+
 static const double FIXED_PAD_UNITS = 0.25;
 static const double NEAR_PLANE_MINIMUM_W = 0.1;
 static const double OCCLUDER_W_RATIO_MARGIN = 1.02;
@@ -113,6 +126,9 @@ typedef struct {
     counter_t grids_built, grids_pool_full, grids_lock_busy, grids_not_builder, grid_coverage_permille_sum;
     counter_t lists_noted, lists_busy, lists_relative, lists_paired, unpaired_calls, stale_stamps;
     counter_t permitted_pairs, permission_lost;
+    counter_t call_reason[CALL_REASON_COUNT];
+    counter_t permission_created, permission_evicted, permission_evicted_permitted;
+    atomic_uint last_bad_depth_func, last_bad_s_fail, last_bad_s_zfail, last_bad_two_sided;
     counter_t jobs_ticket, jobs_not_permitted, jobs_other_view, jobs_relative, jobs_too_old, jobs_coverage,
         jobs_not_modelled, jobs_breaker;
     counter_t items_tested, items_occluded, items_outside;
@@ -132,7 +148,7 @@ typedef struct {
 
 typedef struct {
     atomic_uint clean_count;
-    atomic_uint view0, view1, bucket;
+    atomic_uint view0, bucket;
     int in_use;
 } permission_entry;
 
@@ -149,7 +165,7 @@ typedef struct {
 
 typedef struct {
     int in_use;
-    uint32_t view0, view1, zeta;
+    uint32_t view0, zeta;
     uint32_t scale_bits[3], offset_bits[3];
 } last_snapshot_entry;
 
@@ -168,11 +184,11 @@ typedef struct {
 
 typedef struct {
     atomic_uint sequence;
-    atomic_uint serial, view0, view1, frame_accepted;
+    atomic_uint serial, view0, frame_accepted;
 } newest_snapshot_cell;
 
 typedef struct {
-    uint32_t serial, view0, view1, frame_accepted;
+    uint32_t serial, view0, frame_accepted;
 } newest_snapshot;
 
 typedef struct {
@@ -634,11 +650,11 @@ static int pair_call_with_noted_list(uint32_t target_ea, const uint8_t* host16, 
     return outcome;
 }
 
-static const last_snapshot_entry* find_last_snapshot(uint32_t view0, uint32_t view1)
+static const last_snapshot_entry* find_last_snapshot(uint32_t view0)
 {
     for (int index = 0; index < LAST_SNAPSHOT_ENTRIES; ++index) {
         const last_snapshot_entry* entry = &core.last_snapshots[index];
-        if (entry->in_use && entry->view0 == view0 && entry->view1 == view1) return entry;
+        if (entry->in_use && entry->view0 == view0) return entry;
     }
     return NULL;
 }
@@ -648,7 +664,7 @@ static void remember_accepted_snapshot(const snapshot_entry* snapshot)
     last_snapshot_entry* target = NULL;
     for (int index = 0; index < LAST_SNAPSHOT_ENTRIES && !target; ++index) {
         last_snapshot_entry* entry = &core.last_snapshots[index];
-        if (entry->in_use && entry->view0 == snapshot->view0 && entry->view1 == snapshot->view1) target = entry;
+        if (entry->in_use && entry->view0 == snapshot->view0) target = entry;
     }
     for (int index = 0; index < LAST_SNAPSHOT_ENTRIES && !target; ++index)
         if (!core.last_snapshots[index].in_use) target = &core.last_snapshots[index];
@@ -657,7 +673,6 @@ static void remember_accepted_snapshot(const snapshot_entry* snapshot)
     }
     target->in_use = 1;
     target->view0 = snapshot->view0;
-    target->view1 = snapshot->view1;
     target->zeta = snapshot->zeta;
     memcpy(target->scale_bits, snapshot->scale_bits, sizeof target->scale_bits);
     memcpy(target->offset_bits, snapshot->offset_bits, sizeof target->offset_bits);
@@ -683,24 +698,37 @@ static int call_viewport_equals_snapshot_viewport(const hz_occl_call_state* stat
     return words_equal(state->vp_scale_bits, snapshot->scale_bits, 3) && words_equal(state->vp_offset_bits, snapshot->offset_bits, 3);
 }
 
-static int call_state_is_clean(const hz_occl_call_state* state, const hz_occl_view* view)
+/* The snapshot lookup comes first so that every list of a view without a snapshot (shadow, reflection) counts as CALL_BAD_NO_SNAPSHOT. */
+static int classify_call_state(const hz_occl_call_state* state, const hz_occl_view* view)
 {
-    if (state->zeta == 0) return 0;
-    if ((state->depth_test & 1u) == 0) return 0;
-    if (state->depth_func != DEPTH_FUNC_LESS && state->depth_func != DEPTH_FUNC_LEQUAL) return 0;
-    if (!viewport_depth_scale_is_positive(state)) return 0;
-    if (!stencil_cannot_be_written_by_failing_fragment(state)) return 0;
-    const last_snapshot_entry* previous = find_last_snapshot(view->view0, view->view1);
-    if (!previous || previous->zeta != state->zeta) return 0;
-    return call_viewport_equals_snapshot_viewport(state, previous);
+    const last_snapshot_entry* previous = find_last_snapshot(view->view0);
+    if (!previous) return CALL_BAD_NO_SNAPSHOT;
+    if (state->zeta == 0) return CALL_BAD_ZETA_ZERO;
+    if ((state->depth_test & 1u) == 0) return CALL_BAD_DEPTH_TEST;
+    if (state->depth_func != DEPTH_FUNC_LESS && state->depth_func != DEPTH_FUNC_LEQUAL) return CALL_BAD_DEPTH_FUNC;
+    if (!viewport_depth_scale_is_positive(state)) return CALL_BAD_VIEWPORT_SCALE;
+    if (!stencil_cannot_be_written_by_failing_fragment(state)) return CALL_BAD_STENCIL;
+    if (previous->zeta != state->zeta) return CALL_BAD_ZETA;
+    if (!call_viewport_equals_snapshot_viewport(state, previous)) return CALL_BAD_VIEWPORT;
+    return CALL_CLEAN;
 }
 
-static permission_entry* find_permission_entry(uint32_t view0, uint32_t view1, uint32_t bucket)
+static void count_call_state_reason(int reason, const hz_occl_call_state* state)
+{
+    counters_t* c = &core.counters;
+    bump(&c->call_reason[reason]);
+    if (reason == CALL_BAD_DEPTH_FUNC) atomic_store_explicit(&c->last_bad_depth_func, state->depth_func, memory_order_relaxed);
+    if (reason != CALL_BAD_STENCIL) return;
+    atomic_store_explicit(&c->last_bad_s_fail, state->s_fail, memory_order_relaxed);
+    atomic_store_explicit(&c->last_bad_s_zfail, state->s_zfail, memory_order_relaxed);
+    atomic_store_explicit(&c->last_bad_two_sided, state->two_sided, memory_order_relaxed);
+}
+
+static permission_entry* find_permission_entry(uint32_t view0, uint32_t bucket)
 {
     for (int index = 0; index < PERMISSION_ENTRIES; ++index) {
         permission_entry* entry = &core.permissions[index];
         if (entry->in_use && atomic_load_explicit(&entry->view0, memory_order_relaxed) == view0 &&
-            atomic_load_explicit(&entry->view1, memory_order_relaxed) == view1 &&
             atomic_load_explicit(&entry->bucket, memory_order_relaxed) == bucket)
             return entry;
     }
@@ -717,13 +745,22 @@ static permission_entry* choose_permission_victim(void)
     return &core.permissions[core.permission_evict_cursor++ % PERMISSION_ENTRIES];
 }
 
-static permission_entry* create_permission_entry(uint32_t view0, uint32_t view1, uint32_t bucket)
+static void count_permission_eviction(const permission_entry* victim)
+{
+    if (!victim->in_use) return;
+    bump(&core.counters.permission_evicted);
+    if (atomic_load_explicit(&victim->clean_count, memory_order_relaxed) >= PERMISSION_CLEAN_LISTS)
+        bump(&core.counters.permission_evicted_permitted);
+}
+
+static permission_entry* create_permission_entry(uint32_t view0, uint32_t bucket)
 {
     permission_entry* entry = choose_permission_victim();
+    count_permission_eviction(entry);
+    bump(&core.counters.permission_created);
     atomic_store_explicit(&entry->clean_count, 0, memory_order_relaxed);
     atomic_thread_fence(memory_order_release);
     atomic_store_explicit(&entry->view0, view0, memory_order_relaxed);
-    atomic_store_explicit(&entry->view1, view1, memory_order_relaxed);
     atomic_store_explicit(&entry->bucket, bucket, memory_order_relaxed);
     entry->in_use = 1;
     return entry;
@@ -731,8 +768,8 @@ static permission_entry* create_permission_entry(uint32_t view0, uint32_t view1,
 
 static void teach_permission_clean_list(const hz_occl_view* view)
 {
-    permission_entry* entry = find_permission_entry(view->view0, view->view1, view->bucket);
-    if (!entry) entry = create_permission_entry(view->view0, view->view1, view->bucket);
+    permission_entry* entry = find_permission_entry(view->view0, view->bucket);
+    if (!entry) entry = create_permission_entry(view->view0, view->bucket);
     const uint32_t count = atomic_load_explicit(&entry->clean_count, memory_order_relaxed);
     if (count >= PERMISSION_CLEAN_LISTS) return;
     atomic_store_explicit(&entry->clean_count, count + 1, memory_order_release);
@@ -741,24 +778,23 @@ static void teach_permission_clean_list(const hz_occl_view* view)
 
 static void teach_permission_bad_list(const hz_occl_view* view)
 {
-    permission_entry* entry = find_permission_entry(view->view0, view->view1, view->bucket);
+    permission_entry* entry = find_permission_entry(view->view0, view->bucket);
     if (!entry) return;
     if (atomic_load_explicit(&entry->clean_count, memory_order_relaxed) >= PERMISSION_CLEAN_LISTS)
         bump(&core.counters.permission_lost);
     atomic_store_explicit(&entry->clean_count, 0, memory_order_release);
 }
 
-static int pair_is_permitted(uint32_t view0, uint32_t view1, uint32_t bucket)
+static int pair_is_permitted(uint32_t view0, uint32_t bucket)
 {
     for (int index = 0; index < PERMISSION_ENTRIES; ++index) {
         permission_entry* entry = &core.permissions[index];
         if (atomic_load_explicit(&entry->clean_count, memory_order_acquire) < PERMISSION_CLEAN_LISTS) continue;
         const uint32_t seen_view0 = atomic_load_explicit(&entry->view0, memory_order_relaxed);
-        const uint32_t seen_view1 = atomic_load_explicit(&entry->view1, memory_order_relaxed);
         const uint32_t seen_bucket = atomic_load_explicit(&entry->bucket, memory_order_relaxed);
         atomic_thread_fence(memory_order_acquire);
         if (atomic_load_explicit(&entry->clean_count, memory_order_relaxed) < PERMISSION_CLEAN_LISTS) continue;
-        if (seen_view0 == view0 && seen_view1 == view1 && seen_bucket == bucket) return 1;
+        if (seen_view0 == view0 && seen_bucket == bucket) return 1;
     }
     return 0;
 }
@@ -857,7 +893,9 @@ static void learn_from_paired_list(const hz_occl_call_state* state, const hz_occ
 {
     if (!view_origin_is_usable(view)) return;
     if (state->zeta != 0) record_list_projection(state, view);
-    if (call_state_is_clean(state, view)) teach_permission_clean_list(view);
+    const int reason = classify_call_state(state, view);
+    count_call_state_reason(reason, state);
+    if (reason == CALL_CLEAN) teach_permission_clean_list(view);
     else teach_permission_bad_list(view);
 }
 
@@ -1011,7 +1049,6 @@ static void publish_newest_snapshot(const snapshot_entry* entry)
     atomic_thread_fence(memory_order_release);
     atomic_store_explicit(&core.newest.serial, atomic_load_explicit(&entry->serial, memory_order_relaxed), memory_order_relaxed);
     atomic_store_explicit(&core.newest.view0, entry->view0, memory_order_relaxed);
-    atomic_store_explicit(&core.newest.view1, entry->view1, memory_order_relaxed);
     atomic_store_explicit(&core.newest.frame_accepted, entry->frame_accepted, memory_order_relaxed);
     atomic_store_explicit(&core.newest.sequence, sequence + 2, memory_order_release);
 }
@@ -1023,7 +1060,6 @@ static int read_newest_snapshot(newest_snapshot* out)
         if (before & 1u) continue;
         out->serial = atomic_load_explicit(&core.newest.serial, memory_order_relaxed);
         out->view0 = atomic_load_explicit(&core.newest.view0, memory_order_relaxed);
-        out->view1 = atomic_load_explicit(&core.newest.view1, memory_order_relaxed);
         out->frame_accepted = atomic_load_explicit(&core.newest.frame_accepted, memory_order_relaxed);
         atomic_thread_fence(memory_order_acquire);
         if (atomic_load_explicit(&core.newest.sequence, memory_order_relaxed) == before) return out->serial != 0;
@@ -1676,12 +1712,12 @@ hz_occl_ticket hz_occl_job_begin(const hz_occl_view* view)
     const int mode = active_mode();
     if (mode == HZ_OCCL_OFF || !view) return no_ticket(NULL);
     if (mode == HZ_OCCL_CULL && breaker_is_open()) return no_ticket(&core.counters.jobs_breaker);
-    if (!pair_is_permitted(view->view0, view->view1, view->bucket)) return no_ticket(&core.counters.jobs_not_permitted);
+    if (!pair_is_permitted(view->view0, view->bucket)) return no_ticket(&core.counters.jobs_not_permitted);
     if (!view_matrix_is_modelled(view)) return no_ticket(&core.counters.jobs_not_modelled);
     newest_snapshot newest;
     if (!read_newest_snapshot(&newest) || frames_since(newest.frame_accepted) > (uint32_t)settings_get()->max_age_frames)
         return no_ticket(&core.counters.jobs_too_old);
-    if (newest.view0 != view->view0 || newest.view1 != view->view1) return no_ticket(&core.counters.jobs_other_view);
+    if (newest.view0 != view->view0) return no_ticket(&core.counters.jobs_other_view);
     int not_modelled = 0;
     const hz_occl_grid* grid = acquire_grid_for_view(view, &newest, &not_modelled);
     if (!grid) return no_ticket(not_modelled ? &core.counters.jobs_not_modelled : NULL);
@@ -1831,6 +1867,41 @@ static int append_list_line(char* out, size_t size)
                     counter_as_ull(&c->permitted_pairs), counter_as_ull(&c->permission_lost));
 }
 
+static void summarize_permission_table(unsigned* entries_in_use, unsigned* best_clean_count)
+{
+    *entries_in_use = 0;
+    *best_clean_count = 0;
+    for (int index = 0; index < PERMISSION_ENTRIES; ++index) {
+        const permission_entry* entry = &core.permissions[index];
+        if (!entry->in_use) continue;
+        const unsigned clean_count = atomic_load_explicit(&entry->clean_count, memory_order_relaxed);
+        ++*entries_in_use;
+        if (clean_count > *best_clean_count) *best_clean_count = clean_count;
+    }
+}
+
+static int append_call_state_line(char* out, size_t size)
+{
+    counters_t* c = &core.counters;
+    unsigned entries_in_use, best_clean_count;
+    summarize_permission_table(&entries_in_use, &best_clean_count);
+    return snprintf(out, size,
+                    "[occl-cull] clean: ok %llu; bad: no-snapshot %llu zeta0 %llu test %llu func %llu (last 0x%04x) scale %llu "
+                    "stencil %llu (last s_fail 0x%04x s_zfail 0x%04x two_sided 0x%04x) zeta %llu viewport %llu; "
+                    "permission: entries %u/%u, created %llu, evicted %llu (permitted %llu), best count %u\n",
+                    counter_as_ull(&c->call_reason[CALL_CLEAN]), counter_as_ull(&c->call_reason[CALL_BAD_NO_SNAPSHOT]),
+                    counter_as_ull(&c->call_reason[CALL_BAD_ZETA_ZERO]), counter_as_ull(&c->call_reason[CALL_BAD_DEPTH_TEST]),
+                    counter_as_ull(&c->call_reason[CALL_BAD_DEPTH_FUNC]),
+                    atomic_load_explicit(&c->last_bad_depth_func, memory_order_relaxed),
+                    counter_as_ull(&c->call_reason[CALL_BAD_VIEWPORT_SCALE]), counter_as_ull(&c->call_reason[CALL_BAD_STENCIL]),
+                    atomic_load_explicit(&c->last_bad_s_fail, memory_order_relaxed),
+                    atomic_load_explicit(&c->last_bad_s_zfail, memory_order_relaxed),
+                    atomic_load_explicit(&c->last_bad_two_sided, memory_order_relaxed),
+                    counter_as_ull(&c->call_reason[CALL_BAD_ZETA]), counter_as_ull(&c->call_reason[CALL_BAD_VIEWPORT]),
+                    entries_in_use, (unsigned)PERMISSION_ENTRIES, counter_as_ull(&c->permission_created),
+                    counter_as_ull(&c->permission_evicted), counter_as_ull(&c->permission_evicted_permitted), best_clean_count);
+}
+
 static int append_job_line(char* out, size_t size)
 {
     counters_t* c = &core.counters;
@@ -1879,8 +1950,8 @@ static void print_report(void)
 {
     char text[REPORT_BUFFER_BYTES];
     size_t used = 0;
-    int (*const appenders[])(char*, size_t) = {append_frame_line, append_snapshot_and_grid_line, append_list_line, append_job_line,
-                                               append_item_line,  append_class_line,             append_monitor_line};
+    int (*const appenders[])(char*, size_t) = {append_frame_line, append_snapshot_and_grid_line, append_list_line, append_call_state_line,
+                                               append_job_line,   append_item_line,              append_class_line, append_monitor_line};
     core.report_frame_now = current_frame();
     for (size_t index = 0; index < sizeof appenders / sizeof appenders[0]; ++index) {
         const int written = appenders[index](text + used, sizeof text - used);
