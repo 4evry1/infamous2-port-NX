@@ -58,6 +58,7 @@ static struct {
     unsigned long long default_draws, default_slots, default_vectors;
     u32 stream_epoch;
     unsigned long long stream_draws, stream_bytes, stream_full, stream_skipped, stream_all;
+    unsigned long long aux_draws, aux_vectors, aux_bytes;
     int skip_owned_rows;
     unsigned long long rows_skipped, row_bytes, row_candidates;
 } s_vkeg;
@@ -218,6 +219,17 @@ static int vk_eng_edge_jobs(void* user, const rsx_be_edge_job* jobs, u32 n)
     if (!jobs) return 1;
     if (!n || n > VK_EG_PEND) return 0;
     const vk_eg_slot* S = &s_vkeg.s[s_fif_cur];
+    for (u32 j=0; j<n; ++j) {
+        const rsx_be_edge_job* e = &jobs[j];
+        const rsx_edge_aux* aux = &e->aux;
+        if (!aux->source.word) continue;
+        if (n != 1 || e->row0 || !e->count || aux->slot >= 6 || aux->words < 3 ||
+            !rsx_edge_stream_valid(&S->stream,aux->source,aux->words) ||
+            (e->decode && !e->source.word) ||
+            ((e->decode >> (4u*aux->slot)) & 15u)) return 0;
+        for (u32 k=0; k<3; ++k)
+            if (e->spec[k] && (e->spec[k] >> 8) == aux->slot) return 0;
+    }
     if (jobs[0].source.word) {
         const rsx_be_edge_job* j=jobs;
         if (n!=1 || !j->decode || j->row0 || j->count>RSX_EDGE_STREAM_WORDS) return 0;
@@ -315,7 +327,13 @@ static int vk_eg_append(VkDeviceSize voff, u32 stride, u32 vertices)
             }
         }
         w[5] = e->spec[0] | (e->source.word << RSX_EDGE_SPEC_BITS);
-        w[6] = e->spec[1]; w[7] = e->spec[2];
+        w[6] = e->spec[1] | (e->aux.source.word << RSX_EDGE_SPEC_BITS);
+        w[7] = e->spec[2];
+        if (e->aux.source.word) {
+            ++s_vkeg.aux_draws;
+            s_vkeg.aux_vectors += e->count;
+            s_vkeg.aux_bytes += (u64)e->aux.words * sizeof(u32);
+        }
         for (u32 f = 0; f < e->count; f += 64u) { G[2u * S->ng] = S->nj; G[2u * S->ng + 1u] = f; S->ng++; }
         S->nj++;
         s_vkeg.jobs++;
@@ -390,6 +408,9 @@ static void vk_eg_frame(void)
         VK_LOG("[edge-stream] frame=%llu draws=%llu packed=%llu skipped=%llu whole=%llu full=%llu capacity=%u\n",
                frames,s_vkeg.stream_draws,s_vkeg.stream_bytes,s_vkeg.stream_skipped,
                s_vkeg.stream_all,s_vkeg.stream_full,stream->capacity*4u);
+    if (log && frames % 60u == 0 && s_vkeg.aux_draws)
+        VK_LOG("[edge-aux] frame=%llu draws=%llu vectors=%llu packed=%llu\n",
+               frames,s_vkeg.aux_draws,s_vkeg.aux_vectors,s_vkeg.aux_bytes);
     if (log && frames % 60u == 0)
         VK_LOG("[edge-default] frame=%llu draws=%llu slots=%llu vectors=%llu\n",
                frames,s_vkeg.default_draws,s_vkeg.default_slots,s_vkeg.default_vectors);

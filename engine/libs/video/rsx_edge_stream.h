@@ -10,6 +10,7 @@ enum {
     RSX_EDGE_STREAM_WORDS = (2u << 20) / 4u, RSX_EDGE_SPEC_BITS = 12u
 };
 typedef struct { uint32_t word, epoch; } rsx_edge_source;
+typedef struct { rsx_edge_source source; uint32_t slot, words; } rsx_edge_aux;
 typedef struct { uint32_t used, capacity, epoch; } rsx_edge_stream;
 typedef uint8_t* (*rsx_edge_reserve_fn)(void*, uint32_t, rsx_edge_source*);
 

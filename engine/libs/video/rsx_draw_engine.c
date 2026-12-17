@@ -6428,8 +6428,10 @@ static inline void dc_fetch_vertices(const rsx_vertex_layout_plan* layout,
      * regular indexed Edge path consumes the raw rows on success. */
     if (s_eg.n == 1 && dc.consecutive && dc.refs && !dc.animated_index_eligible &&
         s_eg.job[0].count == dc.n_refs && !s_eg.job[0].row0 && s_replay_capture_enabled == 0) {
-        static int decode = -1, pack_defaults;
+        static int decode = -1, pack_defaults, pack_aux;
         if (decode < 0) {
+            const char* aux = getenv("PS3_EDGE_AUX");
+            pack_aux = aux && !strcmp(aux,"1");
             const char* literals = getenv("PS3_EDGE_DEFAULTS");
             pack_defaults = literals && !strcmp(literals,"1");
             const char* setting = getenv("PS3_EDGE_DECODE");
@@ -6442,6 +6444,9 @@ static inline void dc_fetch_vertices(const rsx_vertex_layout_plan* layout,
             s_eg.skip |= rsx_edge_pack_slots(&dc.fetch_plan, first, dc.n_refs, s_eg.skip,
                                              dc.verts, &s_eg.job[0].decode, g.be->edge_reserve,
                                              g.be->user, &s_eg.job[0].source, pack_defaults);
+            if (pack_aux && (!s_eg.job[0].decode || s_eg.job[0].source.word))
+                s_eg.skip |= rsx_edge_pack_aux(&dc.fetch_plan, first, dc.n_refs, s_eg.skip,
+                                               g.be->edge_reserve, g.be->user, &s_eg.job[0].aux);
         }
     }
     const int fetched = dc.implicit_range && dc.refs_lazy

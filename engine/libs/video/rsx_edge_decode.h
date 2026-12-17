@@ -101,3 +101,70 @@ static inline u32 rsx_edge_pack_slots(const rsx_vertex_fetch_plan* plan,
     }
     return skip;
 }
+
+/* One remaining non-position slot can share the skin dispatch. Snapshot only
+ * its mapped source elements. The shader expands them into the final rows.
+ * The two control words precede the tightly packed, word-aligned elements.
+ * See expandAux in edge_slots_vector.comp for the matching bit layout. */
+static inline u32 rsx_edge_pack_aux(const rsx_vertex_fetch_plan* plan,
+        u32 first, u32 count, u32 owned, rsx_edge_reserve_fn reserve,
+        void* user, rsx_edge_aux* aux)
+{
+    *aux = (rsx_edge_aux){0};
+    const u32 n = plan->layout.count;
+    if (!reserve || !owned || n < 2 || n > EDGE_DECODE_SLOTS ||
+        plan->layout.stride != n * EDGE_SLOT_BYTES || plan->inline_data ||
+        !count || (u64)first + count > 0x100000u) return 0;
+    const u32 mask = ((1u << n) - 1u) & ~owned;
+    if (!mask || (mask & (mask - 1))) return 0;
+    const u32 slot = __builtin_ctz(mask);
+    const u32 a = plan->layout.attrs[slot];
+    if (!a || a >= RSX_DSP_NUM_VERTEX_ATTR) return 0;
+    const rsx_vertex_fetch_attr* f = &plan->attr[a];
+    const u32 type = f->desc.type, size = f->desc.size;
+    if (!size || size > 4 || !f->stable_base || f->desc.frequency > 4095u) return 0;
+    u32 tag, bytes;
+    switch (type) {
+    case RSX_VTX_TYPE_FLOAT:   tag = size <= 2 ? 11 : 9 + size; bytes = 4*size; break;
+    case RSX_VTX_TYPE_HALF:    tag = size <= 2 ? 1 : 2; bytes = 2*size; break;
+    case RSX_VTX_TYPE_SNORM16: tag = size <= 2 ? 5 : size+3; bytes = 2*size; break;
+    case RSX_VTX_TYPE_SINT16:  tag = size <= 2 ? 9 : 10; bytes = 2*size; break;
+    case RSX_VTX_TYPE_UNORM8:  tag = 3; bytes = size; break;
+    case RSX_VTX_TYPE_UINT8:   tag = 8; bytes = size; break;
+    case RSX_VTX_TYPE_CMP32:   tag = 4; bytes = 4; break;
+    default: return 0;
+    }
+    if (f->elem_size != bytes || f->stride < bytes) return 0;
+    const u32 freq = f->desc.frequency > 1 ? f->desc.frequency : 1;
+    const u32 modulo = freq > 1 && ((plan->divider_mask >> a) & 1u);
+    const u32 last = first + count - 1;
+    const int wraps = modulo && first / freq != last / freq;
+    const u32 lo = !modulo ? first / freq : wraps ? 0 : first % freq;
+    const u32 hi = !modulo ? last / freq : wraps ? freq-1 : last % freq;
+    if (lo != f->stable_first || hi != f->stable_last) return 0;
+    const u32 elements = hi - lo + 1, step = (bytes + 3u) / 4u;
+    const u32 words = 2u + elements * step;
+    if (words > RSX_EDGE_STREAM_WORDS) return 0;
+    rsx_edge_source source = {0};
+    u8* data = reserve(user,words,&source);
+    if (!data) return 0;
+    /* Non-wrapping modulo maps onto one consecutive slice. */
+    const u32 divisor = modulo && !wraps ? 1u : freq;
+    const u32 header[2] = {tag | (slot<<4) | ((size-1)<<8) | ((step-1)<<10) |
+        ((u32)wraps<<12) | (divisor<<13), first % divisor};
+    memcpy(data,header,sizeof header);
+    data += sizeof header;
+    if (bytes == 4u*step && f->stride == bytes) {
+        memcpy(data,f->stable_base,(size_t)elements*bytes);
+    } else {
+        for (u32 i=0; i<elements; ++i) {
+            u8* dst = data + (size_t)i*step*4u;
+            if (bytes & 3u) memset(dst+(step-1)*4u,0,4);
+            memcpy(dst,f->stable_base+(size_t)i*f->stride,bytes);
+        }
+    }
+    aux->source = source;
+    aux->slot = slot;
+    aux->words = words;
+    return mask;
+}

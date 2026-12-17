@@ -101,6 +101,58 @@ int main(void)
     rsx_edge_stream_begin(&slot->stream,10,13);
     assert(rsx_edge_pack_slots(&p,0,3,1,scratch,&j.decode,vk_eg_reserve_source,0,&j.source,1)==6);
     assert(j.decode==0x110);
+    /* Slot 3 is a repeated half pair, from a draw beginning midway
+     * through a group of four. One compact element per group. */
+    rsx_edge_stream_begin(&slot->stream,10,14);
+    p.layout.attrs[3]=3;
+    rsx_vertex_fetch_attr* extra=&p.attr[3];
+    extra->desc.type=RSX_VTX_TYPE_HALF; extra->desc.size=2;
+    extra->desc.frequency=4;
+    extra->stride=extra->elem_size=4;
+    extra->stable_base=src; extra->stable_first=1; extra->stable_last=2;
+    const u32 inputs[2]={0x00c0003cu,0x00000040u};
+    memcpy(src,inputs,sizeof inputs);
+    rsx_be_edge_job x={.count=3,.spec={0x30,0x130,0x230}};
+    assert(rsx_edge_pack_aux(&p,6,3,7,vk_eg_reserve_source,0,&x.aux)==8);
+    assert(slot->stream.used==4 && x.aux.slot==3 && x.aux.words==4);
+    memset(src,0xff,sizeof src);
+    const u32* data=jobs+x.aux.source.word;
+    assert(data[1]==2 && !memcmp(data+2,inputs,8));
+    assert(vk_eng_edge_jobs(0,&x,1));
+    s_vkeg.take=1;
+    assert(vk_edge_stage_vertices(dst,NULL,0,3,64));
+    assert(jobs[(slot->nj-1)*8+6]==(x.aux.source.word<<12)+0x130);
+    assert(s_vkeg.aux_vectors==3 && s_vkeg.aux_bytes==16);
+    slot->stream.used--;
+    assert(!vk_eng_edge_jobs(0,&x,1));
+    slot->stream.used++;
+    x.spec[2]=0x330;
+    assert(!vk_eng_edge_jobs(0,&x,1));
+    x.spec[2]=0x230;
+    rsx_edge_stream_begin(&slot->stream,3,15);
+    assert(!vk_eng_edge_jobs(0,&x,1));
+    assert(!rsx_edge_pack_aux(&p,6,3,7,vk_eg_reserve_source,0,&x.aux));
+    assert(!slot->stream.used && !x.aux.source.word);
+    rsx_edge_stream_begin(&slot->stream,10,16);
+    p.divider_mask=1u<<3;
+    extra->stable_first=0; extra->stable_last=3;
+    assert(rsx_edge_pack_aux(&p,6,3,7,vk_eg_reserve_source,0,&x.aux)==8);
+    assert(x.aux.words==6 && jobs[x.aux.source.word+1]==2);
+    extra->stable_last=2;
+    assert(!rsx_edge_pack_aux(&p,6,3,7,vk_eg_reserve_source,0,&x.aux));
+    assert(!rsx_edge_pack_aux(&p,0xfffff,3,7,vk_eg_reserve_source,0,&x.aux));
+    p.layout.attrs[3]=0;
+    assert(!rsx_edge_pack_aux(&p,6,3,7,vk_eg_reserve_source,0,&x.aux));
+    p.layout.attrs[3]=3;
+    extra->desc.frequency=1;
+    extra->desc.type=RSX_VTX_TYPE_UINT8;
+    extra->desc.size=extra->stride=extra->elem_size=1;
+    u8 small[]={17,42,255};
+    extra->stable_base=small;
+    rsx_edge_stream_begin(&slot->stream,5,17);
+    assert(rsx_edge_pack_aux(&p,0,3,7,vk_eg_reserve_source,0,&x.aux)==8);
+    data=jobs+x.aux.source.word;
+    assert(data[2]==17 && data[3]==42 && data[4]==255);
 }
 """
 def run():

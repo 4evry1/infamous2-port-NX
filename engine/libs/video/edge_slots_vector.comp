@@ -207,6 +207,26 @@ uvec4 unpackAttribute(uint tag, uvec4 raw)
 }
 // END_ATTRIBUTE_DECODE
 
+// Word 6 keeps the second skin spec in bits 0..11. Upper bits point
+// to the snapshot written by rsx_edge_pack_aux, or zero for older jobs.
+void expandAux(uint base, uint i, uint row)
+{
+    uint control = job[base], phase = job[base+1u];
+    uint divisor = control >> 13u;
+    uint element = ((control & 4096u) != 0u) ? (phase+i) % divisor : (phase+i) / divisor;
+    uint stepWords = 1u + ((control >> 10u) & 3u);
+    uint at = base + 2u + stepWords * element;
+    uvec4 raw = uvec4(job[at],0u,0u,0u);
+    if (stepWords > 1u) raw.y = job[at+1u];
+    if (stepWords > 2u) raw.z = job[at+2u];
+    if (stepWords > 3u) raw.w = job[at+3u];
+    uint tag = control & 15u;
+    uvec4 value = unpackAttribute(tag,raw);
+    if (tag != 4u && ((control >> 8u) & 3u) != 3u) value.w = F1;
+    uint o = row + 4u * ((control >> 4u) & 15u);
+    dst[o] = value.x; dst[o+1u] = value.y; dst[o+2u] = value.z; dst[o+3u] = value.w;
+}
+
 void main()
 {
     const uint g = pc.first_group + gl_WorkGroupID.x;
@@ -232,6 +252,8 @@ void main()
     const uint formatStride = job[jb + 4u];
     const uint stride = formatStride <= 256u ? formatStride : (formatStride & 255u);
     const uint row = (job[jb + 3u] + i * stride) >> 2;
+    const uint aux = job[jb+6u] >> 12u;
+    if (aux != 0u) expandAux(aux,i,row);
     // One invocation owns the whole row. No workgroup or device round trip.
     uint formats = formatStride <= 256u ? 0u : formatStride >> 8u;
     uint plane = job[jb + 5u] >> 12u;

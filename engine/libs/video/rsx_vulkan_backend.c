@@ -8540,8 +8540,12 @@ static int vk_edge_partial_copy(u8* dst, const u8* src, VkDeviceSize voff,
         gpu |= 1u << slot;
     }
     if (!gpu) return 0;
-    if (job->source.word) {
+    if (job->source.word || job->aux.source.word) {
         u32 compact=0;
+        if (job->aux.source.word) {
+            if (job->aux.slot >= slots) return 0;
+            compact = 1u << job->aux.slot;
+        }
         for (u32 tags=job->decode, slot=0; tags; tags>>=4, ++slot)
             if (tags&15u) compact |= 1u<<slot;
         if ((compact&gpu) || (compact>>slots)) return 0;
