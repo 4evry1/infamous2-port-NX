@@ -520,13 +520,15 @@ typedef struct {
     _Alignas(J220PlaneEntry) J220PlaneEntry (*slot)[PLANE_WAYS];
     unsigned char *count, *next;
     unsigned id, hits, misses;
-    unsigned compact, fast, live_only;
+    unsigned compact, fast;
+    uint16_t live_only, direct;  /* Preserve the aligned start of slots after this header. */
 } J220Planes;
 static pthread_key_t s_plane_key;
 static int s_planes_enabled;
 static int s_plane_compact;
 static int s_plane_fast;
 static int s_plane_live_only;
+static int s_plane_direct;
 static unsigned s_plane_threads;
 static _Thread_local J220Planes *t_planes;
 static _Thread_local int t_plane_attempted;
@@ -551,6 +553,10 @@ static void j220_plane_configure(void)
     s_plane_live_only=s_plane_fast && live && !strcmp(live,"1");
     if (s_plane_live_only)
         fprintf(stderr,"[j220-238] enabled live registers=37\n");
+    const char *direct=getenv("PS3_J220_240");
+    s_plane_direct=s_plane_live_only && direct && !strcmp(direct,"1");
+    if (s_plane_direct)
+        fprintf(stderr,"[j220-240] enabled direct key probe\n");
     const unsigned sets=s_plane_fast ? PLANE_FAST_SETS : PLANE_SETS;
     if (s_plane_fast)
         fprintf(stderr,"[j220-fastkey] enabled sets=%u ways=%u\n",sets,(unsigned)PLANE_WAYS);
@@ -577,6 +583,7 @@ static void j220_plane_start(void)
     p->compact=s_plane_compact;
     p->fast=s_plane_fast;
     p->live_only=s_plane_live_only;
+    p->direct=s_plane_direct;
     p->slot=(void *)(p+1);
     u128 *storage=(void *)(p->slot+sets);
     p->count=(void *)(storage+sets*PLANE_WAYS*words);
@@ -696,9 +703,26 @@ static inline int j220_key_equal(const u128 *a,const u128 *b)
 #endif
 }
 
-static __attribute__((noinline)) int j220_plane_probe(spu_context *ctx,J220PlaneEntry **miss)
+/* The selector covers all four words of every basis row. Keep the
+ * reduction vectorized and leave correctness to the full 112-byte key. */
+static inline uint32_t j220_plane_selector(const u128 *key)
 {
-    J220Planes *p=t_planes;
+    typedef uint32_t Quad __attribute__((vector_size(16)));
+    Quad fold={0};
+    for (unsigned i=0;i<5;++i) {
+        Quad row;
+        memcpy(&row,key+i,sizeof(row));
+        fold ^= row;
+    }
+    return fold[0]+fold[1]+fold[2]+fold[3];
+}
+
+/* Specialize the live path so the seven key quads can stay in SIMD
+ * registers. The older layout needs an addressable key for memcmp. */
+static inline __attribute__((always_inline)) int j220_probe_impl(spu_context *ctx,J220PlaneEntry **miss,
+        J220Planes *p,const int direct)
+{
+    const int fast=direct || p->fast;
     const u128 plane=ctx->gpr[3];
     const uint32_t base=ctx->gpr[4]._u32[0];
     uint32_t fold=plane._u32[0]^plane._u32[1]^plane._u32[2]^plane._u32[3];
@@ -707,17 +731,18 @@ static __attribute__((noinline)) int j220_plane_probe(spu_context *ctx,J220Plane
         spu_ls_read128(ctx,0x9E70),spu_ls_read128(ctx,0x9E80)};
     /* A plane is shared by distinct transforms. Mix in the three diagonal
      * elements and the translation so those entries do not all evict each other. */
-    if (p->fast) fold ^= key[1]._u32[0]^key[2]._u32[1]^key[3]._u32[2]^key[4]._u32[0];
-    const unsigned bits=p->fast ? PLANE_FAST_SET_BITS : PLANE_SET_BITS;
+    if (direct) fold=j220_plane_selector(key);
+    else if (fast) fold ^= key[1]._u32[0]^key[2]._u32[1]^key[3]._u32[2]^key[4]._u32[0];
+    const unsigned bits=fast ? PLANE_FAST_SET_BITS : PLANE_SET_BITS;
     const unsigned set=(fold*UINT32_C(2654435761))>>(32-bits);
     const unsigned count=p->count[set];
     for (unsigned i=0;i<count;++i) {
         const J220PlaneEntry *entry=&p->slot[set][i];
         if (!entry->valid || entry->fold!=fold) continue;
-        if (p->fast ? !j220_key_equal(entry->input,key) : memcmp(entry->input,key,sizeof(key))!=0) continue;
+        if (fast ? !j220_key_equal(entry->input,key) : memcmp(entry->input,key,sizeof(key))!=0) continue;
         /* Read all inputs before the stack write, as in the original. */
         spu_ls_write128(ctx,ctx->gpr[1]._u32[0]-48u,ctx->gpr[1]);
-        if (p->live_only) j220_restore_live(ctx->gpr,entry);
+        if (direct || p->live_only) j220_restore_live(ctx->gpr,entry);
         else if (p->compact) j220_plane_restore(ctx->gpr,entry);
         else memcpy(ctx->gpr+PLANE_OUTPUT_FIRST,entry->output,PLANE_OUTPUT_COUNT*sizeof(u128));
         ++p->hits;
@@ -734,6 +759,13 @@ static __attribute__((noinline)) int j220_plane_probe(spu_context *ctx,J220Plane
     (*miss)->fold=fold;
     memcpy((*miss)->input,key,sizeof(key));
     return 0;
+}
+
+static __attribute__((noinline)) int j220_plane_probe(spu_context *ctx,J220PlaneEntry **miss)
+{
+    J220Planes *p=t_planes;
+    if (p->direct) return j220_probe_impl(ctx,miss,p,1);
+    return j220_probe_impl(ctx,miss,p,0);
 }
 
 #include "job220_k_7470.inc"

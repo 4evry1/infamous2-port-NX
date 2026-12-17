@@ -1156,6 +1156,11 @@ static __thread int t_pop_next;          /* this thread is a sticky pool thread:
 static __thread int t_next_valid;
 static __thread qjob t_next;
 static __thread int t_animation_worker;
+/* Only the collision volunteer can arm this check. Consume it before the
+ * next pool iteration, including the path that completes dependency cells. */
+enum collision_finish { FINISH_OFF, FINISH_WATCH, FINISH_READY };
+static __thread enum collision_finish t_collision_finish;
+static uint64_t s_finish_ready, s_finish_taken;
 static volatile uint64_t s_fast_deps;    /* completions of jobs with cells while FAST is on (the rest are the merged ones) */
 static __attribute__((noinline)) void pool_thread_init(void) { t_pop_next = s_fast && s_sticky; hz_occl_thread_may_build(); }
 static __attribute__((noinline)) void job_done(mgr_state* m, const qjob* q, uint32_t n_deps)
@@ -1180,7 +1185,15 @@ static __attribute__((noinline)) void job_done(mgr_state* m, const qjob* q, uint
      * Decide before claiming another job. An existing preclaim is final. */
     const int check_animation=t_animation_worker && q->module==EDGE_TURN_MODULE &&
         __atomic_load_n(&s_animation_hint,__ATOMIC_RELAXED);
-    t_next_valid = t_pop_next && !check_animation && mq_pop_locked(m, &t_next);
+    /* Backlog can arrive during an expensive Edge job. Defer the next
+     * preclaim only for an unrequested Edge head, never mixed work. The
+     * target hint has no ownership and must be rechecked under its lock. */
+    if (t_collision_finish==FINISH_WATCH && !m->want_n && m->qh!=m->qt &&
+        m->q[m->qh & (MQ_CAP-1)].module==EDGE_TURN_MODULE &&
+        __atomic_load_n(&s_collision_hint,__ATOMIC_RELAXED))
+        t_collision_finish=FINISH_READY;
+    t_next_valid = t_pop_next && !check_animation && t_collision_finish!=FINISH_READY &&
+                   mq_pop_locked(m, &t_next);
     const int met = want_met_locked(m);
     wws_mutex_unlock(&m->lock);
     wws_event_bump(&m->pub);
@@ -1213,6 +1226,10 @@ static volatile uint64_t s_pool_since[POOL_MAX];
 static inline void report_job_service(uint64_t now)
 {
     service_report(now);
+    if (LD(s_finish_ready))
+        fprintf(stderr,"[wws-finish] tick_ns=%llu ready=%llu taken=%llu\n",
+            (unsigned long long)now, (unsigned long long)LD(s_finish_ready),
+            (unsigned long long)LD(s_finish_taken));
     if (!s_animation_queue) return;
 #define ANIM_TOTAL(field) (unsigned long long)LD(s_anim_stats.field)
     fprintf(stderr,"[wws-anim-queue] tick_ns=%llu published=%llu mixed=%llu short=%llu different=%llu boundary=%llu eligible=%llu "
@@ -1405,6 +1422,9 @@ static void* pool_main(void* arg)
     collision_turn turn={0};
     const int volunteer=s_collision_assist && idx==0;
     const int edge_turn=volunteer && edge_turn_enabled();
+    const char *finish_flag=edge_turn ? getenv("PS3_WWS_220_FINISH") : NULL;
+    const int finish_enabled=finish_flag && finish_flag[0]=='1' && !finish_flag[1];
+    if (finish_enabled) fprintf(stderr,"[wws-finish] enabled worker=%u\n",idx);
     const int animation_worker=s_animation_assist && idx==ANIMATION_WORKER;
     t_animation_worker=animation_worker && s_animation_queue;
     unsigned animation_left=0, animation_bursts=0;
@@ -1422,6 +1442,8 @@ static void* pool_main(void* arg)
         mgr_state* m = NULL;
         qjob q;
         int report_animation=0, report_burst=0;
+        const int late=t_collision_finish==FINISH_READY;
+        t_collision_finish=FINISH_OFF;
         if (animation_left && t_next_valid) animation_count(&s_anim_stats.preclaimed);
         if (animation_left && !t_next_valid) {
             m=animation_pop(last,&q);
@@ -1429,12 +1451,16 @@ static void* pool_main(void* arg)
             else if (animation_left==ANIMATION_BURST)
                 report_animation=++animation_bursts==1 || !(animation_bursts%EDGE_TURN_REPORT_INTERVAL);
         } else if (collision_due(&turn,volunteer,idx,t_next_valid)) m=collision_pop(last,&q);
-        else if (check_after_edge && !t_next_valid && !collision_peer_running()) {
+        else if ((check_after_edge || late) && !t_next_valid && !collision_peer_running()) {
             m=collision_pop(last,&q);
             if (m) {
                 turn.ordinary=ORDINARY_QUOTA;
                 report_burst=++early_bursts==1 || !(early_bursts%EDGE_TURN_REPORT_INTERVAL);
             }
+        }
+        if (late) {
+            __atomic_add_fetch(&s_finish_ready,1,__ATOMIC_RELAXED);
+            if (m) __atomic_add_fetch(&s_finish_taken,1,__ATOMIC_RELAXED);
         }
         check_after_edge=0;
         const int redirected=m!=NULL;
@@ -1464,6 +1490,8 @@ static void* pool_main(void* arg)
                 const int backlog=(full_turn || edge_candidate) &&
                     __atomic_load_n(&s_collision_hint,__ATOMIC_RELAXED);
                 check_after_edge=edge_candidate && backlog;
+                if (finish_enabled && edge_candidate && !backlog)
+                    t_collision_finish=FINISH_WATCH;
                 t_pop_next=!redirected && !backlog;
             } else if (animation_worker) {
                 if (redirected) --animation_left;

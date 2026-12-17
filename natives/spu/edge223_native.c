@@ -2410,8 +2410,49 @@ static NOINL unsigned dec_fast_uv_pass_y(uint8_t* ls, uint32_t rec, uint32_t str
 #endif
 }
 #include "edge_vector_reuse.h"
+#include "edge223_mesh.h"
 /* Allocated once by edge_init, shared for the lifetime of the fixed decoder tables. */
-static EdgeVectorCache* g_vector_cache;
+typedef struct {
+    int mesh;
+    union { EdgeVectorCache vectors; EdgeMeshCache meshes; } data;
+} EdgeDecodeCache;
+static EdgeDecodeCache *g_decode_cache;
+
+/* spans_ok permits the later tangent phase to overwrite earlier outputs.
+ * The normal trailer can overlap tangents, but cached data must be independent
+ * of the LS layout. Reject overlaps involving actual plane data. */
+static int edge_mesh_view(EdgeMeshView *v, uint8_t *ls, const Dec *k, uint32_t shift, uint32_t csr)
+{
+    const uint32_t a = k->U1 & LSQ, b = k->U2 & LSQ, c = k->U3 & LSQ;
+    const uint32_t bytes = k->n2 * 16;
+    if (k->tan && ((a < c + bytes + 32 && c < a + bytes) ||
+                   (b < c + bytes + 32 && c < b + bytes))) return 0;
+    v->key = (EdgeMeshKey){k->n2, k->tan, shift, csr, {0}};
+    memcpy(v->key.offset, k->X._u32, sizeof v->key.offset);
+    v->records = ls + k->P;
+    v->tangent = k->tan ? ls + k->P2 : NULL;
+    v->out[0] = ls + a;
+    v->out[1] = ls + b;
+    v->out[2] = k->tan ? ls + c : NULL;
+    return 1;
+}
+
+static void edge_mesh_note(unsigned vertices, int hit, int checked, int mismatch)
+{
+    static unsigned threads;
+    static _Thread_local unsigned calls, hits, checks, faults, id;
+    static _Thread_local unsigned long long total, reused;
+    if (!id) id = __atomic_add_fetch(&threads, 1, __ATOMIC_RELAXED);
+    total += vertices;
+    if (hit) reused += vertices;
+    hits += hit;
+    checks += checked;
+    faults += mismatch;
+    ++calls;
+    if (mismatch || calls == 512 || !(calls & 0x1fff))
+        fprintf(stderr, "[edge-mesh] calls=%u hits=%u vertices=%llu reused=%llu checked=%u faults=%u id=%u\n",
+                calls, hits, total, reused, checks, faults, id);
+}
 
 /* dec_fast_uv for AVX2: the unit vector at byte o of each record; MXCSR is CSR_FAST, csr the caller's */
 static void dec_fast_uv_y(uint8_t* ls, uint32_t rec, uint32_t stride, uint32_t o, uint32_t dst, uint32_t n2, uint32_t csr)
@@ -2423,12 +2464,12 @@ static void dec_fast_uv_y(uint8_t* ls, uint32_t rec, uint32_t stride, uint32_t o
 #endif
     dst &= LSQ;
     EdgeVectorMiss miss = {0};
-    if (g_vector_cache) {
+    if (g_decode_cache && !g_decode_cache->mesh) {
         const uint64_t start = (uint64_t)rec + o;
         const uint64_t end = start + (uint64_t)stride * (n2 ? n2 - 1 : 0) + 4;
         const uint64_t out_end = dst + (uint64_t)n2 * 16;
         if (end <= SPU_LS_SIZE && out_end <= SPU_LS_SIZE && (end <= dst || out_end <= start)) {
-            const int hit = edge_vector_try(g_vector_cache, ls + start, stride, n2, ls + dst, &miss);
+            const int hit = edge_vector_try(&g_decode_cache->data.vectors, ls + start, stride, n2, ls + dst, &miss);
             static _Thread_local uint64_t hits, vertices, reused;
             static _Thread_local unsigned calls;
             hits += hit;
@@ -2679,6 +2720,20 @@ static int edge_dec_core(u128* gpr, uint8_t* ls)
         }
     } else {
         const uint32_t csr = _mm_getcsr();
+        EdgeMeshClaim claim = {0};
+        EdgeMeshView mesh;
+        if (g_decode_cache && g_decode_cache->mesh && b <= 16 && em.state == EM_NONE &&
+            edge_mesh_view(&mesh, ls, &k, b, csr)) {
+            if (edge_mesh_try(&g_decode_cache->data.meshes, &mesh, &claim)) {
+                if (k.tan) {
+                    sq(ls, k.U3 + 16 * k.n2, splat4(0));
+                    sq(ls, k.U3 + 16 * k.n2 + 16, splat4(0));
+                }
+                edge_mesh_note(k.n2, 1, 0, 0);
+                goto decoded;
+            }
+            if (!claim.set) edge_mesh_note(k.n2, 0, 0, 0);
+        }
         _mm_setcsr(CSR_FAST);
         void (*const uv)(uint8_t*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) = g_avx2 ? dec_fast_uv_y : dec_fast_uv;
         if (b <= 16) (g_avx2 ? dec_fast_pos_y : dec_fast_pos)(ls, &k, b);
@@ -2688,7 +2743,13 @@ static int edge_dec_core(u128* gpr, uint8_t* ls)
             uv(ls, k.P2, 3, 0, k.U3, k.n2, csr);
         }
         _mm_setcsr(csr);
+        if (claim.set) {
+            const int checked = claim.check != NULL;
+            const int equal = edge_mesh_finish(&claim, &mesh);
+            edge_mesh_note(k.n2, checked && equal, checked, !equal);
+        }
     }
+decoded:
     gpr[80] = lq(ls, sp - 0x10); gpr[81] = lq(ls, sp - 0x20); gpr[82] = lq(ls, sp - 0x30);
     gpr[0] = lq(ls, sp + 0x10);
     if (unlikely(em.state != EM_NONE)) em_leave(&em, ls, gpr);
@@ -3596,8 +3657,16 @@ static void edge_init(void)
         && g_dec2_req == 1
 #endif
     ) {
-        g_vector_cache = calloc(1, sizeof *g_vector_cache);
-        fprintf(stderr, "[edge-vector] cache bytes=%zu\n", g_vector_cache ? sizeof *g_vector_cache : (size_t)0);
+        const char *mesh = getenv("PS3_EDGE_MESH_REUSE");
+        g_decode_cache = calloc(1, sizeof *g_decode_cache);
+        if (g_decode_cache && mesh && (!strcmp(mesh,"1") || !strcmp(mesh,"2"))) {
+            g_decode_cache->mesh = 1;
+            g_decode_cache->data.meshes.check = mesh[0] == '2';
+            fprintf(stderr, "[edge-mesh] enabled check=%u bytes=%zu\n",
+                    g_decode_cache->data.meshes.check, sizeof *g_decode_cache);
+        } else {
+            fprintf(stderr, "[edge-vector] cache bytes=%zu\n", g_decode_cache ? sizeof *g_decode_cache : (size_t)0);
+        }
     }
     {   /* the memo of the two decompression stages: PS3_EDGE_DEC_MEMO 0 off (default) / 1 on / 2 check / 3 probe, PS3_EDGE_DEC_MEMO_MB (24) */
         const char* mm = getenv("PS3_EDGE_DEC_MEMO"); const char* mb = getenv("PS3_EDGE_DEC_MEMO_MB");

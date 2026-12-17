@@ -283,6 +283,7 @@ static int s_track_fast;
 static int s_joint_fast;
 static int s_mix_fast;
 static int s_fold_fast;
+static int s_dense_fast;
 enum { MIX_FOLDED = 2 };
 
 /* Within a call, all active joints of binary-weight groups have the
@@ -869,7 +870,7 @@ enum { FN_BLEND = 0, FN_CHAN, FN_Q3, FN_XFORM, FN_MATMUL, FN_LOOP, FN_COPY, FN_Q
 typedef struct {
     unsigned long long calls, native, declined[DECL_N], groups, spec, exact, cmp, bad, regbad, map, reuse;
     unsigned long long inverse_misses, direct, binary, pose, track, discarded;
-    unsigned long long joint, near_root, near_scale, mix, fold;
+    unsigned long long joint, near_root, near_scale, mix, fold, dense;
 } Stat;                                                    /* groups: all; on the spec form; redone exact */
 /* The statistics are kept a thread (no atomic read-modify-write per call: the workers run these natives thousands of times a frame and one shared counter line
  * would bounce between their cores); the blocks of all threads are summed when the stats line is made. */
@@ -907,6 +908,7 @@ static Stat stat_total(int f)                              /* the sum over the t
         t.joint += s->joint; t.near_root += s->near_root; t.near_scale += s->near_scale;
         t.mix += s->mix;
         t.fold += s->fold;
+        t.dense += s->dense;
         for (int d = 0; d < DECL_N; d++) t.declined[d] += s->declined[d];
     }
     return t;
@@ -963,6 +965,15 @@ static __attribute__((noinline)) int mix_pose(uint8_t* dst, const uint8_t* pa, c
     return mix_pose_kernel(dst, pa, pb, wa, wb, tt, wo, binary, 1);
 }
 
+/* With both weights full for every joint, the bounded kernel can omit
+ * the absent-joint masks and all per-joint copy tests. The same range
+ * checks and load-before-store rule cover in-place blends. */
+static __attribute__((noinline)) int mix_dense_pose(uint8_t* dst, const uint8_t* pa, const uint8_t* pb,
+        V tt, uint8_t* wo, BinaryBlend* binary)
+{
+    return mix_pose_kernel(dst, pa, pb, UINT32_MAX, UINT32_MAX, tt, wo, binary, MIX_FOLDED);
+}
+
 /* 0x16320 on (gpr, ls): 1 = done, 0 = declined (*why) and nothing written */
 static J218_FN_ATTR int j218_blend(const u128* gpr, uint8_t* ls, int* why)
 {
@@ -1001,8 +1012,16 @@ static J218_FN_ATTR int j218_blend(const u128* gpr, uint8_t* ls, int* why)
     const int fast = traw && __atomic_load_n(&s_blend_fast, __ATOMIC_RELAXED);
     const int mix = fast && __atomic_load_n(&s_mix_fast, __ATOMIC_RELAXED);
     const int fold = mix && __atomic_load_n(&s_fold_fast, __ATOMIC_RELAXED);
+    const int dense = fold && __atomic_load_n(&s_dense_fast, __ATOMIC_RELAXED);
+    unsigned dense_groups = 0;
     for (uint32_t k = 0; k < groups; k++) {
         const uint32_t ba = grp4(ls, wa, k, 0xFFFFFFFFu), bb = grp4(ls, wb, k, 0xFFFFFFFFu);
+        const int full = dense && (ba & bb) == UINT32_MAX;
+        if (full && mix_dense_pose(ls + dst + 192u*k, ls + pa + 192u*k, ls + pb + 192u*k,
+                                   tt, ls + wo + 4u*k, &binary)) {
+            ++dense_groups;
+            continue;
+        }
         const int use_binary = fast && binary_weights(ba, bb);
         if (use_binary && !(ba & bb)) {
             /* With bounded t, 255/0 gives s=0 and 0/255 gives the fixed
@@ -1015,7 +1034,7 @@ static J218_FN_ATTR int j218_blend(const u128* gpr, uint8_t* ls, int* why)
             ++direct;
             continue;
         }
-        if (mix && use_binary && mix_pose(ls + dst + 192u*k, ls + pa + 192u*k, ls + pb + 192u*k,
+        if (mix && use_binary && !full && mix_pose(ls + dst + 192u*k, ls + pa + 192u*k, ls + pb + 192u*k,
                                          ba, bb, tt, ls + wo + 4u*k, &binary, fold)) continue;
         V a[12], b[12], o[12];
         for (int j = 0; j < 12; j++) { a[j] = LQ(ls, pa + 192u * k + 16u * (uint32_t)j); b[j] = LQ(ls, pb + 192u * k + 16u * (uint32_t)j); }
@@ -1035,6 +1054,7 @@ static J218_FN_ATTR int j218_blend(const u128* gpr, uint8_t* ls, int* why)
     ADD(s_st[FN_BLEND].direct, direct); ADD(s_st[FN_BLEND].binary, binary.groups);
     if (mix) ADD(s_st[FN_BLEND].mix, binary.groups);
     if (fold) ADD(s_st[FN_BLEND].fold, binary.groups);
+    ADD(s_st[FN_BLEND].dense, dense_groups);
     return 1;
 }
 
@@ -2557,6 +2577,8 @@ static void stats(unsigned long long n)
             fprintf(stderr, ", mix fast %llu", t->mix);
         if (f == FN_BLEND && __atomic_load_n(&s_fold_fast, __ATOMIC_RELAXED))
             fprintf(stderr, ", folded %llu", t->fold);
+        if (f == FN_BLEND && __atomic_load_n(&s_dense_fast, __ATOMIC_RELAXED))
+            fprintf(stderr, ", dense %llu", t->dense);
         if ((f == FN_HIER || f == FN_LOOP || f == FN_MATMUL) && __atomic_load_n(&s_pose_fast, __ATOMIC_RELAXED))
             fprintf(stderr, ", pose fast %llu", t->pose);
         if (f == FN_HIER && __atomic_load_n(&s_joint_fast, __ATOMIC_RELAXED))
@@ -2702,6 +2724,10 @@ static int j218_entry(spu_context* ctx, int fn)
         const int use_fold = use_mix && use_binary && fold && !strcmp(fold, "1");
         __atomic_store_n(&s_fold_fast, use_fold, __ATOMIC_RELAXED);
         if (use_fold) fprintf(stderr, "[j218] 238 folded binary rotation enabled\n");
+        const char* dense = getenv("PS3_J218_240");
+        const int use_dense = use_fold && dense && !strcmp(dense, "1");
+        __atomic_store_n(&s_dense_fast, use_dense, __ATOMIC_RELAXED);
+        if (use_dense) fprintf(stderr, "[j218] 240 dense binary rotation enabled\n");
         if (fe && fe[0]) __atomic_store_n(&s_fnmask, (unsigned)strtoul(fe, 0, 16) & ((1u << FN_N) - 1u), __ATOMIC_RELAXED);
         fprintf(stderr, "[j218] native skeletal animation kernels (image %d, %d functions, mask 0x%X): %s\n", J218_IMAGE, FN_N,
                 __atomic_load_n(&s_fnmask, __ATOMIC_RELAXED), m == 2 ? "check run against the lifted code" : m ? "on" : "off");
