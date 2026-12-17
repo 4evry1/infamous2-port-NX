@@ -288,6 +288,7 @@ void cellGcmTickVBlank(void);
 void cellGcmTickFlip(void);
 /* Nonblocking readiness hint; does not consume commands or publish fences. */
 int cellGcm_fifo_work_ready(void);
+int cellGcm_fifo_prepare_wait(unsigned *wait_us);
 
 /* NID: 0xF9BFCDA3 */
 void cellGcmSetSecondVHandler(CellGcmSecondVHandler handler);

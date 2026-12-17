@@ -236,9 +236,10 @@ static u8* vk_eg_reserve_source(void* user, u32 words, rsx_edge_source* source)
  * The CPU can still perform a full refetch if this fails. */
 static int vk_eg_valid_pair(const rsx_be_edge_job* j)
 {
-    const u32 pitch=j->interleave>>15;
+    const u32 code=j->interleave>>15;
+    const u32 halves=rsx_edge_half_pitch(code);
     if (!s_vkeg.pair || !j->source.word || j->aux.source.word || !j->count ||
-        pitch<2u || pitch>6u || (j->decode&0xff00000fu)) return 0;
+        !code || code>7u || (j->decode&0xff00000fu)) return 0;
     u32 covered=0;
     for (u32 slot=1;slot<6u;slot++) {
         const u32 tag=(j->decode>>(slot*4u))&15u;
@@ -246,15 +247,20 @@ static int vk_eg_valid_pair(const rsx_be_edge_job* j)
         const u32 offset=(j->interleave>>(3u*(slot-1u)))&7u;
         u32 span;
         switch (tag) {
-        case 1: case 3: case 4: case 5: case 8: case 9: span=1u; break;
-        case 2: case 7: case 10: case 11: span=3u; break;
+        case 1: case 3: case 4: case 5: case 8: case 9: span=halves ? 3u : 1u; break;
+        case 2: case 7: case 10: case 11:
+            if (halves) return 0;
+            span=3u; break;
+        case RSX_EDGE_HALF3_TAG:
+            if (!halves) return 0;
+            span=7u; break;
         default: return 0;
         }
         span<<=offset;
         if (span&covered) return 0;
         covered|=span;
     }
-    return covered==((1u<<pitch)-1u);
+    return covered==((1u<<(halves ? halves : code))-1u);
 }
 
 /* rsx_draw_backend.edge_jobs */
@@ -284,11 +290,15 @@ static int vk_eng_edge_jobs(void* user, const rsx_be_edge_job* jobs, u32 n)
         const rsx_be_edge_job* j=jobs;
         if (n!=1 || !j->decode || j->row0 || j->count>RSX_EDGE_STREAM_WORDS) return 0;
         u32 words=0;
-        for (u32 tags=j->decode; tags; tags>>=4) {
-            const u32 tag=tags&15u;
-            if (tag) words += tag==RSX_EDGE_DEFAULT_TAG ? RSX_EDGE_DEFAULT_WORDS : j->count;
+        if (j->interleave) {
+            words=rsx_edge_pair_words(j->interleave,j->count);
+        } else {
+            for (u32 tags=j->decode; tags; tags>>=4) {
+                const u32 tag=tags&15u;
+                if (tag==RSX_EDGE_HALF3_TAG) return 0;
+                if (tag) words += tag==RSX_EDGE_DEFAULT_TAG ? RSX_EDGE_DEFAULT_WORDS : j->count;
+            }
         }
-        if (j->interleave) words=(j->interleave>>15)*j->count;
         if (!rsx_edge_stream_valid(&S->stream,j->source,words)) return 0;
     }
     u32 g = 0;
@@ -364,7 +374,7 @@ static int vk_eg_append(VkDeviceSize voff, u32 stride, u32 vertices)
         w[0] = e->hdr; w[1] = e->v0; w[2] = e->count; w[3] = (u32)row0;
         w[4] = stride | (e->decode << 8u);
         if (e->decode) {
-            static const u8 width[] = {0,4,8,4,4,4,6,8,4,4,8,8,12,16,0,0};
+            static const u8 width[] = {0,4,8,4,4,4,6,8,4,4,8,8,12,16,0,6};
             u32 slots = 0, bytes = 0, literals = 0;
             for (u32 tags=e->decode; tags; tags>>=4) {
                 if ((tags & 15u)==RSX_EDGE_DEFAULT_TAG) { literals++; continue; }
@@ -382,7 +392,8 @@ static int vk_eg_append(VkDeviceSize voff, u32 stride, u32 vertices)
             s_vkeg.decode_bytes += (u64)bytes * e->count;
             if (e->source.word) {
                 s_vkeg.stream_draws++;
-                s_vkeg.stream_bytes+=(u64)bytes*e->count + literals*RSX_EDGE_DEFAULT_WORDS*sizeof(u32);
+                s_vkeg.stream_bytes+=e->interleave ? (u64)rsx_edge_pair_words(e->interleave,e->count)*4u :
+                    (u64)bytes*e->count + literals*RSX_EDGE_DEFAULT_WORDS*sizeof(u32);
             }
         }
         w[5] = e->spec[0] | (e->source.word << RSX_EDGE_SPEC_BITS);
@@ -395,7 +406,7 @@ static int vk_eg_append(VkDeviceSize voff, u32 stride, u32 vertices)
         if (e->interleave) {
             s_vkeg.pair_draws++;
             s_vkeg.pair_rows+=e->count;
-            s_vkeg.pair_bytes+=(u64)e->count*(e->interleave>>15)*4u;
+            s_vkeg.pair_bytes+=(u64)rsx_edge_pair_words(e->interleave,e->count)*4u;
         }
         if (e->aux.source.word) {
             ++s_vkeg.aux_draws;

@@ -21,6 +21,12 @@ DRIVER = r"""
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+static int enable_large;
+static const char* arena_flag(const char* name) {
+    assert(!strcmp(name,"PS3_VK_ARENA_48"));
+    return enable_large ? "1" : NULL;
+}
+#define getenv arena_flag
 
 typedef uint64_t VkDeviceSize;
 typedef uint32_t VkBufferUsageFlags;
@@ -183,6 +189,34 @@ int main(void)
     fail_wait = 1;
     assert(draw(12 * MB, 0) == -1);
     assert(preferred_attempts == 1 && s_batch.varena.size == 40 * MB);
+    reset();
+    enable_large = 1;
+    preferred_limit = 48 * MB;
+    for (int frame = 0; frame < 12; ++frame) {
+        assert(draw(29 * MB, 0) == 0 && draw(19 * MB, 29 * MB) == 0);
+        assert(s_batch.varena.size == 48 * MB);
+        switch_slots();
+    }
+    assert(flushes == 0 && preferred_attempts == 2 && allocations == 2);
+
+    reset();
+    assert(draw(18 * MB, 0) == 0 && s_batch.varena.size == 40 * MB);
+    assert(preferred_attempts == 2 && destroyed == 1);
+
+    reset();
+    s_vkeg.max_range = 40 * MB;
+    assert(draw(9 * MB, 0) == 0 && s_batch.varena.size == 40 * MB);
+    assert(preferred_attempts == 1 && destroyed == 0);
+
+    reset();
+    allocation_mode = NON_COHERENT;
+    assert(draw(9 * MB, 0) == 0 && s_batch.varena.size == 32 * MB);
+    assert(preferred_attempts == 2 && destroyed == 2);
+
+    reset();
+    s_fif_pending[0] = 1;
+    assert(draw(9 * MB, 0) == 0 && preferred_attempts == 0);
+    enable_large = 0;
     puts("PASS: fixed 40 MiB slots, 36 heavy frames without a flush, baseline and failure paths");
 }
 """

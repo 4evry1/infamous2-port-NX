@@ -152,9 +152,86 @@ static void check_paired(void)
     memset(&s_batch,0,sizeof s_batch);
 #undef PAIR
 }
+/* The crowd's color, three half floats, and optional UV occupy slots
+ * 2, 3 and 5. Exercise a reordered EXACT-sized source ending on a halfword. */
+static void check_half_pair(u32 pitch, u32 count)
+{
+    const u32 bytes=pitch*count, words=(bytes+3u)/4u;
+    u8 mem[bytes+1u];
+    for (unsigned i=0;i<sizeof mem;i++) mem[i]=i+1;
+    rsx_vertex_fetch_plan plan={0};
+    plan.layout.count=pitch==10 ? 5 : 6;
+    plan.layout.stride=plan.layout.count*16u;
+    const u32 owned=0x13u;
+    for (unsigned slot=2;slot<plan.layout.count;slot++) {
+        if (slot==4) continue;
+        const unsigned a=slot==2 ? 3 : slot==3 ? 8 : 10;
+        plan.layout.attrs[slot]=a;
+        rsx_vertex_fetch_attr* attr=&plan.attr[a];
+        attr->desc.type=slot==2 ? RSX_VTX_TYPE_UNORM8 : RSX_VTX_TYPE_HALF;
+        attr->desc.size=slot==2 ? 4 : slot==3 ? 3 : 2;
+        attr->elem_size=slot==3 ? 6 : 4;
+        attr->stride=pitch;
+        attr->stable_first=3; attr->stable_last=2+count;
+        attr->stable_base=mem+1+(slot==2 ? 6 : slot==3 ? 0 : 10);
+    }
+    vk_eg_slot* slot=&s_vkeg.s[0];
+    slot->jobs.ptr=jobs; slot->grp.ptr=groups;
+    s_vkeg.on=s_vkeg.pair=1;
+    s_batch.varena.size=s_vkeg.max_range=4096;
+    rsx_be_edge_job j={.count=count,.spec={0x30,0x153,0x454}};
+#define PACK_HALF() rsx_edge_pack_interleaved(&plan,3,count,owned,&j.decode,vk_eg_reserve_source,0,&j.source,&j.interleave)
+    rsx_edge_stream_begin(&slot->stream,RSX_EDGE_BURST_WORDS,47);
+    slot->stream.used=RSX_EDGE_BURST_WORDS-words+1;
+    assert(!PACK_HALF() && !j.source.word);
+    slot->stream.used--;
+    plan.attr[3].stable_base-=2;
+    assert(!PACK_HALF()); /* overlap */
+    plan.attr[3].stable_base+=2;
+    plan.attr[8].desc.frequency=2;
+    assert(!PACK_HALF());
+    plan.attr[8].desc.frequency=0;
+    plan.divider_mask=1u<<8;
+    assert(!PACK_HALF());
+    plan.divider_mask=0;
+    plan.attr[8].stable_last--;
+    assert(!PACK_HALF());
+    plan.attr[8].stable_last++;
+    const u32 end=RSX_EDGE_JOB_WORDS+RSX_EDGE_BURST_WORDS;
+    jobs[end-1u]=0xffffffffu;
+    assert(PACK_HALF()==(pitch==10 ? 0xcu : 0x2cu));
+    assert(j.decode==(pitch==10 ? 0xf300u : 0x10f300u));
+    assert(j.interleave==((pitch==10 ? 1u<<15 : (7u<<15)|(5u<<12))|(3u<<3)));
+    assert(j.source.word==end-words && slot->stream.used==RSX_EDGE_BURST_WORDS);
+    assert(!memcmp(jobs+j.source.word,mem+1,bytes));
+    if (count&1u) assert(!(jobs[end-1u]>>16));
+    memset(mem,0,sizeof mem);
+    assert(((u8*)(jobs+j.source.word))[bytes-1]==bytes+1u);
+    slot->stream.used--;
+    assert(!vk_eng_edge_jobs(NULL,&j,1));
+    slot->stream.used++;
+    rsx_be_edge_job bad=j;
+    bad.interleave^=1u<<3;
+    assert(!vk_eng_edge_jobs(NULL,&bad,1));
+    bad=j; bad.decode^=13u<<12;
+    assert(!vk_eng_edge_jobs(NULL,&bad,1));
+    bad=j; bad.interleave=0;
+    assert(!vk_eng_edge_jobs(NULL,&bad,1));
+    assert(vk_eng_edge_jobs(NULL,&j,1));
+    s_vkeg.take=1;
+    vk_eg_append(0,plan.layout.stride,count);
+    assert(jobs[7]==(0x40000454u|(j.interleave<<12)));
+    assert(s_vkeg.pair_bytes==words*4u && s_vkeg.stream_bytes==words*4u);
+    assert(s_vkeg.decode_bytes==bytes);
+    memset(&s_vkeg,0,sizeof s_vkeg);
+    memset(&s_batch,0,sizeof s_batch);
+#undef PACK_HALF
+}
 int main(void)
 {
     check_paired();
+    check_half_pair(10,3); check_half_pair(10,2);
+    check_half_pair(14,3); check_half_pair(14,2);
     check_stream_capacity();
     u8 src[24], dst[192], scratch[192];
     for (unsigned i=0;i<24;i++) src[i]=i;

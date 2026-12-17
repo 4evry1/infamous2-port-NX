@@ -20,7 +20,7 @@ void cellGcm_route_sleep(unsigned us, int is_ready) {
     if (!is_ready) hz_fifo_idle_wait(us);
 }
 void cellGcm_route_put_written(void) { ++publications; }
-int cellGcm_fifo_work_ready(void) {
+int cellGcm_fifo_prepare_wait(unsigned *us) { (void)us;
     if (publish_in_check) { publish_in_check = 0; hz_fifo_guest_put(); }
     return ready;
 }

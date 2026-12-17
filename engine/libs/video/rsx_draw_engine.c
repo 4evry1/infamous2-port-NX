@@ -33,6 +33,7 @@ static int s_rr_on = -1;   /* (rsx-replay) PS3RECOMP_RSX_REPLAY=2: 1 on, 0 off, 
 
 #include "rsx_button_icons.h"   /* prompt glyphs that follow the controller */
 #include "rsx_draw_direct_remap.h"
+#include "rsx_direct_reuse.h"
 #include "rsx_vertex_implicit.h"
 #include "rsx_fp_decompiler.h"
 #include "rsx_primitives.h"
@@ -658,6 +659,7 @@ static struct {
     u64 animated_index_draws, animated_index_bytes;
     int direct_remap_enabled;
     int implicit_range_enabled;
+    rsx_direct_cache *direct_reuse;
     u64 implicit_draws, implicit_indices, implicit_ref_bytes, implicit_fallbacks;
     int hash_pair_enabled;
     u64 direct_remap_draws, direct_remap_indices, direct_remap_zero_based, direct_remap_sparse;
@@ -792,6 +794,7 @@ static struct {
      * unwritten. Materialize before a general fetch or CPU refetch. */
     u32 refs_lazy, lazy_base;
     int implicit_range;
+    const u32 *borrowed_indices;
     rsx_vertex_remap ref_remap;
 
     u32* cuts;
@@ -4995,11 +4998,18 @@ static __attribute__((noinline)) int dc_decode_indices(const u8* run, u32 count,
 #undef DC_DECODE
 
 static u32 dc_decode_direct(const u8* run, u32 count, int wide, u32 base,
-                            rsx_vertex_ref_bounds* bounds, int use_implicit)
+                            rsx_vertex_ref_bounds* bounds, int use_implicit, int edge)
 {
-    const u32 span = use_implicit
-        ? rsx_decode_direct_remap_impl(run, dc.refs, count, wide, base, &dc.ref_remap, bounds, &dc.refs_lazy)
-        : rsx_decode_direct_remap(run, dc.refs, count, wide, base, &dc.ref_remap, bounds);
+    u32 span;
+    if (edge && use_implicit && !wide && g.direct_reuse && g.rsx.current_primitive == RSX_PRIMITIVE_TRIANGLES &&
+        s_replay_capture_enabled == 0 && s_rr_on == 0) {
+        span = rsx_decode_direct_cached(g.direct_reuse, run, dc.refs, count, base,
+                &dc.ref_remap, bounds, &dc.refs_lazy, &dc.borrowed_indices);
+    } else {
+        span = use_implicit
+            ? rsx_decode_direct_remap_impl(run, dc.refs, count, wide, base, &dc.ref_remap, bounds, &dc.refs_lazy)
+            : rsx_decode_direct_remap(run, dc.refs, count, wide, base, &dc.ref_remap, bounds);
+    }
     if (use_implicit && dc.refs_lazy) {
         dc.implicit_range = 1;
         dc.lazy_base = base;
@@ -5026,6 +5036,7 @@ static void dc_reset(void)
     dc.idx_base = 0; dc.idx_mixed = 0;
     dc.animated_index_eligible = 0;
     dc.implicit_range = 0;
+    dc.borrowed_indices = NULL;
     dc.n_refs = dc.n_source_refs = dc.n_verts = dc.n_cuts = 0;
     dc.refs_remapped = 0;
     dc.vbuf = 0;
@@ -6483,6 +6494,7 @@ static inline void dc_fetch_vertices(const rsx_vertex_layout_plan* layout,
 static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
 {
     s_ic_cur = NULL; s_ic_hit = 0; s_ic_ranged = 0; dc.refs_lazy = 0;
+    dc.borrowed_indices = NULL;
     dc.consecutive = 0; dc.plan_stale = 0;
     s_dl_pv = NULL; s_dl_psig = 0; s_icp_n = 0;   /* (rnd1) PS3RECOMP_ENG_DELTA */
     s_eg.n = 0; s_eg.skip = 0;   /* (edge-gpu) */
@@ -6635,7 +6647,7 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
                     /* Drawstats inspects every original ref before remapping. */
                     if (g.direct_remap_enabled && !dso)
                         direct_span = dc_decode_direct(run, count, ia.is_u32, bbase, &decoded_bounds,
-                            g.implicit_range_enabled && layout->stride && !dc.inl && eng_fetch_fast_on());
+                            g.implicit_range_enabled && layout->stride && !dc.inl && eng_fetch_fast_on(), s_eg.touch);
                     else
                         rsx_vertex_decode_index_run(run, dc.refs, count, ia.is_u32, bbase, &decoded_bounds);
                     dc.n_refs = count;
@@ -8519,7 +8531,7 @@ static void sink_end_body(void* user, const rsx_dispatch* r)
         if (g.direct_triangle_indices_enabled && prim == RSX_PRIMITIVE_TRIANGLES && dc.refs_remapped) {
             /* The remap survives this draw; backend draw/upload callbacks copy
              * borrowed CPU indices before returning. */
-            draw_indices = dc.ref_remap.occurrence_to_unique;
+            draw_indices = dc.borrowed_indices ? dc.borrowed_indices : dc.ref_remap.occurrence_to_unique;
         } else {
             if (!dc_reserve_indices(n_draw)) { eng_drop("reserve_indices", prim); return; }
             rsx_draw_engine_write_topology_indices(
@@ -9668,6 +9680,12 @@ presented:;
               fprintf(stderr, "[rsx engine] world mark: frame %u, %u draws -> %s\n", g.frames, g.guest_draws, mark); } } }
     eng_occl_flip();
     g.frames++;
+    if (g.direct_reuse && !(g.frames % 60u)) {
+        const rsx_direct_cache *cache = g.direct_reuse;
+        fprintf(stderr, "[direct-reuse] frame=%u probes=%llu hits=%llu indices=%llu copied=%llu\n",
+                g.frames, (unsigned long long)cache->probes, (unsigned long long)cache->hits,
+                (unsigned long long)cache->indices, (unsigned long long)cache->copied);
+    }
     if (__atomic_load_n(&s_fx_dof_mode, __ATOMIC_RELAXED) == 2) eng_fx_dof_frame();   /* (dofov) =play */
     eng_hash_track_frame();
     rsx_he_frame(g.frames);                    /* (rhash) frame boundary = sync epoch, 10 s stats */
@@ -9792,6 +9810,13 @@ int rsx_draw_engine_init(u32 width, u32 height)
     { static int reg; if (!reg) { reg = 1; atexit(rsx_lim_atexit); } }
     g_rsx_dsp_limit_hook = eng_dsp_limit;
     g.ready = 1;
+    if (g.direct_triangle_indices_enabled && g.direct_remap_enabled && g.implicit_range_enabled && !g.direct_reuse) {
+        const char *request = getenv("PS3_EDGE_DIRECT_REUSE");
+        if (request && !strcmp(request, "1")) {
+            g.direct_reuse = (rsx_direct_cache*)calloc(1, sizeof *g.direct_reuse);
+            if (!g.direct_reuse) fprintf(stderr, "[direct-reuse] allocation declined, using normal decoder\n");
+        }
+    }
     fprintf(stderr, "[rsx engine] register-file draw engine up (%ux%u)\n",
             g.width, g.height);
     return 0;
@@ -9821,6 +9846,7 @@ void rsx_draw_engine_shutdown(void)
 
     rsx_draw_engine_set_guest_memory(NULL, NULL);
     free(dc.refs); free(dc.cuts); free(dc.verts);
+    free(g.direct_reuse);
     rsx_vertex_remap_destroy(&dc.ref_remap);
     memset(&dc, 0, sizeof dc);
     free(g.tex_staging); free(g.vp_cb); free(g.fp_cb); free(g.indices);

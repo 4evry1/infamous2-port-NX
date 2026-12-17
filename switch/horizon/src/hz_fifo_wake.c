@@ -5,7 +5,7 @@
 #include <stdio.h>
 #include <unistd.h>
 
-extern int cellGcm_fifo_work_ready(void);
+extern int cellGcm_fifo_prepare_wait(unsigned *wait_us);
 extern void cellGcm_route_sleep(unsigned us, int ready);
 extern void cellGcm_route_put_written(void);
 
@@ -55,7 +55,7 @@ void hz_fifo_frame_wait(unsigned us, int check_ready, int route_timing)
      * before arming; stores after this point change the kernel's predicate. */
     int armed = atomic_load_explicit(&wake_enabled, memory_order_acquire);
     if (armed) atomic_exchange_explicit(&wait_word, ARMED_FOR_PUT, memory_order_acq_rel);
-    int ready = check_ready && cellGcm_fifo_work_ready();
+    int ready = check_ready && cellGcm_fifo_prepare_wait(&us);
     if (route_timing) cellGcm_route_sleep(us, ready);
     else if (!ready) hz_fifo_idle_wait(us);
     if (armed) atomic_exchange_explicit(&wait_word, IDLE, memory_order_acq_rel);

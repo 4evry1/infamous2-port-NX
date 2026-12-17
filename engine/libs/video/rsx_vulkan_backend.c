@@ -8595,27 +8595,34 @@ static int vk_edge_stage_vertices(u8* dst, const void* src, VkDeviceSize voff,
     return 0;
 }
 
-enum { VK_VERTEX_ARENA_BASE = 32u << 20, VK_VERTEX_ARENA_SWITCH_SIZE = 40u << 20 };
+enum { VK_VERTEX_ARENA_BASE = 32u << 20, VK_VERTEX_ARENA_SWITCH_SIZE = 40u << 20,
+       VK_VERTEX_ARENA_BURST = 48u << 20 };
 
 #ifdef __SWITCH__
-/* Size a new slot before its first draw. Replacing a live 32 MiB arena
- * later needs both allocations at once, when the host heap is fuller. */
+/* Only attempt larger coherent arenas on a cold slot. Keep the 40 MiB
+ * preference and 32 MiB baseline available on allocation or range failure. */
 static void vk_batch_prepare_vertex_arena(VkDeviceSize request)
 {
-    if (s_batch.varena.buf || request > VK_VERTEX_ARENA_SWITCH_SIZE ||
-        vk_arena_grow_on() || s_fif_pending[s_fif_cur] ||
-        (s_vkeg.on && s_vkeg.max_range < VK_VERTEX_ARENA_SWITCH_SIZE))
+    if (s_batch.varena.buf || request > VK_VERTEX_ARENA_BURST ||
+        vk_arena_grow_on() || s_fif_pending[s_fif_cur])
         return;
 
     const VkBufferUsageFlags usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | vk_eg_arena_usage();
-    if (vk_create_host_buffer(&s_batch.varena, VK_VERTEX_ARENA_SWITCH_SIZE, usage) ||
-        !s_batch.varena.coherent) {
-        vk_destroy_idle_buffer(&s_batch.varena);
-        VK_LOG("batching: slot %u falling back from the 40 MiB vertex arena\n", s_fif_cur);
+    const char* burst = getenv("PS3_VK_ARENA_48");
+    const VkDeviceSize sizes[] = { VK_VERTEX_ARENA_BURST, VK_VERTEX_ARENA_SWITCH_SIZE };
+    for (unsigned i = burst && !strcmp(burst, "1") ? 0u : 1u; i < 2; ++i) {
+        const VkDeviceSize bytes = sizes[i];
+        if (request > bytes || (s_vkeg.on && s_vkeg.max_range < bytes)) continue;
+        if (vk_create_host_buffer(&s_batch.varena, bytes, usage) || !s_batch.varena.coherent) {
+            vk_destroy_idle_buffer(&s_batch.varena);
+            VK_LOG("batching: slot %u falling back from the %u MiB vertex arena\n",
+                   s_fif_cur, (unsigned)(bytes >> 20));
+            continue;
+        }
+        VK_LOG("batching: slot %u initialized with a %u MiB vertex arena\n",
+               s_fif_cur, (unsigned)(bytes >> 20));
         return;
     }
-
-    VK_LOG("batching: slot %u initialized with a 40 MiB vertex arena\n", s_fif_cur);
 }
 #endif
 

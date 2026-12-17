@@ -2106,12 +2106,42 @@ static int gcm_kw_ready(void)
 }
 
 /* A hint for the frame-clock owner; the drain still acquires published FIFO data. */
-int cellGcm_fifo_work_ready(void)
+int cellGcm_fifo_prepare_wait(unsigned *wait_us)
 {
-    if (!TryAcquireSRWLockExclusive(&s_gcm_fifo_lock)) return 0;
-    const int ready = s_gcm_initialized && (s_gcm_context_ea || s_gcm_syscall_mode) && gcm_kw_ready();
+    if (!TryAcquireSRWLockExclusive(&s_gcm_fifo_lock)) {
+        return 0;
+    }
+    const int active = s_gcm_initialized && (s_gcm_context_ea || s_gcm_syscall_mode);
+    const int ready = active && gcm_kw_ready();
+    /* A semaphore release or a patched self-JUMP can make work runnable
+     * without a new PUT. Probe these briefly, then back off for long stalls.
+     * Always drain through the normal acquire and preserve the park grace. */
+    const unsigned reason = !active || ready ? 0u : s_sema_live ? 2u :
+                            (s_park_off && s_park_off == s_fifo_getoff) ? 1u : 0u;
+    if (wait_us) {
+        static _Thread_local int enabled = -1;
+        static _Thread_local unsigned last_reason, last_offset, retries;
+        if (enabled < 0) {
+            const char *opt = getenv("PS3_GCM_PATCH_POLL");
+            enabled = opt && !strcmp(opt, "1");
+        }
+        if (enabled) {
+            if (reason != last_reason || last_offset != s_fifo_getoff) retries = 0;
+            last_reason = reason;
+            last_offset = s_fifo_getoff;
+            if (reason && retries < 4) {
+                const unsigned cap_us = retries++ < 2 ? 250u : 500u;
+                if (*wait_us > cap_us) *wait_us = cap_us;
+            }
+        }
+    }
     ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
     return ready;
+}
+
+int cellGcm_fifo_work_ready(void)
+{
+    return cellGcm_fifo_prepare_wait(NULL);
 }
 
 void cellGcm_fifo_kick_wait(unsigned ms)

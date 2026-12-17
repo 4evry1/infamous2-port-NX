@@ -24,7 +24,7 @@ static inline u32 rsx_edge_format(u32 type, u32 n, u32 bytes)
 
 /* When attributes tile a stable source record exactly, preserve that layout
  * in the snapshot. Word 7 above the skin spec stores five 3-bit offsets
- * (slots 1..5) and the pitch in words. The shader does the gather. */
+ * (slots 1..5) and the pitch code. The shader does the gather. */
 static inline u32 rsx_edge_pack_interleaved(const rsx_vertex_fetch_plan* plan,
         u32 first, u32 count, u32 owned, u32* tags, rsx_edge_reserve_fn reserve,
         void* user, rsx_edge_source* source, u32* layout)
@@ -44,9 +44,16 @@ static inline u32 rsx_edge_pack_interleaved(const rsx_vertex_fetch_plan* plan,
         if (!a || a>=RSX_DSP_NUM_VERTEX_ATTR) return 0;
         const rsx_vertex_fetch_attr* f=&plan->attr[a];
         if (!f->stable_base || f->desc.frequency>1 || f->stable_first!=first ||
-            f->stable_last!=first+count-1u || (f->elem_size!=4 && f->elem_size!=8) ||
+            f->stable_last!=first+count-1u ||
             f->stride<8 || f->stride>24 || (pitch && f->stride!=pitch)) return 0;
-        const u32 tag=rsx_edge_format(f->desc.type,f->desc.size,f->elem_size);
+        const int half_pitch=f->stride==10 || f->stride==14;
+        const int half3=half_pitch && f->desc.type==RSX_VTX_TYPE_HALF &&
+            f->desc.size==3 && f->elem_size==6;
+        if (half_pitch) {
+            if (((plan->divider_mask>>a)&1u) || (!half3 && f->elem_size!=4)) return 0;
+        } else if (f->elem_size!=4 && f->elem_size!=8) return 0;
+        const u32 tag=half3 ? RSX_EDGE_HALF3_TAG :
+            rsx_edge_format(f->desc.type,f->desc.size,f->elem_size);
         if (!tag) return 0;
         fields[slot]=f;
         formats|=tag<<(4u*slot);
@@ -55,23 +62,28 @@ static inline u32 rsx_edge_pack_interleaved(const rsx_vertex_fetch_plan* plan,
         if ((uintptr_t)f->stable_base<base) base=(uintptr_t)f->stable_base;
     }
     if (bytes!=pitch || (uintptr_t)(count*pitch)>UINTPTR_MAX-base) return 0;
+    const u32 code=pitch==10 ? RSX_EDGE_PITCH_10 : pitch==14 ? RSX_EDGE_PITCH_14 : pitch/4u;
+    const u32 shift=rsx_edge_half_pitch(code) ? 1u : 2u;
     u32 spans=0, offsets=0;
     for (u32 bits=mask; bits; bits&=bits-1u) {
         const u32 slot=__builtin_ctz(bits);
         const rsx_vertex_fetch_attr* f=fields[slot];
         const uintptr_t delta=(uintptr_t)f->stable_base-base;
-        if ((delta&3u) || delta>pitch-f->elem_size) return 0;
-        const u32 span=((1u<<(f->elem_size/4u))-1u)<<(delta/4u);
+        if ((delta&((1u<<shift)-1u)) || delta>pitch-f->elem_size) return 0;
+        const u32 span=((1u<<(f->elem_size>>shift))-1u)<<(delta>>shift);
         if (spans&span) return 0;
         spans|=span;
-        offsets|=(u32)(delta/4u)<<(3u*(slot-1u));
+        offsets|=(u32)(delta>>shift)<<(3u*(slot-1u));
     }
-    const u32 words=pitch/4u;
-    u8* record=reserve(user,words*count,source);
+    const u32 encoded=offsets|(code<<15u);
+    u8* record=reserve(user,rsx_edge_pair_words(encoded,count),source);
     if (!record) return 0;
-    memcpy(record,(const void*)base,(size_t)count*pitch);
+    const u32 length=count*pitch;
+    memcpy(record,(const void*)base,length);
+    /* Only the last word can be partial. Do not fetch guest padding. */
+    if (length&2u) memset(record+length,0,2);
     *tags=formats;
-    *layout=offsets|(words<<15u);
+    *layout=encoded;
     return mask;
 }
 

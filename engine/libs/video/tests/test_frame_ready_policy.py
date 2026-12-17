@@ -5,7 +5,10 @@ import subprocess
 import tempfile
 
 root = Path(__file__).resolve().parents[4]
-source = (root / "work/port-switch/main.cpp").read_text()
+default_main = root / "work/port-switch/main.cpp"
+if not default_main.exists() and (root/"port-switch-i/main.cpp").is_file():
+    default_main = root/"port-switch-i/main.cpp"
+source = Path(os.environ.get("FRAME_CLOCK_SOURCE", default_main)).read_text()
 option_start = source.index('    const char* ready_skip_env = getenv("PS3RECOMP_GCM_READY_SKIP");')
 option_end = source.index("#endif", option_start)
 wait_start = source.index("#elif defined(__SWITCH__)\n") + len("#elif defined(__SWITCH__)\n")
@@ -29,7 +32,7 @@ program = r"""
 #include <unistd.h>
 static int ready_result, ready_queries, sleeps;
 static unsigned duration;
-static int cellGcm_fifo_work_ready(void) { ++ready_queries; return ready_result; }
+static int cellGcm_fifo_prepare_wait(unsigned *us) { (void)us; ++ready_queries; return ready_result; }
 static int record_sleep(useconds_t us) { ++sleeps; duration = us; return 0; }
 #define usleep record_sleep
 static unsigned route_enabled;

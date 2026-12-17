@@ -268,9 +268,11 @@ void main()
     // One invocation owns the whole row. No workgroup or device round trip.
     uint formats = formatStride <= 256u ? 0u : formatStride >> 8u;
     uint plane = (job[jb + 5u] >> 12u) | (((layoutWord >> 30u) & 1u) << 20u);
-    // The host proves the fields tile each complete record. Slots 1..5
-    // have three-bit word offsets, with the pitch in the upper bits.
+    // The host proves the fields tile each complete record. Pitch codes 1
+    // and 7 use halfword offsets for the 10- and 14-byte records.
     uint record = (layoutWord >> 12u) & 0x3ffffu;
+    uint pitch = record >> 15u;
+    uint halfPitch = pitch == 1u ? 5u : pitch == 7u ? 7u : 0u;
     while (formats != 0u) {
         uint slot = uint(findLSB(formats)) >> 2u;
         uint tag = (formats >> (slot * 4u)) & 15u;
@@ -284,17 +286,31 @@ void main()
             uvec4 raw;
             if (record != 0u) {
                 uint offset = (record >> (3u * (slot - 1u))) & 7u;
-                uint inputWord = plane + (record >> 15u) * i + offset;
-                raw = uvec4(job[inputWord],0u,0u,0u);
-                if (tag == 2u || tag == 7u || tag == 10u || tag == 11u)
-                    raw.y = job[inputWord+1u];
+                if (halfPitch != 0u) {
+                    uint first = halfPitch * i + offset;
+                    uint word = plane + (first >> 1u);
+                    uint lo = job[word];
+                    bool odd = (first & 1u) != 0u;
+                    // A final aligned four-byte field may end exactly at
+                    // the buffer limit. Only HALF3 or a split field needs hi.
+                    uint hi = 0u;
+                    if (odd || tag == 15u) hi = job[word+1u];
+                    raw = uvec4(odd ? ((lo >> 16u) | (hi << 16u)) : lo,
+                                odd ? (hi >> 16u) : hi,0u,0u);
+                } else {
+                    uint inputWord = plane + pitch * i + offset;
+                    raw = uvec4(job[inputWord],0u,0u,0u);
+                    if (tag == 2u || tag == 7u || tag == 10u || tag == 11u)
+                        raw.y = job[inputWord+1u];
+                }
             } else if (plane != 0u) {
                 raw = uvec4(job[plane+i],0u,0u,0u);
                 plane += job[jb+2u];
             } else {
                 raw = uvec4(dst[at],dst[at+1u],dst[at+2u],dst[at+3u]);
             }
-            decoded = unpackAttribute(tag,raw);
+            decoded = unpackAttribute(tag == 15u ? 2u : tag,raw);
+            if (tag == 15u) decoded.w = F1;  // HALF3 has no source W
         }
         dst[at] = decoded.x; dst[at+1u] = decoded.y; dst[at+2u] = decoded.z; dst[at+3u] = decoded.w;
         formats &= ~(15u << (slot * 4u));
