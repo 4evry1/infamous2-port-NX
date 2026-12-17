@@ -28,6 +28,8 @@
 #define VK_EG_JOBS   RSX_EDGE_JOBS
 _Static_assert(RSX_EDGE_JOB_WORDS + RSX_EDGE_STREAM_WORDS <= (1u << (32-RSX_EDGE_SPEC_BITS)),
                "compact vertex source must fit spec[0]");
+_Static_assert(RSX_EDGE_JOB_WORDS + RSX_EDGE_BURST_WORDS <= (1u << (RSX_EDGE_OFFSET_BITS + 1)),
+               "expanded snapshots must fit with one extra bit per source");
 #define VK_EG_GROUPS 65536u   /* their 64-vertex workgroups */
 #define VK_EG_PEND   8u       /* one draw's jobs (the engine's ENG_EG_JOBS) */
 
@@ -113,7 +115,8 @@ static int vk_eg_allocate_jobs(vk_eg_slot* slot, u32 tail)
             vk_destroy_idle_buffer(&slot->jobs);
         }
         if (!tail) return 0;
-        tail = tail > RSX_EDGE_BASE_STREAM_WORDS ? RSX_EDGE_BASE_STREAM_WORDS : 0;
+        tail = tail > RSX_EDGE_STREAM_WORDS ? RSX_EDGE_STREAM_WORDS :
+               tail > RSX_EDGE_BASE_STREAM_WORDS ? RSX_EDGE_BASE_STREAM_WORDS : 0;
     }
 }
 
@@ -176,7 +179,9 @@ static void vk_eg_init(void)
     if (pvkCreateDescriptorPool(s_vk.device, &dpi, NULL, &s_vkeg.dpool) != VK_SUCCESS) goto fail;
     const char* compact = getenv("PS3_EDGE_STREAM");
     const char* wide = getenv("PS3_EDGE_STREAM_WIDE");
-    const u32 requested = wide && !strcmp(wide,"1") ? RSX_EDGE_STREAM_WORDS : RSX_EDGE_BASE_STREAM_WORDS;
+    const char* burst = getenv("PS3_EDGE_BURST");
+    const u32 requested = burst && !strcmp(burst,"1") ? RSX_EDGE_BURST_WORDS :
+                          wide && !strcmp(wide,"1") ? RSX_EDGE_STREAM_WORDS : RSX_EDGE_BASE_STREAM_WORDS;
     const u32 tail = compact && !strcmp(compact,"1") && s_vkeg.skip_owned_rows ? requested : 0;
     for (u32 k = 0; k < VK_FIF_MAX; k++) {
         vk_eg_slot* S = &s_vkeg.s[k];
@@ -382,7 +387,11 @@ static int vk_eg_append(VkDeviceSize voff, u32 stride, u32 vertices)
         }
         w[5] = e->spec[0] | (e->source.word << RSX_EDGE_SPEC_BITS);
         w[6] = e->spec[1] | (e->aux.source.word << RSX_EDGE_SPEC_BITS);
-        w[7] = e->spec[2] | (e->interleave << RSX_EDGE_SPEC_BITS);
+        /* Five 3-bit offsets and a 3-bit pitch occupy bits 12..29.
+         * The two source addresses extend independently above 4 MiB. */
+        w[7] = e->spec[2] | (e->interleave << RSX_EDGE_SPEC_BITS) |
+               ((e->source.word >> RSX_EDGE_OFFSET_BITS) << 30) |
+               ((e->aux.source.word >> RSX_EDGE_OFFSET_BITS) << 31);
         if (e->interleave) {
             s_vkeg.pair_draws++;
             s_vkeg.pair_rows+=e->count;

@@ -29,11 +29,11 @@ src+=section(backend,'typedef struct vk_edge_partial_stats','} vk_edge_partial_s
 src+='static struct { vk_buffer varena; vk_edge_partial_stats edge_partial; } s_batch;\n'
 src+=section(gpu,'#define VK_EG_JOBS','static int vk_eg_env(')
 src+=r"""
-static VkDeviceSize attempts[3];
+static VkDeviceSize attempts[4];
 static unsigned attempted, failures, not_coherent, destroyed;
 static int vk_create_host_buffer(vk_buffer *b, VkDeviceSize bytes, VkBufferUsageFlags usage)
 {
-    assert(usage==VK_BUFFER_USAGE_STORAGE_BUFFER_BIT && attempted < 3);
+    assert(usage==VK_BUFFER_USAGE_STORAGE_BUFFER_BIT && attempted < 4);
     attempts[attempted++]=bytes;
     b->coherent = attempted > not_coherent;
     return attempted <= failures;
@@ -45,7 +45,7 @@ src+=section(gpu,'static u8* vk_eg_reserve_source','/* The frame slot\'s vertex 
 src+=section(gpu,'static int vk_eg_complete_rows','/* The frame slot\'s command buffer')
 src+=section(backend,'static inline void vk_edge_host_slots','enum { VK_VERTEX_ARENA_BASE')
 src+=r"""
-static u32 jobs[1u<<20], groups[16];
+static u32 jobs[RSX_EDGE_JOB_WORDS + (5u<<18)], groups[32];
 static void check_stream_capacity(void)
 {
     vk_eg_slot slot={0};
@@ -71,6 +71,17 @@ static void check_stream_capacity(void)
     assert(attempted==2 && destroyed==2 && attempts[0]==(2560u<<10));
     attempted=destroyed=failures=0;
     assert(vk_eg_allocate_jobs(&slot,0) && !slot.stream.capacity && attempted==1);
+    attempted=0;
+    s_vkeg.max_range=6u<<20;
+    const u32 expanded=5u<<18;
+    assert(vk_eg_allocate_jobs(&slot,expanded) && slot.stream.capacity==expanded);
+    attempted=0; failures=1;
+    assert(vk_eg_allocate_jobs(&slot,expanded) && slot.stream.capacity==917504);
+    assert(attempted==2 && destroyed==1);
+    attempted=destroyed=failures=0;
+    s_vkeg.max_range=4u<<20;
+    assert(vk_eg_allocate_jobs(&slot,expanded) && slot.stream.capacity==917504 && attempted==1);
+    attempted=0;
 }
 static void check_paired(void)
 {
@@ -273,6 +284,28 @@ int main(void)
     assert(x.aux.words==8);
     for (u32 i=0;i<3;++i)
         assert(!memcmp(jobs+x.aux.source.word+2+2*i,odd+1+13*i,8));
+
+    /* A high auxiliary snapshot can accompany a low plane or a high one.
+     * Exercise both high bits independently and check the last valid word. */
+    u8 expanded_rows[3*80];
+    s_batch.varena.size=s_vkeg.max_range=sizeof expanded_rows;
+    for (unsigned hi=0; hi<4; ++hi) {
+        rsx_edge_stream_begin(&slot->stream,5u<<18,19+hi);
+        slot->stream.used=slot->stream.capacity;
+        u32 limit=RSX_EDGE_JOB_WORDS+slot->stream.capacity;
+        x.source=(rsx_edge_source){(hi&1)?limit-12:RSX_EDGE_JOB_WORDS,19+hi};
+        x.decode=1u<<16;
+        x.aux.source=(rsx_edge_source){(hi&2)?limit-8:RSX_EDGE_JOB_WORDS+3,19+hi};
+        assert(vk_eng_edge_jobs(0,&x,1));
+        s_vkeg.take=1;
+        assert(vk_edge_stage_vertices(expanded_rows,NULL,0,3,80));
+        u32* record=jobs+(slot->nj-1)*8;
+        assert((record[7]>>30)==hi && (record[7]&0x3fffffffu)==0x230u);
+        assert(((record[5]>>12)|((record[7]>>30&1u)<<20))==x.source.word);
+        assert(((record[6]>>12)|((record[7]>>31)<<20))==x.aux.source.word);
+        x.aux.source.word=limit-7;
+        assert(!vk_eng_edge_jobs(0,&x,1));
+    }
 }
 """
 def run():

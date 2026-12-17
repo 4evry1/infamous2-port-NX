@@ -261,14 +261,16 @@ void main()
     const uint formatStride = job[jb + 4u];
     const uint stride = formatStride <= 256u ? formatStride : (formatStride & 255u);
     const uint row = (job[jb + 3u] + i * stride) >> 2;
-    const uint aux = job[jb+6u] >> 12u;
+    // Bits 30 and 31 of word 7 extend the two independent word offsets.
+    const uint layoutWord = job[jb + 7u];
+    const uint aux = (job[jb+6u] >> 12u) | ((layoutWord >> 31u) << 20u);
     if (aux != 0u) expandAux(aux,i,row);
     // One invocation owns the whole row. No workgroup or device round trip.
     uint formats = formatStride <= 256u ? 0u : formatStride >> 8u;
-    uint plane = job[jb + 5u] >> 12u;
+    uint plane = (job[jb + 5u] >> 12u) | (((layoutWord >> 30u) & 1u) << 20u);
     // The host proves the fields tile each complete record. Slots 1..5
     // have three-bit word offsets, with the pitch in the upper bits.
-    uint record = job[jb + 7u] >> 12u;
+    uint record = (layoutWord >> 12u) & 0x3ffffu;
     while (formats != 0u) {
         uint slot = uint(findLSB(formats)) >> 2u;
         uint tag = (formats >> (slot * 4u)) & 15u;
