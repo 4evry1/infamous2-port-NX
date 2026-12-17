@@ -26,6 +26,7 @@
 #include <switch.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -356,7 +357,7 @@ uint64_t hz_output_frame_count(void)
 static unsigned s_profile_at[8];
 static int s_profile_at_count;
 static volatile int s_screen_owned;
-enum { LOG_OUT, LOG_ERR, LOG_PLAY, LOG_COUNT };
+enum { LOG_OUT, LOG_ERR, LOG_PLAY, LOG_CLOCK, LOG_COUNT };
 static hz_log_sink *s_logs[LOG_COUNT];
 static FILE *s_log_stdout;
 static Thread s_writer;
@@ -370,17 +371,63 @@ void hz_playlog_append(const char *text, size_t length)
     hz_log_append(s_logs[LOG_PLAY], text, length);
 }
 
+/* The clock opens on the game thread after the writer starts. As for
+ * the other traces, its queue and descriptor live until process exit. */
+static hz_log_sink *log_channel(int channel)
+{
+    return __atomic_load_n(&s_logs[channel], __ATOMIC_ACQUIRE);
+}
+
+static int clock_write(void *cookie, const char *text, _READ_WRITE_BUFSIZE_TYPE length)
+{
+    if ((size_t)length > INT_MAX || !hz_log_append_ordered(cookie, text, length)) {
+        errno = EIO;
+        return -1;
+    }
+    return (int)length;
+}
+
+FILE *hz_clock_log_open(const char *path)
+{
+    const char *enabled = getenv("PS3_HZ_CLOCK_BATCH");
+    if (s_quiet || !enabled || strcmp(enabled, "1") || !path || !*path) return NULL;
+    int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0666);
+    if (fd < 0) return NULL;
+    hz_log_sink *sink = hz_log_create(fd);
+    if (!sink) { close(fd); return NULL; }
+    FILE *stream = funopen(sink, NULL, clock_write, NULL, NULL);
+    if (!stream || setvbuf(stream, NULL, _IOLBF, 0) != 0) {
+        if (stream) fclose(stream);
+        hz_log_destroy(sink);
+        close(fd);
+        return NULL;
+    }
+    __atomic_store_n(&s_logs[LOG_CLOCK], sink, __ATOMIC_RELEASE);
+    fprintf(stderr, "[hz-log] clock queued capacity=%u\n", HZ_LOG_CAPACITY);
+    return stream;
+}
+
 static void flush_logs(void)
 {
-    for (int i = 0; i < LOG_COUNT; ++i) hz_log_flush(s_logs[i]);
+    for (int i = 0; i < LOG_COUNT; ++i) hz_log_flush(log_channel(i));
 }
 
 static void log_writer(void *unused)
 {
     (void)unused;
+    enum { CLOCK_DRAINS_PER_BATCH = 4 };
+    const uint64_t batch_ns = 2000000000ull;
+    unsigned slices = 0;
     for (;;) {
-        Result rc = waitSingle(waiterForUEvent(&s_stop_writer), 2000000000ull);
+        hz_log_sink *clock_log = log_channel(LOG_CLOCK);
+        uint64_t wait_ns = clock_log ? batch_ns / CLOCK_DRAINS_PER_BATCH : batch_ns;
+        Result rc = waitSingle(waiterForUEvent(&s_stop_writer), wait_ns);
         if (R_SUCCEEDED(rc)) break;
+        if (clock_log && ++slices < CLOCK_DRAINS_PER_BATCH) {
+            hz_log_flush(clock_log);
+            continue;
+        }
+        slices = 0;
         flush_logs();
     }
 }
@@ -1157,8 +1204,8 @@ int __wrap_main(int argc, char **argv)
             if (keep_tick % 100 == 0) {
                 unsigned long long dropped = 0, errors = 0;
                 for (int i = 0; i < LOG_COUNT; ++i) {
-                    dropped += hz_log_dropped(s_logs[i]);
-                    errors += hz_log_errors(s_logs[i]);
+                    dropped += hz_log_dropped(log_channel(i));
+                    errors += hz_log_errors(log_channel(i));
                 }
                 fprintf(stderr, "[hz-log] dropped_bytes=%llu io_errors=%llu\n", dropped, errors);
                 core_usage_sample();

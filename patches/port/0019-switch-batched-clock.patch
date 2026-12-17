@@ -1,0 +1,11 @@
+--- a/game_clock.c
++++ b/game_clock.c
+@@ -431,3 +431,7 @@
+         if (e && *e) {
+-            log = fopen(e, "w");
++#ifdef __SWITCH__
++            extern FILE *hz_clock_log_open(const char *) __attribute__((weak));
++            if (hz_clock_log_open) log = hz_clock_log_open(e);
++#endif
++            if (!log) log = fopen(e, "w");
+             if (log) fprintf(log, "# t_s dt gdt dt1 dt2 n0 n1 n2(1/1440s) scale0 scale1 scale2 flag15 tb_scale_pct probes...\n");

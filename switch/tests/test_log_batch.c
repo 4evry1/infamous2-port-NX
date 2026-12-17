@@ -13,12 +13,13 @@ static unsigned writes, syncs;
 static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static pthread_t producer;
+static int emergency;
 
 ssize_t __real_write(int, const void *, size_t);
 ssize_t __wrap_write(int fd, const void *data, size_t size)
 {
     if (fd != 123) return __real_write(fd, data, size);
-    assert(!pthread_equal(producer, pthread_self()));
+    assert(emergency || !pthread_equal(producer, pthread_self()));
     ++writes;
     pthread_mutex_lock(&gate);
     waiting = 1;
@@ -36,7 +37,7 @@ ssize_t __wrap_write(int fd, const void *data, size_t size)
 }
 int __wrap_fsync(int fd)
 {
-    assert(fd == 123 && !pthread_equal(producer, pthread_self()));
+    assert(fd == 123 && (emergency || !pthread_equal(producer, pthread_self())));
     ++syncs;
     return sync_error ? -1 : 0;
 }
@@ -64,7 +65,7 @@ int main(void)
     pthread_mutex_lock(&gate);
     while (!waiting) pthread_cond_wait(&changed, &gate);
     pthread_mutex_unlock(&gate);
-    hz_log_append(sink, "abcde", 5); /* completes even with the writer blocked */
+    assert(hz_log_append_ordered(sink, "abcde", 5)); /* completes even with the writer blocked */
     hz_log_append(sink, "lost", 4);
     pthread_mutex_lock(&gate);
     resumed = 1;
@@ -84,6 +85,21 @@ int main(void)
     sync_error = 0; flush(sink); flush(sink);
     assert(writes == last_write && syncs == last_sync + 1);
     assert(hz_log_errors(sink) == 2);
+    /* Back pressure must retain the queued prefix on a full disk.
+     * Permit writes here only for the explicit emergency-drain scenario. */
+    written=0;
+    assert(hz_log_append_ordered(sink,bytes,prefix));
+    assert(written==0);
+    budget=0;
+    emergency=1;
+    assert(!hz_log_append_ordered(sink,"clock\n",6));
+    assert(hz_log_errors(sink)==3 && hz_log_dropped(sink)==10);
+    budget=-1;
+    assert(hz_log_append_ordered(sink,"retry\n",6));
+    assert(written==prefix && !memcmp(result,bytes,prefix));
+    emergency=0;
+    flush(sink);
+    assert(written==prefix+6 && !memcmp(result+prefix,"retry\n",6));
     free(bytes);
     hz_log_destroy(sink);
 }

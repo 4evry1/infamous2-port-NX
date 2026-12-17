@@ -156,6 +156,11 @@ static inline u32 rsx_edge_pack_aux(const rsx_vertex_fetch_plan* plan,
     data += sizeof header;
     if (bytes == 4u*step && f->stride == bytes) {
         memcpy(data,f->stable_base,(size_t)elements*bytes);
+    } else if (bytes == 8u) {
+        /* Strided float2 and half4 may start unaligned. A fixed width
+         * keeps the copy inline without touching the following element. */
+        for (u32 i=0; i<elements; ++i)
+            memcpy(data+(size_t)i*8u, f->stable_base+(size_t)i*f->stride, 8u);
     } else {
         for (u32 i=0; i<elements; ++i) {
             u8* dst = data + (size_t)i*step*4u;

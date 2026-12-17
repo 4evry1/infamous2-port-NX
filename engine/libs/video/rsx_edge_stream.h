@@ -7,7 +7,8 @@
 enum {
     RSX_EDGE_DEFAULT_TAG = 14u, RSX_EDGE_DEFAULT_WORDS = 4u,
     RSX_EDGE_JOBS = 16384u, RSX_EDGE_JOB_WORDS = RSX_EDGE_JOBS * 8u,
-    RSX_EDGE_STREAM_WORDS = (2u << 20) / 4u, RSX_EDGE_SPEC_BITS = 12u
+    RSX_EDGE_BASE_STREAM_WORDS = (2u << 20) / 4u, RSX_EDGE_SPEC_BITS = 12u,
+    RSX_EDGE_STREAM_WORDS = (1u << (32 - RSX_EDGE_SPEC_BITS)) - RSX_EDGE_JOB_WORDS
 };
 typedef struct { uint32_t word, epoch; } rsx_edge_source;
 typedef struct { rsx_edge_source source; uint32_t slot, words; } rsx_edge_aux;

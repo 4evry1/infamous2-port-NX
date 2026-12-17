@@ -37,21 +37,36 @@ void hz_log_destroy(hz_log_sink *s)
     free(s);
 }
 
-void hz_log_append(hz_log_sink *s, const void *bytes, size_t length)
+static int try_append(hz_log_sink *s, const void *bytes, size_t length)
 {
-    if (!s || !length) return;
     pthread_mutex_lock(&s->queue);
-    if (length <= HZ_LOG_CAPACITY - s->used) {
+    const int fits = length <= HZ_LOG_CAPACITY - s->used;
+    if (fits) {
         size_t tail = (s->head + s->used) % HZ_LOG_CAPACITY;
         size_t first = HZ_LOG_CAPACITY - tail;
         if (first > length) first = length;
         memcpy(s->bytes + tail, bytes, first);
         memcpy(s->bytes, (const unsigned char *)bytes + first, length - first);
         s->used += length;
-    } else {
-        atomic_fetch_add_explicit(&s->dropped, length, memory_order_relaxed);
     }
     pthread_mutex_unlock(&s->queue);
+    return fits;
+}
+
+void hz_log_append(hz_log_sink *s, const void *bytes, size_t length)
+{
+    if (s && length && !try_append(s, bytes, length))
+        atomic_fetch_add_explicit(&s->dropped, length, memory_order_relaxed);
+}
+
+int hz_log_append_ordered(hz_log_sink *s, const void *bytes, size_t length)
+{
+    if (!s || (!bytes && length)) return 0;
+    if (!length || try_append(s, bytes, length)) return 1;
+    hz_log_flush(s);
+    if (try_append(s, bytes, length)) return 1;
+    atomic_fetch_add_explicit(&s->dropped, length, memory_order_relaxed);
+    return 0;
 }
 
 void hz_log_flush(hz_log_sink *s)

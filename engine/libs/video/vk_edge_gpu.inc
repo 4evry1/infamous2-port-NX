@@ -96,6 +96,25 @@ static void vk_eg_shutdown(void)
     /* the ring stays mapped: an SPU thread may still be writing an item into it (it is the process's to the end) */
 }
 
+/* Only the tail is optional. Every successful slot still owns the
+ * complete job table and its own exact capacity for all later epochs. */
+static int vk_eg_allocate_jobs(vk_eg_slot* slot, u32 tail)
+{
+    for (;;) {
+        const VkDeviceSize bytes = (RSX_EDGE_JOB_WORDS + tail) * sizeof(u32);
+        if (bytes <= s_vkeg.max_range) {
+            if (!vk_create_host_buffer(&slot->jobs, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) &&
+                slot->jobs.coherent) {
+                rsx_edge_stream_begin(&slot->stream, tail, ++s_vkeg.stream_epoch);
+                return 1;
+            }
+            vk_destroy_idle_buffer(&slot->jobs);
+        }
+        if (!tail) return 0;
+        tail = tail > RSX_EDGE_BASE_STREAM_WORDS ? RSX_EDGE_BASE_STREAM_WORDS : 0;
+    }
+}
+
 static void vk_eg_init(void)
 {
     if (!vk_eg_env()) return;
@@ -152,19 +171,15 @@ static void vk_eg_init(void)
                                        .maxSets = VK_FIF_MAX, .poolSizeCount = 1, .pPoolSizes = &ps };
     if (pvkCreateDescriptorPool(s_vk.device, &dpi, NULL, &s_vkeg.dpool) != VK_SUCCESS) goto fail;
     const char* compact = getenv("PS3_EDGE_STREAM");
-    const u32 tail = compact && !strcmp(compact,"1") && s_vkeg.skip_owned_rows ? RSX_EDGE_STREAM_WORDS : 0;
+    const char* wide = getenv("PS3_EDGE_STREAM_WIDE");
+    const u32 requested = wide && !strcmp(wide,"1") ? RSX_EDGE_STREAM_WORDS : RSX_EDGE_BASE_STREAM_WORDS;
+    const u32 tail = compact && !strcmp(compact,"1") && s_vkeg.skip_owned_rows ? requested : 0;
     for (u32 k = 0; k < VK_FIF_MAX; k++) {
         vk_eg_slot* S = &s_vkeg.s[k];
-        u32 words = tail;
-        if (words && (vk_create_host_buffer(&S->jobs, (RSX_EDGE_JOB_WORDS+words)*4u,
-                                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) || !S->jobs.coherent)) {
-            vk_destroy_idle_buffer(&S->jobs);
-            words = 0;
-        }
-        rsx_edge_stream_begin(&S->stream,words,++s_vkeg.stream_epoch);
-        if ((!words && (vk_create_host_buffer(&S->jobs, RSX_EDGE_JOB_WORDS*4u,
-                                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) || !S->jobs.coherent)) ||
-            vk_create_host_buffer(&S->grp, VK_EG_GROUPS * 8u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) || !S->grp.coherent)
+        if (!vk_eg_allocate_jobs(S, tail)) goto fail;
+        if (tail) VK_LOG("[edge-tail-cap] slot=%u capacity=%u requested=%u\n",
+                         k, S->stream.capacity * 4u, tail * 4u);
+        if (vk_create_host_buffer(&S->grp, VK_EG_GROUPS * 8u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) || !S->grp.coherent)
             goto fail;
         VkCommandBufferAllocateInfo cai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = s_vk.pool,
                                             .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };

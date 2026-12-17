@@ -20,7 +20,7 @@ src = r"""
 #include "rsx_draw_engine.h"
 #include "rsx_edge_decode.h"
 #define VK_FIF_MAX 2
-typedef struct { void* ptr; VkBuffer buf; VkDeviceSize size; } vk_buffer;
+typedef struct { void* ptr; VkBuffer buf; VkDeviceSize size; int coherent; } vk_buffer;
 static unsigned s_fif_cur;
 #define vk_batch_on() 1
 #define vk_batch_shadow() 1
@@ -28,13 +28,53 @@ static unsigned s_fif_cur;
 src+=section(backend,'typedef struct vk_edge_partial_stats','} vk_edge_partial_stats;')+'} vk_edge_partial_stats;\n'
 src+='static struct { vk_buffer varena; vk_edge_partial_stats edge_partial; } s_batch;\n'
 src+=section(gpu,'#define VK_EG_JOBS','static int vk_eg_env(')
+src+=r"""
+static VkDeviceSize attempts[3];
+static unsigned attempted, failures, not_coherent, destroyed;
+static int vk_create_host_buffer(vk_buffer *b, VkDeviceSize bytes, VkBufferUsageFlags usage)
+{
+    assert(usage==VK_BUFFER_USAGE_STORAGE_BUFFER_BIT && attempted < 3);
+    attempts[attempted++]=bytes;
+    b->coherent = attempted > not_coherent;
+    return attempted <= failures;
+}
+static void vk_destroy_idle_buffer(vk_buffer *b) { ++destroyed; memset(b,0,sizeof *b); }
+"""
+src+=section(gpu,'static int vk_eg_allocate_jobs','static void vk_eg_init')
 src+=section(gpu,'static u8* vk_eg_reserve_source','/* The frame slot\'s vertex arena')
 src+=section(gpu,'static int vk_eg_complete_rows','/* The frame slot\'s command buffer')
 src+=section(backend,'static inline void vk_edge_host_slots','enum { VK_VERTEX_ARENA_BASE')
 src+=r"""
-static u32 jobs[RSX_EDGE_JOB_WORDS+10], groups[16];
+static u32 jobs[1u<<20], groups[16];
+static void check_stream_capacity(void)
+{
+    vk_eg_slot slot={0};
+    s_vkeg.max_range=4u<<20;
+    assert(vk_eg_allocate_jobs(&slot,RSX_EDGE_STREAM_WORDS));
+    assert(attempted==1 && attempts[0]==4u<<20);
+    assert(slot.stream.capacity==917504 && slot.stream.used==0);
+    uint8_t* base=(uint8_t*)(jobs+RSX_EDGE_JOB_WORDS);
+    rsx_edge_source ref={0};
+    assert(rsx_edge_stream_take(&slot.stream,base,slot.stream.capacity-1,&ref)==base);
+    assert(rsx_edge_stream_take(&slot.stream,base,1,&ref)==(uint8_t*)&jobs[(1u<<20)-1]);
+    assert((ref.word<<12)==0xfffff000u && rsx_edge_stream_valid(&slot.stream,ref,1));
+    assert(!rsx_edge_stream_take(&slot.stream,base,1,&ref));
+    attempted=0; not_coherent=1;
+    assert(vk_eg_allocate_jobs(&slot,RSX_EDGE_STREAM_WORDS));
+    assert(attempted==2 && destroyed==1 && attempts[1]==(2560u<<10));
+    assert(slot.stream.capacity==524288 && !slot.stream.used && !rsx_edge_stream_valid(&slot.stream,ref,1));
+    attempted=destroyed=not_coherent=0; failures=2;
+    assert(vk_eg_allocate_jobs(&slot,RSX_EDGE_STREAM_WORDS));
+    assert(attempted==3 && destroyed==2 && attempts[2]==(512u<<10) && !slot.stream.capacity);
+    attempted=destroyed=0;
+    assert(!vk_eg_allocate_jobs(&slot,RSX_EDGE_BASE_STREAM_WORDS));
+    assert(attempted==2 && destroyed==2 && attempts[0]==(2560u<<10));
+    attempted=destroyed=failures=0;
+    assert(vk_eg_allocate_jobs(&slot,0) && !slot.stream.capacity && attempted==1);
+}
 int main(void)
 {
+    check_stream_capacity();
     u8 src[24], dst[192], scratch[192];
     for (unsigned i=0;i<24;i++) src[i]=i;
     vk_eg_slot* slot=&s_vkeg.s[0];
@@ -153,6 +193,16 @@ int main(void)
     assert(rsx_edge_pack_aux(&p,0,3,7,vk_eg_reserve_source,0,&x.aux)==8);
     data=jobs+x.aux.source.word;
     assert(data[2]==17 && data[3]==42 && data[4]==255);
+    u8 odd[35];
+    for (u32 i=0;i<sizeof odd;++i) odd[i]=(u8)(i+19);
+    extra->stable_base=odd+1;
+    extra->desc.type=RSX_VTX_TYPE_FLOAT; extra->desc.size=2;
+    extra->stride=13; extra->elem_size=8;
+    rsx_edge_stream_begin(&slot->stream,8,18);
+    assert(rsx_edge_pack_aux(&p,0,3,7,vk_eg_reserve_source,0,&x.aux)==8);
+    assert(x.aux.words==8);
+    for (u32 i=0;i<3;++i)
+        assert(!memcmp(jobs+x.aux.source.word+2+2*i,odd+1+13*i,8));
 }
 """
 def run():
