@@ -11,6 +11,21 @@ extern "C" {
  * the toggles (PS3RECOMP_WSI_RETRY and the test hook PS3RECOMP_WSI_FAULT_QUEUE): the Vulkan backend makes it after env.txt is applied, whereas
  * the wrappers already run in the boot text console, so until it is made every toggle reads as off. */
 void hz_wsi_begin(void);
+
+/* The applet message owner publishes the cached libnx focus state. */
+void hz_wsi_focus_poll(void);
+int hz_wsi_focus_state(void);
+int hz_wsi_window_hidden(void);
+/* The Vulkan presentation owner marks terminal loss for this device. */
+int hz_wsi_surface_lost(void);
+void hz_wsi_mark_surface_lost(void);
+void hz_wsi_reset_surface(void);
+int hz_wsi_auto_profile_allowed(void);
+/* A terminal binder failure observed in this thread's current WSI call. */
+int hz_wsi_session_closed(void);
+/* Names have static storage. Only the serialized presenter publishes them. */
+void hz_wsi_phase(const char *phase);
+const char *hz_wsi_current_phase(void);
 /* A libnx call of the current WSI call failed (called by the wrappers, and by the nwindowQueueBuffer wrap in hz_entry.c). */
 void hz_wsi_native_error(const char *call, uint32_t result);
 /* One line to stderr and to the fsync'd hb.log: tick, thread, the Vulkan call, its VkResult, the libnx Result of this thread's last

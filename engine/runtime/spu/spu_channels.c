@@ -12,6 +12,7 @@
  * embed one), in a small lazily-populated registry.
  */
 
+#define SPU_DMA_STREAM_OWNER 1
 #include "spu_dma.h"
 #include "spu_float_mode.h"
 #include "spu_host_put.h"
@@ -372,6 +373,7 @@ void (*g_spu_put_hook)(uint32_t ea, uint32_t size) = 0;
  * compare), with the SPU and its LS address: the Edge native's GPU skinning binds the vertex output of a segment it
  * deferred to the ring address it goes to. NULL = off (one load and a branch not taken per transfer). */
 void (*g_spu_put_ls_hook)(spu_context* spu, uint32_t lsa, uint32_t ea, uint32_t size) = 0;
+const spu_get_observer *g_spu_get_observer;
 const spu_host_put_hooks* g_spu_host_put_hooks;
 /* (critic2) memory the RSX reads (spu_dma.h spu_put_copy); NULL = none. */
 int (*g_spu_put_rsx_hook)(uint32_t ea, uint32_t size) = 0;
@@ -2310,6 +2312,7 @@ int spu_chfront_direct_ok(void)
  * spu_wrch's tail do, minus the wake of a thread that is not asleep (see spu_mfc_tag_update). A
  * recorder switched on after the lifted TU's test sends the write through spu_wrch as before. */
 static int s_xfer_front = -1;   /* PS3_SPU_XFER_FRONT (spu_mfc_cmd) */
+enum { SPU_XFER_FUSED_GET = 2 };
 static __attribute__((noinline, cold)) int spu_xfer_front_init(void)
 {
     const char* e = getenv("PS3_SPU_XFER_FRONT");
@@ -2318,11 +2321,66 @@ static __attribute__((noinline, cold)) int spu_xfer_front_init(void)
 #else
     const int on = e && e[0] == '1';              /* the PC builds: off (mfc_submit as upstream) unless =1 */
 #endif
-    __atomic_store_n(&s_xfer_front, on, __ATOMIC_RELAXED);
-    return on;
+    int mode = on;
+#if PS3_SPU_XFER_LEAN
+    const char* fused = getenv("PS3_SPU_GET_FUSED");
+    if (on && fused && !strcmp(fused, "1")) mode = SPU_XFER_FUSED_GET;
+#endif
+    int expected = -1;
+    if (!__atomic_compare_exchange_n(&s_xfer_front, &expected, mode, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        return expected;
+    if (mode == SPU_XFER_FUSED_GET)
+        fprintf(stderr, "[spu-dma] PS3_SPU_GET_FUSED=1: plain GET command and copy share one frame\n");
+    return mode;
 }
 
+static inline __attribute__((always_inline)) void spu_mfc_xfer_front(spu_context* ctx, uint32_t cmd, int fused)
+{
+    mfc_engine* mfc = mfc_for(ctx);
+    const uint32_t tag = ctx->mfc_tag & 0x1F;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    mfc->tag_completed &= ~(1u << tag);
+    const uint64_t ea = ((uint64_t)ctx->mfc_eah << 32) | ctx->mfc_eal;
+    mfc_put_ls_hook(ctx, ctx->mfc_lsa, ea, ctx->mfc_size, cmd);
+#if PS3_SPU_XFER_LEAN
+    if (fused)
+        (void)mfc_lean_get_body(ctx, ctx->mfc_lsa, ea, ctx->mfc_size, MFC_GET_CMD);
+    else
+#endif
+        (void)mfc_do_transfer_lean(ctx, ctx->mfc_lsa, ea, ctx->mfc_size, cmd);
+    if (!(ctx->list_stall_mask & (1u << tag))) mfc->tag_completed |= (1u << tag);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+
+#if PS3_SPU_XFER_LEAN
+static __attribute__((noinline)) void spu_mfc_cmd_general(spu_context* ctx, uint32_t cmd);
+
+/* The general front also handles atomics and lists. On A57 its prologue
+ * and mfc_lean_get's saved almost the entire callee-saved register set
+ * twice per plain GET. The specialized entry shares all effects, including
+ * the two full fences and the invalid-transfer tag completion behavior. */
+static __attribute__((noinline)) void spu_mfc_cmd_fused_get(spu_context* ctx)
+{
+    if (!g_spu_jobrec_mode && !ctx->policy_mode && ctx->image_id != 2 && spu_dma_fast()) {
+        spu_mfc_xfer_front(ctx, MFC_GET_CMD, 1);
+        return;
+    }
+    spu_mfc_cmd_general(ctx, MFC_GET_CMD);
+}
+
+/* Tail dispatch keeps the specialized frame off PUT, atomic and disabled paths. */
 void spu_mfc_cmd(spu_context* ctx, uint32_t cmd)
+{
+    if (cmd == MFC_GET_CMD && __atomic_load_n(&s_xfer_front, __ATOMIC_RELAXED) == SPU_XFER_FUSED_GET)
+        spu_mfc_cmd_fused_get(ctx);
+    else
+        spu_mfc_cmd_general(ctx, cmd);
+}
+
+static __attribute__((noinline)) void spu_mfc_cmd_general(spu_context* ctx, uint32_t cmd)
+#else
+void spu_mfc_cmd(spu_context* ctx, uint32_t cmd)
+#endif
 {
     if (__builtin_expect(g_spu_jobrec_mode != 0, 0)) { spu_wrch(ctx, MFC_Cmd, spu_make_preferred_u32(cmd)); return; }
     if (cmd == MFC_GETLLAR_CMD || cmd == MFC_PUTLLC_CMD || cmd == MFC_PUTLLUC_CMD || cmd == MFC_PUTQLLUC_CMD) {
@@ -2352,15 +2410,7 @@ void spu_mfc_cmd(spu_context* ctx, uint32_t cmd)
         int on = __atomic_load_n(&s_xfer_front, __ATOMIC_RELAXED);
         if (__builtin_expect(on < 0, 0)) on = spu_xfer_front_init();
         if (on && spu_cmd_plain_xfer(cmd) && !ctx->policy_mode && ctx->image_id != 2 && spu_dma_fast()) {
-            mfc_engine* mfc = mfc_for(ctx);
-            const uint32_t tag = ctx->mfc_tag & 0x1F;
-            __atomic_thread_fence(__ATOMIC_SEQ_CST);
-            mfc->tag_completed &= ~(1u << tag);
-            const uint64_t ea = ((uint64_t)ctx->mfc_eah << 32) | ctx->mfc_eal;
-            mfc_put_ls_hook(ctx, ctx->mfc_lsa, ea, ctx->mfc_size, cmd);   /* (edge-gpu) as mfc_do_transfer does */
-            (void)mfc_do_transfer_lean(ctx, ctx->mfc_lsa, ea, ctx->mfc_size, cmd);
-            if (!(ctx->list_stall_mask & (1u << tag))) mfc->tag_completed |= (1u << tag);
-            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            spu_mfc_xfer_front(ctx, cmd, 0);
             return;
         }
     }

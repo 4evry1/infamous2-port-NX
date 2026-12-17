@@ -57,8 +57,8 @@ static VkPipeline vk_shadow_variant(vk_eng_pipe *p, unsigned topo, VkPipeline or
 
 enum { VK_SHADOW_MAX_INSTANCES=32, VK_SHADOW_VS_BYTES=514*16 };
 static _Thread_local struct {
-    int enabled, stats;
-    unsigned long long groups, joined;
+    int enabled, stats, elide_bind_restore;
+    unsigned long long groups, joined, avoided_pipeline_binds, avoided_descriptor_binds;
     u32 indices, topology, generation, regular[2], packed_offset, capacity;
     VkPipeline original, instanced;
     VkCommandBuffer cmd;
@@ -68,7 +68,13 @@ static _Thread_local struct {
     vk_eng_pipe *program;
 } shadow_group;
 
-static void vk_shadow_flush(void)
+enum vk_shadow_replaced_binding {
+    VK_SHADOW_RESTORE_ALL,
+    VK_SHADOW_PIPELINE_REPLACED,
+    VK_SHADOW_DESCRIPTOR_REPLACED,
+};
+
+static void vk_shadow_flush_group(enum vk_shadow_replaced_binding replaced)
 {
     u32 n=vk_shadow_pending_count;
     if (!n) return;
@@ -84,17 +90,45 @@ static void vk_shadow_flush(void)
     ++s_gp_ops[7];
     if (n>1) {
         if (shadow_group.stats) {
-            shadow_group.joined+=n-1;
+            shadow_group.joined += n-1;
+            shadow_group.avoided_pipeline_binds += replaced == VK_SHADOW_PIPELINE_REPLACED;
+            shadow_group.avoided_descriptor_binds += replaced == VK_SHADOW_DESCRIPTOR_REPLACED;
             ++shadow_group.groups;
             if (shadow_group.groups==1 || !(shadow_group.groups & 1023))
-                fprintf(stderr,"[shadow-instances] groups=%llu saved_draw_calls=%llu\n",
-                        shadow_group.groups,shadow_group.joined);
+                fprintf(stderr,"[shadow-instances] groups=%llu saved_draw_calls=%llu"
+                        " avoided_pipeline_binds=%llu avoided_descriptor_binds=%llu\n",
+                        shadow_group.groups, shadow_group.joined,
+                        shadow_group.avoided_pipeline_binds, shadow_group.avoided_descriptor_binds);
         }
-        /* The engine cache still describes the first draw's bindings. */
-        (pvkCmdBindPipeline)(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,shadow_group.original);
-        (pvkCmdBindDescriptorSets)(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,s_g.pipe_layout,
-                                   0,1,&shadow_group.set,2,shadow_group.regular);
+        /* The cache still describes the first draw. A following bind can
+         * establish that binding's new value without restoring the old one. */
+        if (replaced != VK_SHADOW_PIPELINE_REPLACED)
+            (pvkCmdBindPipeline)(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,shadow_group.original);
+        if (replaced != VK_SHADOW_DESCRIPTOR_REPLACED)
+            (pvkCmdBindDescriptorSets)(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,s_g.pipe_layout,
+                                       0,1,&shadow_group.set,2,shadow_group.regular);
     }
+}
+
+static void vk_shadow_flush(void)
+{
+    vk_shadow_flush_group(VK_SHADOW_RESTORE_ALL);
+}
+
+static __attribute__((noinline)) void vk_shadow_before_pipeline_bind(VkCommandBuffer cmd, VkPipelineBindPoint point)
+{
+    const int replaces = shadow_group.elide_bind_restore && cmd == shadow_group.cmd &&
+                         point == VK_PIPELINE_BIND_POINT_GRAPHICS;
+    vk_shadow_flush_group(replaces ? VK_SHADOW_PIPELINE_REPLACED : VK_SHADOW_RESTORE_ALL);
+}
+
+static __attribute__((noinline)) void vk_shadow_before_descriptor_bind(VkCommandBuffer cmd, VkPipelineBindPoint point,
+                                              VkPipelineLayout layout, u32 first, u32 count, u32 offsets)
+{
+    const int replaces = shadow_group.elide_bind_restore && cmd == shadow_group.cmd &&
+                         point == VK_PIPELINE_BIND_POINT_GRAPHICS && layout == s_g.pipe_layout &&
+                         first == 0 && count == 1 && offsets == 2;
+    vk_shadow_flush_group(replaces ? VK_SHADOW_DESCRIPTOR_REPLACED : VK_SHADOW_RESTORE_ALL);
 }
 
 static int vk_shadow_allowed(void)
@@ -106,7 +140,9 @@ static int vk_shadow_allowed(void)
     if (!shadow_group.enabled) {
         const char *value=getenv("PS3RECOMP_VK_SHADOW_INSTANCES");
         const char *stats=getenv("PS3RECOMP_VK_SHADOW_INSTANCE_STATS");
+        const char *elide=getenv("PS3RECOMP_VK_SHADOW_BIND_ELIDE");
         shadow_group.stats=stats && !strcmp(stats,"1");
+        shadow_group.elide_bind_restore=elide && !strcmp(elide,"1");
         shadow_group.enabled=value && !strcmp(value,"0") ? -1 : 1;
     }
     return shadow_group.enabled>0 && rsx_finish_in_current_drain(vk_shadow_flush);

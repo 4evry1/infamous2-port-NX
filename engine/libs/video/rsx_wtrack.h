@@ -63,6 +63,13 @@ int  rsx_wt_mode(void);
 /* The page-protection tracker sees every write itself. */
 #define rsx_wt_note_write(ea, len) ((void)0)
 static inline int rsx_wt_tex_mode(void) { return 0; }
+static inline int rsx_wt_vtx_mode(void) { return 0; }
+static inline int rsx_wt_geometry_query(const void* p, size_t n, uint64_t* stamp)
+{ (void)p; (void)n; (void)stamp; return 0; }
+static inline int rsx_wt_geometry_arm(const void* p, size_t n, uint64_t* stamp)
+{ (void)p; (void)n; (void)stamp; return 0; }
+static inline void rsx_wt_geometry_distrust(const void* p, size_t n)
+{ (void)p; (void)n; }
 #define rsx_wt_distrust(p, n) ((void)0)
 #define rsx_wt_tc_add(i, n) ((void)0)
 static inline void rsx_wt_tex_stats_text(char* buf, size_t cap, uint32_t frame, rsx_wt_tc_mark* mark)
@@ -71,10 +78,12 @@ static inline void rsx_wt_tex_stats_text(char* buf, size_t cap, uint32_t frame, 
 /* (rhash) No page protection here (a fault per first write is too dear on Horizon): software stamps, see
  * rsx_wtrack_soft.inc. The writers say what they wrote; PS3RECOMP_WTRACK 0 (default) / 1 / 2 as above. */
 extern int g_rsx_wt_mode;                  /* -1 until the first rsx_wt_mode() */
-extern int g_rsx_wt_on;                    /* 1 while stamps are being kept (either setting non-zero) */
+extern int g_rsx_wt_on;                    /* 1 while stamps are being kept */
 extern int g_rsx_wt_tex_mode;              /* (texstamps) PS3RECOMP_ENG_TEX_STAMPS: 0 off, 1 on, 2 shadow */
+extern int g_rsx_wt_vtx_mode;
 extern uint64_t g_rsx_wt_tc[RSX_WT_TC_N];
 int  rsx_wt_mode_init(void);
+int  rsx_wt_tracking_active(void);
 void rsx_wt_note_write_slow(uint32_t ea, uint32_t len);
 void rsx_wt_report(const char* tag);       /* totals line (tests) */
 static inline int rsx_wt_mode(void)
@@ -93,6 +102,18 @@ static inline int rsx_wt_tex_mode(void)
     if (__builtin_expect(__atomic_load_n(&g_rsx_wt_mode, __ATOMIC_ACQUIRE) < 0, 0)) rsx_wt_mode_init();
     return __atomic_load_n(&g_rsx_wt_tex_mode, __ATOMIC_RELAXED);
 }
+/* The RSX thread has already initialized the tracker via rsx_wt_mode(). */
+static inline int rsx_wt_vtx_mode(void)
+{
+    return __atomic_load_n(&g_rsx_wt_vtx_mode, __ATOMIC_RELAXED);
+}
+/* The geometry inventory is independent of the live texture inventory.
+ * The probe/renderer may watch concurrently. Writers note both inventories. */
+int rsx_wt_geometry_query(const void* p, size_t n, uint64_t* stamp);
+int rsx_wt_geometry_arm(const void* p, size_t n, uint64_t* stamp);
+int rsx_wt_geometry_arm_guest(uint32_t ea, size_t n, uint64_t* stamp);
+int rsx_wt_geometry_query_guest(uint32_t ea, size_t n, uint64_t* stamp);
+void rsx_wt_geometry_distrust(const void* p, size_t n);
 #define rsx_wt_tc_add(i, n) (g_rsx_wt_tc[i] += (n))
 /* The pages of [p, p+n) were written by something the stamps do not see: they are not armed again, and entries
  * watching them stop being clean. RSX thread only. */

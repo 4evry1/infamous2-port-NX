@@ -218,7 +218,14 @@ extern volatile long g_rsx_hudlog_key;
 /* (edge-gpu) one Edge item's slots in the next draw() call's vertices: the item header at ring word `hdr`, the draw's vertices
  * [v0, v0 + count) (the item's vertex numbers), their rows from `row0` (the byte offset of v0's row in the draw's vertex data,
  * relative to the first row the engine passes), spec[i] = slot << 8 | kind << 4 | word (kind 0 = unused; edge_slots.comp). */
-typedef struct rsx_be_edge_job { u32 hdr, v0, count, row0; u32 spec[3]; } rsx_be_edge_job;
+/* decode: four-bit raw attribute formats for full-span jobs, zero for
+ * ordinary rows. Never overlaps a slot named in spec. */
+#include "rsx_edge_stream.h"
+typedef struct rsx_be_edge_job {
+    u32 hdr, v0, count, row0;
+    u32 spec[3], decode;
+    rsx_edge_source source;
+} rsx_be_edge_job;
 /* (edge-gpu) the engine's counts, one line on stderr (the backend's PS3RECOMP_EDGE_GPUSKIN_LOG report) */
 void rsx_draw_engine_egpu_report(void);
 
@@ -468,6 +475,15 @@ typedef struct rsx_draw_backend {
      * the Edge items the SPUs deferred: engine/runtime/spu/spu_edge_gpu.h). jobs NULL: a query, 1 = the backend can fill a
      * draw() call's slots now. Returns 1 = taken (0: the engine fetches the slots itself). */
     int (*edge_jobs)(void* user, const struct rsx_be_edge_job* jobs, u32 n);
+    /* Optional. Like draw_vbuf_ib, but with freshly fetched vertex bytes.
+     * The backend consumes or copies vertices before returning. */
+    void (*draw_vertices_ib)(void* user, rsx_topology topology, const void* vertices,
+                             u32 vertex_count, u32 stride, u32 ibuf, u32 index_count);
+    /* Optional ordered transfer of the pre-overlay color to/from a private image. */
+    int (*pause_scene_copy)(void* user, u32 surface, int restore);
+    /* Optional. The caller fills the reserved words immediately. The
+     * backend retains that immutable slice through the submission fence. */
+    rsx_edge_reserve_fn edge_reserve;
 } rsx_draw_backend;
 
 /* The light pass's constants, as the backend's shader reads them. */

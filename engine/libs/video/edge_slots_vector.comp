@@ -1,0 +1,270 @@
+#version 450
+// edge_slots.comp (edge-gpu P3, 2026-12-05): the renderer's Edge slots, one vertex of a draw's job per invocation. A job names a
+// deferred segment (its item header in the ring), a run of its output vertexes, where the draw's float4 rows are in the vertex
+// arena, and up to three slots: each slot is filled exactly as the engine's CPU fetch would fill it from the bytes the SPU would
+// have written (rsx_vertex_compact.c: float size n = n words then (0, 0, 0, 1.0f) padding, cmp32 = (x / 1023, y / 1023, z / 511, 1)).
+// The vertex's output words come from P2's fused kernel (skinning 0xD0A8 + 0x99E8 / 0x9950 packing: round toward zero, denormals
+// flushed, fused multiply-add); the cmp32 decode is a table the CPU built with its own expression (bit-identical by construction).
+#extension GL_EXT_spirv_intrinsics : require
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4468], 4463, 32);   // RoundingModeRTZ fp32
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4465], 4460, 32);   // DenormFlushToZero fp32
+layout(local_size_x = 64) in;
+// the ring: item headers and their inputs (LS byte order). An item header: 32 words. [0] fmt (1, 2), [1] multi | renorm << 1 |
+// r105 << 2 | nst << 4, [2] n4, [3] nn, [4] n8, [5] output vertexes, [6] palette (word offset), [7] bone bytes (byte offset),
+// [8..12] input streams (word offsets: pos, st0, st1, st2, s60), [13] unused, [14..16] the stream behind U0..U2 (0..4; ~0 = the
+// static copy), [17..19] the static copies (word offsets), [20..23] scale, [24..27] bias. Offsets are from the ring's start.
+layout(std430, binding = 0) readonly restrict buffer Ring { uint blob[]; };
+// a job: 8 words. [0] item header (word offset in the ring), [1] first vertex, [2] vertexes, [3] arena byte offset of the first
+// vertex's row, [4] row stride (bytes), [5..7] slots: slot << 8 | kind << 4 | word (kind 0 none, 1..4 float of that many
+// components from output word `word`, 5 cmp32 of output word `word`).
+// Word 5 bits 12..31 select the first compact plane in Jobs, zero for in-row input.
+layout(std430, binding = 1) readonly restrict buffer Jobs { uint job[]; };
+layout(std430, binding = 2) readonly restrict buffer Groups { uvec2 grp[]; };   // (job, first vertex of the job) per workgroup
+layout(std430, binding = 3) restrict buffer Arena { uint dst[]; };
+// [0, 2048) x and y: (float)sext11(i) / 1023.0f; [2048, 3072) z: (float)sext10(i) / 511.0f (bits)
+layout(std430, binding = 4) readonly restrict buffer Lut { uint lut[]; };
+layout(push_constant) uniform PC { uint first_group, ngroups; } pc;
+
+const uint F1 = 0x3F800000u, B_RSQ = 0x71800000u, INV255 = 0x3B808080u;
+const uint k_rsq_lut[64] = uint[64](
+    0x350160u, 0x34E954u, 0x2F993Du, 0x2F993Du, 0x2AA523u, 0x2AA523u, 0x26190Du, 0x26190Du,
+    0x21E4F9u, 0x21E4F9u, 0x1E00E9u, 0x1E00E9u, 0x1A5CD9u, 0x1A5CD9u, 0x16F8CBu, 0x16F8CBu,
+    0x13CCC0u, 0x13CCC0u, 0x10CCB3u, 0x10CCB3u, 0x0E00AAu, 0x0E00AAu, 0x0B58A1u, 0x0B58A1u,
+    0x08D498u, 0x08D498u, 0x067491u, 0x067491u, 0x043089u, 0x043089u, 0x020C83u, 0x020C83u,
+    0x7FFDF4u, 0x7FD1DEu, 0x7859C8u, 0x783DBAu, 0x71559Cu, 0x71559Cu, 0x6AE57Cu, 0x6AE57Cu,
+    0x64F561u, 0x64F561u, 0x5F7149u, 0x5F7149u, 0x5A4D33u, 0x5A4D33u, 0x55811Fu, 0x55811Fu,
+    0x51050Fu, 0x51050Fu, 0x4CC8FEu, 0x4CC8FEu, 0x48D0F0u, 0x48D0F0u, 0x4510E4u, 0x4510E4u,
+    0x4180D7u, 0x4180D7u, 0x3E24CCu, 0x3E24CCu, 0x3AF4C3u, 0x3AF4C3u, 0x37E8BAu, 0x37E8BAu);
+
+uint bs(uint x) { return (x << 24) | ((x & 0xFF00u) << 8) | ((x >> 8) & 0xFF00u) | (x >> 24); }
+uint ld(uint w) { return bs(blob[w]); }                                   // an LS word
+uvec4 ldq(uint w) { return uvec4(ld(w), ld(w + 1u), ld(w + 2u), ld(w + 3u)); }
+uint byte_at(uint b) { return (blob[b >> 2] >> (8u * (b & 3u))) & 0xFFu; }   // LS byte b (the blob keeps LS byte order)
+float F(uint u) { return uintBitsToFloat(u); }
+uint U(float f) { return floatBitsToUint(f); }
+uint FM(uint a, uint b) { precise float r = F(a) * F(b); return U(r); }
+uint FMA(uint a, uint b, uint c) { precise float r = fma(F(a), F(b), F(c)); return U(r); }
+uvec4 yzx(uvec4 v) { return v.yzxw; }
+uvec4 zxy(uvec4 v) { return v.zxyw; }
+uvec4 fm4(uvec4 a, uvec4 b)
+{
+    precise vec4 result = uintBitsToFloat(a) * uintBitsToFloat(b);
+    return floatBitsToUint(result);
+}
+uvec4 fma4(uvec4 a, uvec4 b, uvec4 c)
+{
+    precise vec4 result = fma(uintBitsToFloat(a), uintBitsToFloat(b), uintBitsToFloat(c));
+    return floatBitsToUint(result);
+}
+uvec4 fms4(uvec4 a, uvec4 b, uvec4 c) { return fma4(a, b, c ^ 0x80000000u); }
+uvec4 canon4(uvec4 r) { return mix(uvec4(0u), r, notEqual(r & 0x7F800000u, uvec4(0u))); }
+
+uint wt(uint b) { return FM(U(float(b)), INV255); }                       // cuflt(b, 155) * 1/255
+
+uint rsq(uint s)   // fi(s, frsqest(s)) in integers (rsq16)
+{
+    const uint i = (s >> 18) & 63u, e = (s >> 23) & 0xFFu;
+    const int A = int((((k_rsq_lut[i] >> 10) & 0x1FFFu) | 0x2000u) << 11), St = int(k_rsq_lut[i] & 0x3FFu);
+    const int y = int(s & 0x7FFFFu);
+    const int mh = A - int((uint(St * y) + 255u) >> 8);
+    const bool below1 = 0x1000000 > mh;
+    const uint frac = uint(below1 ? mh : int(uint(mh) >> 1)) & 0x7FFFFFu;
+    uint rexp = 190u - ((e + 1u) >> 1);
+    if (e == 0u) rexp = 0xFFu;
+    if (below1) rexp -= 1u;
+    return (rexp << 23) | frac;
+}
+
+uvec4 renorm(uvec4 x)
+{
+    const uint ss = FMA(x.z, x.z, FMA(x.y, x.y, FM(x.x, x.x)));
+    const uint rr = rsq(ss);
+    const uint f = (rr & 0x7FFFFFFFu) >= B_RSQ ? 0u : rr;
+    return canon4(fm4(x, uvec4(f, f, f, F1)));
+}
+
+uint pack3(uvec4 v, uint j)
+{
+    uint c[3];
+    for (int l = 0; l < 3; l++) {
+        precise float f = fma(F(blob[j + 20u + uint(l)]), F(v[l]), F(blob[j + 24u + uint(l)]));
+        precise float g = f * 2147483648.0;
+        c[l] = f >= 1.0 ? 0x7FFFFFFFu : (f <= -1.0 ? 0x80000000u : uint(int(g)));
+    }
+    return (c[2] & 0xFFC00000u) | ((c[1] >> 21) << 11) | (c[0] >> 21);
+}
+
+uvec4 s[5];   // the vertex's streams: 0 pos, 1..3 st, 4 s60 (eg_vertex)
+
+void skin(uint j, uint v)
+{
+    const uint fl = blob[j + 1u], n4 = blob[j + 2u], nn = blob[j + 3u], n8 = blob[j + 4u];
+    const bool multi = (fl & 1u) != 0u, rn = (fl & 2u) != 0u, r105 = (fl & 4u) != 0u;
+    const uint nst = (fl >> 4) & 3u;
+    for (int i = 0; i < 5; i++) s[i] = uvec4(0u);
+    if (v < n4) s[0] = ldq(blob[j + 8u] + 4u * v);
+    if (v < nn) {
+        for (uint i = 0u; i < nst; i++) s[1u + i] = ldq(blob[j + 9u + i] + 4u * v);
+        if (r105) s[4] = ldq(blob[j + 12u] + 4u * v);
+    }
+    if (v < n4) {
+        const uint pal = blob[j + 6u];
+        uvec4 q[3];
+        if (multi) {
+            const uint bb = blob[j + 7u] + 8u * v;
+            const uvec4 w = uvec4(byte_at(bb), byte_at(bb + 2u), byte_at(bb + 4u), byte_at(bb + 6u));
+            const uvec4 address = pal + 12u * uvec4(byte_at(bb + 1u), byte_at(bb + 3u),
+                                                     byte_at(bb + 5u), byte_at(bb + 7u));
+            const uvec4 weight = uvec4(wt(w.x), wt(w.y), wt(w.z), wt(w.w));
+            for (uint x = 0u; x < 3u; x++) {
+                const uint offset = 4u * x;
+                const uvec4 m0 = w.x != 0u ? ldq(address.x + offset) : uvec4(0u);
+                const uvec4 m1 = w.y != 0u ? ldq(address.y + offset) : uvec4(0u);
+                const uvec4 m2 = w.z != 0u ? ldq(address.z + offset) : uvec4(0u);
+                const uvec4 m3 = w.w != 0u ? ldq(address.w + offset) : uvec4(0u);
+                uvec4 acc = fm4(weight.xxxx, m0);
+                acc = fma4(weight.yyyy, m1, acc);
+                acc = fma4(weight.zzzz, m2, acc);
+                q[x] = canon4(fma4(weight.wwww, m3, acc));
+            }
+        } else {
+            const uint ix = byte_at(blob[j + 7u] + v);
+            for (int x = 0; x < 3; x++) q[x] = ldq(pal + 12u * ix + 4u * uint(x));
+        }
+        uvec4 A = q[0], B = q[1], C = q[2];
+        const uvec4 T = uvec4(A.w, B.w, C.w, 0u);
+        A.w = F1; B.w = 0u; C.w = 0u;
+        const uvec4 p = s[0];
+        s[0] = canon4(fma4(zxy(p), C, fma4(yzx(p), B, fma4(p, A, T))));
+        for (uint i = 0u; i < nst; i++) {
+            const uvec4 x = s[1u + i];
+            s[1u + i] = canon4(fma4(zxy(x), C, fma4(yzx(x), B, fm4(x, A))));
+        }
+        if (r105) {
+            const uvec4 d1 = fms4(yzx(A), zxy(A), fm4(zxy(C), yzx(B)));
+            const uvec4 d2 = fms4(zxy(B), yzx(B), fm4(yzx(C), zxy(A)));
+            const uvec4 d3 = fms4(yzx(C), zxy(C), fm4(zxy(B), yzx(A)));
+            const uvec4 x = s[4];
+            s[4] = canon4(fma4(d3, zxy(x), fma4(d2, yzx(x), fm4(d1, x))));
+        }
+    }
+    if (rn && v < n8) {
+        for (uint i = 0u; i < nst; i++) s[1u + i] = renorm(s[1u + i]);
+        if (r105) s[4] = renorm(s[4]);
+    }
+}
+
+uvec4 src(uint j, uint i, uint v)   // eg_src: a skinned stream, or the static copy of an unskinned one
+{
+    const uint k = blob[j + 14u + i];
+    if (k == 0xFFFFFFFFu) return ldq(blob[j + 17u + i] + 4u * v);
+    return s[k];
+}
+
+// BEGIN_ATTRIBUTE_DECODE
+// The RSX fetch divides by 2^k-1, nearest even. Integer significands keep
+// that result under this shader's RTZ mode. An odd divisor never ties.
+uint normalizedBits(int x, uint k)
+{
+    if (x == 0) return 0u;
+    uint m = uint(abs(x)), top = uint(findMSB(m));
+    uint d = (1u << k) - 1u;
+    uint leading = m << (23u - top);
+    uint mantissa = leading + (leading + (d >> 1u)) / d;
+    return (uint(x) & 0x80000000u) | (((126u + top - k) << 23u) + mantissa);
+}
+uint expandHalf(uint h)
+{
+    uint signBit = (h & 32768u) << 16u;
+    uint exponent = (h >> 10u) & 31u;
+    if (exponent == 0u) return signBit;
+    return signBit | (((exponent == 31u) ? 255u : (exponent + 112u)) << 23u)
+           | ((h & 1023u) << 13u);
+}
+uvec4 unpackAttribute(uint tag, uvec4 raw)
+{
+    if (tag == 3u || tag == 8u) {
+        uvec4 b = (raw.xxxx >> uvec4(0,8,16,24)) & 255u;
+        if (tag == 8u) return floatBitsToUint(vec4(b));
+        return uvec4(normalizedBits(int(b.x),8u), normalizedBits(int(b.y),8u),
+                     normalizedBits(int(b.z),8u), normalizedBits(int(b.w),8u));
+    }
+    uvec4 pairs = ((raw & 0x00ff00ffu) << 8u) | ((raw >> 8u) & 0x00ff00ffu);
+    if (tag == 4u || tag >= 11u) {
+        uvec4 w = (pairs << 16u) | (pairs >> 16u);
+        if (tag == 4u) return uvec4(lut[w.x & 2047u],lut[(w.x >> 11u) & 2047u],lut[2048u + (w.x >> 22u)],F1);
+        if (tag == 11u) w.z = 0u;
+        if (tag < 13u) w.w = F1;
+        return w;
+    }
+    uvec4 halfwords = uvec4(pairs.x & 65535u,pairs.x >> 16u,pairs.y & 65535u,pairs.y >> 16u);
+    if (tag <= 2u) return uvec4(expandHalf(halfwords.x),expandHalf(halfwords.y),
+        tag == 1u ? 0u : expandHalf(halfwords.z),tag == 1u ? F1 : expandHalf(halfwords.w));
+    ivec4 h = ivec4(halfwords << 16u) >> 16;
+    if (tag >= 9u) return floatBitsToUint(vec4(tag == 9u ? ivec4(h.xy,0,1) : h));
+    return uvec4(normalizedBits(h.x,15u), normalizedBits(h.y,15u),
+                 tag == 5u ? 0u : normalizedBits(h.z,15u), tag == 7u ? normalizedBits(h.w,15u) : F1);
+}
+// END_ATTRIBUTE_DECODE
+
+void main()
+{
+    const uint g = pc.first_group + gl_WorkGroupID.x;
+    if (g >= pc.ngroups) return;
+    const uint jb = 8u * grp[g].x, i = grp[g].y + gl_LocalInvocationID.x;
+    if (i >= job[jb + 2u]) return;
+    const uint j = job[jb], v = job[jb + 1u] + i;
+    skin(j, v);
+    // For a verified position along the normal, reuse the normal just computed.
+    if (v < blob[j+30u]) {
+        const uvec4 delta = s[4];
+        s[0].xyz = canon4(fma4(delta,uvec4(blob[j+31u]),s[0])).xyz;
+    }
+    uint W[5];
+    if (blob[j] == 1u) {
+        const uvec4 p = src(j, 0u, v);
+        W[0] = p.x; W[1] = p.y; W[2] = p.z; W[3] = pack3(src(j, 1u, v), j); W[4] = pack3(src(j, 2u, v), j);
+    } else {
+        W[0] = s[0].x; W[1] = s[0].y; W[2] = s[0].z; W[3] = 0u; W[4] = 0u;
+    }
+    // At most sixteen float4 slots in an ordinary row. Tagged rows have
+    // at most six slots and use the upper 24 bits for per-slot formats.
+    const uint formatStride = job[jb + 4u];
+    const uint stride = formatStride <= 256u ? formatStride : (formatStride & 255u);
+    const uint row = (job[jb + 3u] + i * stride) >> 2;
+    // One invocation owns the whole row. No workgroup or device round trip.
+    uint formats = formatStride <= 256u ? 0u : formatStride >> 8u;
+    uint plane = job[jb + 5u] >> 12u;
+    while (formats != 0u) {
+        uint slot = uint(findLSB(formats)) >> 2u;
+        uint tag = (formats >> (slot * 4u)) & 15u;
+        uint at = row + slot * 4u;
+        uvec4 decoded;
+        if (tag == 14u && plane != 0u) {
+            // Draw-wide literal stored before the next per-vertex plane.
+            decoded = uvec4(job[plane],job[plane+1u],job[plane+2u],job[plane+3u]);
+            plane += 4u;
+        } else {
+            uvec4 raw;
+            if (plane != 0u) {
+                raw = uvec4(job[plane+i],0u,0u,0u);
+                plane += job[jb+2u];
+            } else {
+                raw = uvec4(dst[at],dst[at+1u],dst[at+2u],dst[at+3u]);
+            }
+            decoded = unpackAttribute(tag,raw);
+        }
+        dst[at] = decoded.x; dst[at+1u] = decoded.y; dst[at+2u] = decoded.z; dst[at+3u] = decoded.w;
+        formats &= ~(15u << (slot * 4u));
+    }
+    for (uint k = 0u; k < 3u; k++) {
+        const uint sp = job[jb + 5u + k] & 4095u, kind = (sp >> 4) & 15u, w = sp & 15u, o = row + 4u * (sp >> 8);
+        if (kind == 0u) continue;
+        if (kind == 5u) {
+            const uint c = W[w];
+            dst[o] = lut[c & 0x7FFu]; dst[o + 1u] = lut[(c >> 11) & 0x7FFu]; dst[o + 2u] = lut[2048u + (c >> 22)]; dst[o + 3u] = F1;
+        } else {
+            for (uint l = 0u; l < 4u; l++) dst[o + l] = l < kind ? W[min(w + l, 4u)] : (l == 3u ? F1 : 0u);
+        }
+    }
+}

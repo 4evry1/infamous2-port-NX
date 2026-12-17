@@ -22,6 +22,9 @@
 #include <string.h>
 #include <time.h>     /* RSX_LABELSTAT */
 #include "../../runtime/memory/vm.h"    /* VM_HLE_INJECT_BASE */
+extern void vm_write32(uint32_t address, uint32_t value);
+#include "gcm_publish_label.h"
+
 
 /* ---------------------------------------------------------------------------
  * Global backend
@@ -366,7 +369,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
          * 0x00010000 != 1 and spun forever (gcm/cube sample hang after init).
          * Apply the same swap the hardware does so the pre-swap cancels out. */
         u32 val = (data & 0xff00ff00u) | ((data >> 16) & 0xffu) | ((data & 0xffu) << 16);
-        vm_write32(VM_HLE_INJECT_BASE + (s_sem_off & 0x00FFFFFFu), val);
+        hz_gcm_publish_label(VM_HLE_INJECT_BASE + (s_sem_off & 0x00FFFFFFu), val);
         { extern void rsx_snap_event(int which, u32 offset); rsx_snap_event(0, s_sem_off); }
         /* RSX_LABELSTAT=1: label writes per ~5 s with the last one, so an SPU
          * job spinning on a label (Edge's output ring) can be checked against
@@ -390,7 +393,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
       }
       if (method == 0x1D74) {
         extern void vm_write32(uint32_t a, uint32_t v);
-        vm_write32(VM_HLE_INJECT_BASE + (s_sem_off & 0x00FFFFFFu), data);
+        hz_gcm_publish_label(VM_HLE_INJECT_BASE + (s_sem_off & 0x00FFFFFFu), data);
         return 0;
       } }
     if ((method >= 0x200 && method <= 0x23C) ||

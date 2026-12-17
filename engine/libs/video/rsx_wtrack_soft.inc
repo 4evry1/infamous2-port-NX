@@ -34,11 +34,16 @@
 int g_rsx_wt_mode = -1;
 int g_rsx_wt_on;
 int g_rsx_wt_tex_mode;
+int g_rsx_wt_vtx_mode;
 uint64_t g_rsx_wt_tc[RSX_WT_TC_N];
 
 static uint8_t*  s_armed;
 static uint32_t* s_ver;
 static uint8_t*  s_distrust;                    /* one bit a page */
+/* Geometry pages use one atomic word so a noted write cannot expose a
+ * temporarily clean page between clearing an armed bit and bumping a stamp. */
+static uint64_t* s_geometry_version;
+#define WTS_GEOMETRY_DISTRUSTED UINT64_MAX
 static uint64_t  s_distrusted_pages;
 static rsx_wt_tc_mark s_wtrack_mark;
 static void (*s_prev_io_hook)(uint32_t, uint32_t, int);
@@ -77,6 +82,15 @@ int rsx_wt_mode_init(void)
     const char* te = getenv("PS3RECOMP_ENG_TEX_STAMPS");   /* (texstamps) */
     int t = te && *te ? atoi(te) : 0;
     if (t < 0 || t > 2) t = 0;
+    const char* ve = getenv("PS3RECOMP_ENG_VTX_STAMPS");
+    /* Whole-renderer tracking owns these decisions when it is configured. */
+    int v = !m && ve && (ve[0] == '1' || ve[0] == '2') && !ve[1] ? ve[0] - '0' : 0;
+    const char* edge = getenv("PS3_EDGE_PROBE");
+    const char* edge_memo = getenv("PS3_EDGE_DEC_MEMO");
+    if (vm_base && (v || (edge && edge[0] == '1' && !edge[1]) ||
+                    (edge_memo && edge_memo[0] == '4' && !edge_memo[1])))
+        s_geometry_version = (uint64_t*)calloc(WTS_PAGES, sizeof *s_geometry_version);
+    if (!s_geometry_version) v = 0;
     if ((m || t) && vm_base) {
         s_armed = (uint8_t*)calloc(WTS_PAGES, 1);
         s_ver = (uint32_t*)calloc(WTS_PAGES, 4);
@@ -90,15 +104,35 @@ int rsx_wt_mode_init(void)
         fprintf(stderr, "[wtrack] texture stamps (PS3RECOMP_ENG_TEX_STAMPS): %s%s\n",
                 t == 2 ? "SHADOW (decide from the stamps and the sentinel, act on the hash, count every disagreement)" : "on",
                 m ? " -- ignored: PS3RECOMP_WTRACK is set" : "");
-    if (m || t) {
+    if (v)
+        fprintf(stderr, "[vtx-stamps] PS3RECOMP_ENG_VTX_STAMPS=%d: %s\n", v,
+                v == 2 ? "shadow, full hashes decide" : "stamp hits may skip hashing");
+    if (m || t || s_geometry_version) {
         void (*const prev)(uint32_t, uint32_t, int) = __atomic_load_n(&g_vm_host_io_hook, __ATOMIC_ACQUIRE);
         s_prev_io_hook = prev == wts_io_hook ? NULL : prev;   /* never chain to itself */
         __atomic_store_n(&g_vm_host_io_hook, wts_io_hook, __ATOMIC_RELEASE);
         __atomic_store_n(&g_rsx_wt_on, 1, __ATOMIC_RELEASE);
     }
     __atomic_store_n(&g_rsx_wt_tex_mode, t, __ATOMIC_RELAXED);   /* before the release store that ends the initialisation */
+    __atomic_store_n(&g_rsx_wt_vtx_mode, v, __ATOMIC_RELAXED);
     __atomic_store_n(&g_rsx_wt_mode, m, __ATOMIC_RELEASE);
     return m;
+}
+
+int rsx_wt_tracking_active(void)
+{
+    if (__atomic_load_n(&g_rsx_wt_mode, __ATOMIC_ACQUIRE) < 0) rsx_wt_mode_init();
+    return __atomic_load_n(&g_rsx_wt_on, __ATOMIC_ACQUIRE);
+}
+
+static void wts_geometry_note(uint32_t first, uint32_t last)
+{
+    for (uint32_t page = first; page <= last; ++page) {
+        uint64_t version = __atomic_load_n(&s_geometry_version[page], __ATOMIC_RELAXED);
+        while (version && version != WTS_GEOMETRY_DISTRUSTED &&
+               !__atomic_compare_exchange_n(&s_geometry_version[page], &version, version + 1,
+                                            1, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+    }
 }
 
 /* (any thread) bytes [ea, ea+len) of guest memory were just written. */
@@ -108,6 +142,8 @@ void rsx_wt_note_write_slow(uint32_t ea, uint32_t len)
     __atomic_thread_fence(__ATOMIC_SEQ_CST);        /* the stores first, then the armed flags */
     const uint64_t last = (uint64_t)ea + len - 1u;
     const uint32_t p0 = ea >> WTS_SHIFT, p1 = last >> 32 ? WTS_PAGES - 1u : (uint32_t)(last >> WTS_SHIFT);
+    if (s_geometry_version) wts_geometry_note(p0, p1);
+    if (!s_armed) return;
     uint32_t hit = 0;
     for (uint32_t P = p0; P <= p1; P++) {
         if (__atomic_load_n(&s_armed[P], __ATOMIC_RELAXED) &&
@@ -124,17 +160,74 @@ static inline int wts_range(const void* p, size_t n, uint32_t* p0, uint32_t* p1)
 {
     if (!n || !vm_base) return 0;
     const uintptr_t a = (uintptr_t)p, base = (uintptr_t)vm_base;
-    if (a < base || a - base + n > ((uint64_t)WTS_PAGES << WTS_SHIFT)) return 0;
-    *p0 = (uint32_t)((a - base) >> WTS_SHIFT);
-    *p1 = (uint32_t)((a - base + n - 1u) >> WTS_SHIFT);
+    if (a < base) return 0;
+    const uint64_t offset = a - base, limit = (uint64_t)WTS_PAGES << WTS_SHIFT;
+    if (offset >= limit || n > limit - offset) return 0;
+    *p0 = (uint32_t)(offset >> WTS_SHIFT);
+    *p1 = (uint32_t)((offset + n - 1u) >> WTS_SHIFT);
     return 1;
+}
+
+static int wts_geometry_range(const void* p, size_t n, uint32_t* first, uint32_t* last)
+{
+    return __atomic_load_n(&g_rsx_wt_on, __ATOMIC_ACQUIRE) && s_geometry_version &&
+           wts_range(p, n, first, last);
+}
+
+int rsx_wt_geometry_query(const void* p, size_t n, uint64_t* stamp)
+{
+    uint32_t first, last;
+    if (!wts_geometry_range(p, n, &first, &last)) return 0;
+    uint64_t total = 0;
+    for (uint32_t page = first; page <= last; ++page) {
+        const uint64_t version = __atomic_load_n(&s_geometry_version[page], __ATOMIC_ACQUIRE);
+        if (!version || version == WTS_GEOMETRY_DISTRUSTED) return 0;
+        total += version;
+    }
+    *stamp += total;
+    return 1;
+}
+
+int rsx_wt_geometry_arm(const void* p, size_t n, uint64_t* stamp)
+{
+    uint32_t first, last;
+    if (!wts_geometry_range(p, n, &first, &last)) return 0;
+    for (uint32_t page = first; page <= last; ++page) {
+        uint64_t version = __atomic_load_n(&s_geometry_version[page], __ATOMIC_RELAXED);
+        if (version == WTS_GEOMETRY_DISTRUSTED) return 0;
+        if (!version)
+            __atomic_compare_exchange_n(&s_geometry_version[page], &version, 1, 0,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return rsx_wt_geometry_query(p, n, stamp);
+}
+
+void rsx_wt_geometry_distrust(const void* p, size_t n)
+{
+    uint32_t first, last;
+    if (!wts_geometry_range(p, n, &first, &last)) return;
+    for (uint32_t page = first; page <= last; ++page)
+        __atomic_store_n(&s_geometry_version[page], WTS_GEOMETRY_DISTRUSTED, __ATOMIC_RELEASE);
+}
+
+int rsx_wt_geometry_arm_guest(uint32_t ea, size_t n, uint64_t* stamp)
+{
+    if (!ea || !vm_base) return 0;
+    return rsx_wt_geometry_arm((const void*)((uintptr_t)vm_base + ea), n, stamp);
+}
+
+int rsx_wt_geometry_query_guest(uint32_t ea, size_t n, uint64_t* stamp)
+{
+    if (!ea || !vm_base) return 0;
+    return rsx_wt_geometry_query((const void*)((uintptr_t)vm_base + ea), n, stamp);
 }
 
 int rsx_wt_query(const void* p, size_t n, uint64_t* stamp)
 {
     uint32_t p0, p1;
     s_queries++;
-    if (!__atomic_load_n(&g_rsx_wt_on, __ATOMIC_ACQUIRE) || !wts_range(p, n, &p0, &p1)) return 0;   /* acquire: s_armed / s_ver */
+    if (!__atomic_load_n(&g_rsx_wt_on, __ATOMIC_ACQUIRE) || !s_armed || !wts_range(p, n, &p0, &p1)) return 0;   /* acquire: s_armed / s_ver */
     uint64_t s = 0;
     for (uint32_t P = p0; P <= p1; P++) {
         if (!__atomic_load_n(&s_armed[P], __ATOMIC_ACQUIRE)) return 0;
@@ -148,7 +241,7 @@ int rsx_wt_query(const void* p, size_t n, uint64_t* stamp)
 int rsx_wt_arm(const void* p, size_t n, uint64_t* stamp)
 {
     uint32_t p0, p1;
-    if (!__atomic_load_n(&g_rsx_wt_on, __ATOMIC_ACQUIRE) || !wts_range(p, n, &p0, &p1)) { s_declined++; return 0; }
+    if (!__atomic_load_n(&g_rsx_wt_on, __ATOMIC_ACQUIRE) || !s_armed || !wts_range(p, n, &p0, &p1)) { s_declined++; return 0; }
     for (uint32_t P = p0; P <= p1; P++)             /* (texstamps) a page a writer we do not see wrote: never armed again */
         if ((__atomic_load_n(&s_distrust[P >> 3], __ATOMIC_RELAXED) >> (P & 7u)) & 1u) { s_declined++; return 0; }
     s_arms++;
@@ -166,7 +259,7 @@ int rsx_wt_arm(const void* p, size_t n, uint64_t* stamp)
 void rsx_wt_distrust(const void* p, size_t n)
 {
     uint32_t p0, p1;
-    if (!__atomic_load_n(&g_rsx_wt_on, __ATOMIC_ACQUIRE) || !wts_range(p, n, &p0, &p1)) return;
+    if (!__atomic_load_n(&g_rsx_wt_on, __ATOMIC_ACQUIRE) || !s_armed || !wts_range(p, n, &p0, &p1)) return;
     for (uint32_t P = p0; P <= p1; P++) {
         const uint8_t bit = (uint8_t)(1u << (P & 7u));
         if (!(__atomic_fetch_or(&s_distrust[P >> 3], bit, __ATOMIC_RELAXED) & bit)) s_distrusted_pages++;
@@ -187,7 +280,7 @@ static uint64_t wts_ms(void)
 /* The presented frame; every 10 s the stats line. */
 void rsx_wt_frame(uint32_t frame)
 {
-    if (!__atomic_load_n(&g_rsx_wt_on, __ATOMIC_ACQUIRE)) return;
+    if (!__atomic_load_n(&g_rsx_wt_on, __ATOMIC_ACQUIRE) || !s_armed) return;
     static uint64_t t0, a0, ap0, q0, c0, b0, n0, i0, v0, d0; static uint32_t f0; static uint64_t m0;
     const uint64_t now = wts_ms();
     if (!t0) { t0 = now; f0 = frame; return; }

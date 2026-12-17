@@ -12,6 +12,7 @@ void fixture_init(VkDevice,VkPipelineLayout,VkPipeline,const u32*,size_t);
 void fixture_begin(VkCommandBuffer,VkBuffer,void*,size_t,u32,size_t);
 void fixture_draw(VkDescriptorSet,u32,u32,int);
 void fixture_boundary();
+void fixture_bind_counts(u32*,u32*);
 u32 fixture_end();
 void fixture_release();
 }
@@ -32,6 +33,8 @@ int main(int argc,char**argv) {
     const bool guest=argc==4;
     const char *setting=std::getenv("PS3RECOMP_VK_SHADOW_INSTANCES");
     const bool featureOff=setting && std::strcmp(setting,"0")==0;
+    const char *elide=std::getenv("PS3RECOMP_VK_SHADOW_BIND_ELIDE");
+    const bool elision=elide && std::strcmp(elide,"1")==0;
     vk::ApplicationInfo app("Shadow instance depth replay",1,nullptr,0,VK_API_VERSION_1_0);
     auto instance=vk::createInstanceUnique(vk::InstanceCreateInfo({},&app));
     const auto devices=instance->enumeratePhysicalDevices();
@@ -106,7 +109,7 @@ int main(int argc,char**argv) {
       .setPRasterizationState(&raster).setPMultisampleState(&ms).setPDepthStencilState(&dz).setPColorBlendState(&color).setLayout(*layout).setRenderPass(*rp);
     graphics=gc;shaderStages[0]=stages[0];shaderStages[1]=stages[1];graphics.pStages=shaderStages;
     auto pipe=dev->createGraphicsPipelineUnique({},gc).value;fixture_init(*dev,*layout,*pipe,words.data(),words.size());
-    auto pool=dev->createCommandPoolUnique({{},family});u32 actual=0;
+    auto pool=dev->createCommandPoolUnique({{},family});u32 actual=0,pipelines=0,descriptors=0;
     for(u32 mode=0;mode<4;mode++){
         auto cmd=dev->allocateCommandBuffers({*pool,vk::CommandBufferLevel::ePrimary,1}).at(0);cmd.begin(vk::CommandBufferBeginInfo{});
         vk::ClearValue clear(vk::ClearDepthStencilValue(1.f,0));
@@ -124,7 +127,15 @@ int main(int argc,char**argv) {
                 cmd.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,*layout,0,ds,dyn);cmd.drawIndexed(3,1,0,0,0);
             }
         }
-        u32 count=fixture_end(); if(mode==1){actual=count;assert(count==(featureOff ? N : 6));} if(mode==2)assert(count==N);
+        u32 count=fixture_end();
+        if (mode==1) {
+            actual=count;
+            fixture_bind_counts(&pipelines,&descriptors);
+            assert(count==(featureOff ? N : 6));
+            assert(pipelines==(featureOff ? 1u : elision ? 10u : 11u));
+            assert(descriptors==(featureOff ? N : elision ? 13u : 16u));
+        }
+        if(mode==2)assert(count==N);
         cmd.endRenderPass();
         vk::MemoryBarrier mb(vk::AccessFlagBits::eDepthStencilAttachmentWrite,vk::AccessFlagBits::eTransferRead);
         cmd.pipelineBarrier(vk::PipelineStageFlagBits::eEarlyFragmentTests|vk::PipelineStageFlagBits::eLateFragmentTests,vk::PipelineStageFlagBits::eTransfer,{},mb,{},{});
@@ -137,5 +148,5 @@ int main(int argc,char**argv) {
     assert(!std::memcmp(data+readback,data+readback+bytes,bytes));assert(!std::memcmp(data+readback,data+readback+2*bytes,bytes));
     assert(std::memcmp(data+readback,data+readback+3*bytes,bytes));
     fixture_release();dev->unmapMemory(*bufferMem);
-    std::printf("%s: %u direct -> %u calls, %u depth bytes identical. Arena fallback matches. Reversed order differs.\n",phys.getProperties().deviceName.data(),N,actual,bytes);
+    std::printf("%s: %u direct -> %u calls, %u depth bytes identical. Arena fallback matches. Reversed order differs. Pipeline binds %u, descriptor binds %u.\n",phys.getProperties().deviceName.data(),N,actual,bytes,pipelines,descriptors);
 }

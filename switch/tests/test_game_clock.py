@@ -20,7 +20,8 @@ CFLAGS = ["-std=gnu17", "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wn
 # below the harness's uncommitted slab, and an unaligned word that reaches two bytes into that slab
 BUILDS = (
     ("host", [], ["--------", "11223344", "33440000"]),
-    ("switch", ["-D__SWITCH__"], ["--------", "11223344", "--------"]),
+    ("switch", ["-D__SWITCH__", "-idirafter", str(root / "switch/horizon/include")],
+     ["--------", "11223344", "--------"]),
 )
 
 with tempfile.TemporaryDirectory() as tmp:

@@ -12,6 +12,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "hz_input_probe.inc"
 enum capture_state { DISABLED, ARMED, REQUESTED, CAPTURING, FINISHED };
 enum { EVENT_CAP = 131072, SAMPLE_CAP = 2000 };
 static const uint64_t sample_period_ns = 10000000ull;

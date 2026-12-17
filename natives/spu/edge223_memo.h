@@ -70,9 +70,14 @@
 
 enum { EM_DEC = 0, EM_IDX = 1, EM_KINDS = 2 };
 enum { EM_NONE = 0, EM_HIT = 1, EM_MISS = 2, EM_CHECK = 3 };
+enum { EM_DMA_VALIDATE = 4 };
 enum { EM_INS_OK = 0, EM_INS_DUP, EM_INS_BUSY, EM_INS_FULL, EM_INS_BIG, EM_INS_NOMEM };
 
 typedef struct { uint32_t addr, len; } EmRange;
+typedef struct EmDmaKey { uint32_t ea, base_ea, size; uint64_t stamp; } EmDmaKey;
+#ifndef EM_RESOLVE_DMA
+#define EM_RESOLVE_DMA(ls, gpr, a, n, key) (0)
+#endif
 typedef int (*EmCore)(void* gpr, uint8_t* ls);
 
 typedef struct EmCall {
@@ -96,6 +101,8 @@ typedef struct EmCall {
     EmCore core;                             /* test only: the stage itself */
     void* gpr;
     uint32_t sp, kerr;
+    const EmDmaKey* dma_keys;                /* used only during em_enter */
+    uint32_t dma_audit_bytes;
 } EmCall;
 
 typedef struct EmSlot {
@@ -107,7 +114,8 @@ typedef struct EmSlot {
 
 /* ------------------------------------------------------------------------------------------------ statistics */
 enum { ES_LOOKUPS, ES_HITS, ES_MISSES, ES_UNCACHEABLE, ES_INSERTS, ES_DROPPED, ES_DUP, ES_REGREFUSED, ES_CHK, ES_CHKDIFF, ES_CHKREG,
-       ES_HASHED, ES_COMPARED, ES_COPIED_HIT, ES_COPIED_MISS, ES_T_HIT, ES_T_MISS, ES_T_INS, ES_T_CORE_MISS, ES_T_CORE_CHK, ES_T_APPLY, ES_T_KEY, ES_T_UNC, ES_REFUSED, ES_N };
+       ES_HASHED, ES_COMPARED, ES_COPIED_HIT, ES_COPIED_MISS, ES_T_HIT, ES_T_MISS, ES_T_INS, ES_T_CORE_MISS, ES_T_CORE_CHK, ES_T_APPLY, ES_T_KEY, ES_T_UNC, ES_REFUSED,
+       ES_DMA_NO_KEY, ES_DMA_INPUT_DIFF, ES_DMA_CHECK_DROPPED, ES_N };
 #define EM_UNC_N 14
 typedef struct { uint64_t v[EM_KINDS][ES_N]; uint64_t unc[EM_KINDS][EM_UNC_N]; } __attribute__((aligned(128))) EmTS;
 
@@ -205,7 +213,7 @@ static inline void em_begin_call(EmCall* c, uint32_t kind)
 {
     c->kind = kind; c->nw = c->ns = c->ne = c->np = c->nwr = c->naux = c->nhr = 0; c->state = EM_NONE; c->pin = 0; c->kerr = 0; c->pre = 0;
     c->t0 = EM_TICKS();                      /* the memo's clock starts with the key: its cost is part of every call it is built for */
-    c->core = 0; c->gpr = 0; c->sp = 0;
+    c->core = 0; c->gpr = 0; c->sp = 0; c->dma_keys = NULL; c->dma_audit_bytes = 0;
 }
 static inline void em_w(EmCall* c, uint32_t v) { if (EM_LIKELY(c->nw < EM_MAX_WORDS)) c->w[c->nw++] = v; else c->kerr = 1; }
 /* why a call is not cached (the first cause is kept; 1 = more words, spans or extents than the key holds, 8 = a bound or the size of the entry, 2.. = the stage's own) */
@@ -240,6 +248,19 @@ static inline void em_ext(EmCall* c, uint32_t addr, uint32_t len)
     if (!len) return;
     if (EM_LIKELY(c->ne < EM_MAX_EXT)) { c->e[c->ne].addr = addr; c->e[c->ne].len = len; c->ne++; } else c->kerr = 1;
 }
+#define EM_DMA_KEY_BYTES 20
+static void em_write_dma_key(uint8_t* out, const EmDmaKey* key)
+{
+    em_wr32(out, key->ea);
+    em_wr32(out + 4, key->base_ea);
+    em_wr32(out + 8, key->size);
+    memcpy(out + 12, &key->stamp, sizeof key->stamp);
+}
+static uint32_t em_key_kind(const EmCall* c)
+{
+    return c->kind + (c->dma_keys ? EM_KINDS : 0);
+}
+
 /* sizes, bounds, hash; 0 = this call cannot be cached (the stage then simply runs) */
 static int em_finish(EmCall* c, const uint8_t* ls)
 {
@@ -248,42 +269,60 @@ static int em_finish(EmCall* c, const uint8_t* ls)
     for (uint32_t i = 0; i < c->ns; i++) {
         if ((uint64_t)c->s[i].addr + c->s[i].len > EM_LS_SIZE) { c->kerr = 8; return 0; }
         kl += 8 + c->s[i].len;
+        if (c->dma_keys) kl += 4 + (c->dma_keys[i].ea ? EM_DMA_KEY_BYTES : 0);
     }
     for (uint32_t i = 0; i < c->ne; i++) {
         if ((uint64_t)c->e[i].addr + c->e[i].len > EM_LS_SIZE) { c->kerr = 8; return 0; }
         el += 8 + c->e[i].len;
     }
     for (uint32_t i = 0; i < c->nhr; i++) if ((uint64_t)c->hr[i].addr + c->hr[i].len > EM_LS_SIZE) { c->kerr = 8; return 0; }
+    if (c->dma_keys)
+        for (uint32_t i = 0; i < c->nwr; i++)
+            if ((uint64_t)c->wr[i].addr + c->wr[i].len > EM_LS_SIZE) { c->kerr = 8; return 0; }
     if (kl > EM_MAX_KEY || kl + el > EM_MAX_ENTRY) { c->kerr = 8; return 0; }
     c->klen = (uint32_t)kl; c->elen = (uint32_t)el;
-    uint64_t h = em_mix(EM_P1, c->kind);
+    uint64_t h = em_mix(EM_P1, em_key_kind(c));
     h = em_hash_bytes(h, (const uint8_t*)c->w, 4ull * c->nw);
     h = em_mix(h, ((uint64_t)c->nw << 32) | c->ns);
     for (uint32_t i = 0; i < c->ns; i++) {
         h = em_mix(h, ((uint64_t)c->s[i].addr << 32) | c->s[i].len);
-        h = em_hash_bytes(h, ls + c->s[i].addr, c->s[i].len);
+        const EmDmaKey* dma = c->dma_keys ? &c->dma_keys[i] : NULL;
+        if (c->dma_keys) h = em_mix(h, dma->ea != 0);
+        if (dma && dma->ea) {
+            c->dma_audit_bytes += c->s[i].len;
+            uint8_t encoded[EM_DMA_KEY_BYTES];
+            em_write_dma_key(encoded, dma);
+            h = em_hash_bytes(h, encoded, sizeof encoded);
+        } else {
+            h = em_hash_bytes(h, ls + c->s[i].addr, c->s[i].len);
+        }
     }
     c->h = h ? h : 1;
     return 1;
 }
-/* the key blob: kind, nw, words, ns, then (addr, len, bytes) per span */
+/* Mode 4 inserts a stamp marker and tuple before each stamped span's audit bytes. */
 static uint32_t em_serialize_key(const EmCall* c, const uint8_t* ls, uint8_t* out)
 {
     uint8_t* o = out;
-    em_wr32(o, c->kind); o += 4;
+    em_wr32(o, em_key_kind(c)); o += 4;
     em_wr32(o, c->nw); o += 4;
     memcpy(o, c->w, 4ull * c->nw); o += 4ull * c->nw;
     em_wr32(o, c->ns); o += 4;
     for (uint32_t i = 0; i < c->ns; i++) {
         em_wr32(o, c->s[i].addr); em_wr32(o + 4, c->s[i].len); o += 8;
+        if (c->dma_keys) {
+            const EmDmaKey* dma = &c->dma_keys[i];
+            em_wr32(o, dma->ea != 0); o += 4;
+            if (dma->ea) { em_write_dma_key(o, dma); o += EM_DMA_KEY_BYTES; }
+        }
         memcpy(o, ls + c->s[i].addr, c->s[i].len); o += c->s[i].len;
     }
     return (uint32_t)(o - out);
 }
-/* the stored key against the live call, the whole of it */
-static int em_key_eq(const uint8_t* b, const EmCall* c, const uint8_t* ls)
+/* With audit set, also compare the saved raw bytes of each stamped span. */
+static int em_key_compare(const uint8_t* b, const EmCall* c, const uint8_t* ls, int audit)
 {
-    if ((!EM_M(20) && em_rd32(b) != c->kind) || em_rd32(b + 4) != c->nw) return 0;
+    if ((!EM_M(20) && em_rd32(b) != em_key_kind(c)) || em_rd32(b + 4) != c->nw) return 0;
     b += 8;
     if (memcmp(b, c->w, 4ull * c->nw)) return 0;
     b += 4ull * c->nw;
@@ -292,10 +331,27 @@ static int em_key_eq(const uint8_t* b, const EmCall* c, const uint8_t* ls)
     for (uint32_t i = 0; i < c->ns; i++) {
         if (em_rd32(b) != c->s[i].addr || em_rd32(b + 4) != c->s[i].len) return 0;
         b += 8;
-        if (memcmp(b, ls + c->s[i].addr, c->s[i].len)) return 0;
+        int stamped = 0;
+        if (c->dma_keys) {
+            const EmDmaKey* dma = &c->dma_keys[i];
+            stamped = dma->ea != 0;
+            if (em_rd32(b) != (uint32_t)stamped) return 0;
+            b += 4;
+            if (stamped) {
+                uint8_t encoded[EM_DMA_KEY_BYTES];
+                em_write_dma_key(encoded, dma);
+                if (memcmp(b, encoded, sizeof encoded)) return 0;
+                b += sizeof encoded;
+            }
+        }
+        if ((!stamped || audit) && memcmp(b, ls + c->s[i].addr, c->s[i].len)) return 0;
         b += c->s[i].len;
     }
     return 1;
+}
+static int em_key_eq(const uint8_t* b, const EmCall* c, const uint8_t* ls)
+{
+    return em_key_compare(b, c, ls, 0);
 }
 /* the stored extent list against the live call's */
 static int em_ext_list_eq(const uint8_t* b, const EmCall* c)
@@ -507,6 +563,12 @@ static void em_report(int final)
             n += snprintf(buf + n, sizeof buf - n, ", check: compared %llu differ %llu (registers %llu), core run on hit %.2f us, the hit's writes on a scratch store %.2f us (so a mode 1 hit is %.2f us)",
                           (unsigned long long)d[ES_CHK], (unsigned long long)d[ES_CHKDIFF], (unsigned long long)d[ES_CHKREG], chk_us,
                           d[ES_CHK] ? d[ES_T_APPLY] / tps * 1e6 / d[ES_CHK] : 0.0, hit_us + (d[ES_CHK] ? d[ES_T_APPLY] / tps * 1e6 / d[ES_CHK] : 0.0));
+        if (em_mode() == EM_DMA_VALIDATE && n > 0 && n < (int)sizeof buf - 200)
+            n += snprintf(buf + n, sizeof buf - n, ", DMA audit: no stamp %llu, raw-input differences %llu, checks dropped %llu,"
+                          " checked outputs %llu, output differences %llu (registers %llu)",
+                          (unsigned long long)d[ES_DMA_NO_KEY], (unsigned long long)d[ES_DMA_INPUT_DIFF],
+                          (unsigned long long)d[ES_DMA_CHECK_DROPPED], (unsigned long long)d[ES_CHK],
+                          (unsigned long long)d[ES_CHKDIFF], (unsigned long long)d[ES_CHKREG]);
     }
     fprintf(stderr, "%s\n", buf);
     memcpy(prev, cur, sizeof prev);
@@ -534,14 +596,27 @@ static int em_enter(EmCall* c, uint8_t* ls, void* gpr)
     if (t_em_off) return EM_NONE;
     EmTS* ts = em_ts();
     const int mode = em_mode();
+    EmDmaKey dma_keys[EM_MAX_SPANS];
+    if (mode == EM_DMA_VALIDATE && !c->kerr) {
+        memset(dma_keys, 0, sizeof dma_keys);
+        int stamped = 0;
+        for (uint32_t i = 0; i < c->ns; i++)
+            stamped |= EM_RESOLVE_DMA(ls, gpr, c->s[i].addr, c->s[i].len, &dma_keys[i]);
+        if (!stamped) {
+            EM_ADD(ts, c->kind, ES_DMA_NO_KEY, 1);
+            em_tick();
+            return EM_NONE;
+        }
+        c->dma_keys = dma_keys;
+    }
     const uint64_t t0 = c->t0;               /* stamped when the key was begun */
     const uint64_t tk = EM_TICKS() - t0;     /* the key builder's time (all of it a call pays, whether or not the key turns out to be usable) */
     if (!em_finish(c, ls)) { EM_ADD(ts, c->kind, ES_T_KEY, tk); EM_ADD(ts, c->kind, ES_T_UNC, EM_TICKS() - t0); EM_ADD(ts, c->kind, ES_UNCACHEABLE, 1); { const uint32_t why = c->kerr < EM_UNC_N ? c->kerr : EM_UNC_N - 1; __atomic_store_n(&ts->unc[c->kind][why], __atomic_load_n(&ts->unc[c->kind][why], __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED); } return EM_NONE; }
     EM_ADD(ts, c->kind, ES_T_KEY, tk);
-    EM_ADD(ts, c->kind, ES_LOOKUPS, 1); EM_ADD(ts, c->kind, ES_HASHED, c->klen);
+    EM_ADD(ts, c->kind, ES_LOOKUPS, 1); EM_ADD(ts, c->kind, ES_HASHED, c->klen - c->dma_audit_bytes);
     em_tick();
 #ifdef EDGE_MEMO_TEST
-    if (g_em.test) { c->gpr = gpr; em_selftest(c, ls, gpr); }
+    if (g_em.test && mode != EM_DMA_VALIDATE) { c->gpr = gpr; em_selftest(c, ls, gpr); }
 #endif
     if (mode == 3) {
         if (em_probe_find(c)) EM_ADD(ts, c->kind, ES_HITS, 1);
@@ -558,11 +633,24 @@ static int em_enter(EmCall* c, uint8_t* ls, void* gpr)
         EM_ADD(ts, c->kind, ES_HITS, 1); EM_ADD(ts, c->kind, ES_COMPARED, c->klen);
         c->pin = s;
         if (mode == 1) { c->state = EM_HIT; return EM_HIT; }
+        if (mode == EM_DMA_VALIDATE && !em_key_compare(s->blob, c, ls, 1)) {
+            EM_ADD(ts, c->kind, ES_DMA_INPUT_DIFF, 1);
+            static int shown;
+            if (__atomic_fetch_add(&shown, 1, __ATOMIC_RELAXED) < 12)
+                fprintf(stderr, "[edge-memo] DMA stamp matched changed input bytes (%s)\n", c->kind == EM_DEC ? "dec" : "idx");
+        }
         EmBuf* b = em_buf();
-        if (!b) { em_unpin(s); c->pin = 0; return EM_NONE; }
+        if (!b) {
+            if (mode == EM_DMA_VALIDATE) EM_ADD(ts, c->kind, ES_DMA_CHECK_DROPPED, 1);
+            em_unpin(s); c->pin = 0; return EM_NONE;
+        }
         memcpy(b->gpr, gpr, sizeof b->gpr);
         EM_ADD(ts, c->kind, ES_T_HIT, EM_TICKS() - t0);
         if (!b->scratch) b->scratch = (uint8_t*)calloc(1, EM_LS_SIZE);
+        if (!b->scratch && mode == EM_DMA_VALIDATE) {
+            EM_ADD(ts, c->kind, ES_DMA_CHECK_DROPPED, 1);
+            em_unpin(s); c->pin = 0; return EM_NONE;
+        }
         b->scratch_ok = 0;
         if (b->scratch) {
             /* what a mode 1 hit would write, on a store of its own: the stage's inputs (the key's spans and what the pre step reads) are copied from the real
@@ -571,18 +659,26 @@ static int em_enter(EmCall* c, uint8_t* ls, void* gpr)
                 for (uint32_t i = 0; i < c->ns; i++) memcpy(b->scratch + c->s[i].addr, ls + c->s[i].addr, c->s[i].len);
                 for (uint32_t i = 0; i < c->nhr; i++) memcpy(b->scratch + c->hr[i].addr, ls + c->hr[i].addr, c->hr[i].len);
             }
+            if (mode == EM_DMA_VALIDATE) {
+                for (uint32_t i = 0; i < c->ne; i++)
+                    memcpy(b->scratch + c->e[i].addr, ls + c->e[i].addr, c->e[i].len);
+                for (uint32_t i = 0; i < c->nwr; i++)
+                    memcpy(b->scratch + c->wr[i].addr, ls + c->wr[i].addr, c->wr[i].len);
+            }
             const uint64_t ta = EM_TICKS();
             uint64_t tot;
             b->scratch_ok = em_apply(c, s, b->scratch, &tot) ? 1 : 2;
             EM_ADD(ts, c->kind, ES_T_APPLY, EM_TICKS() - ta);
         }
         c->state = EM_CHECK; c->t1 = EM_TICKS();
+        c->dma_keys = NULL;
         return EM_CHECK;
     }
     EM_ADD(ts, c->kind, ES_MISSES, 1);
     EmBuf* b = em_buf();
     if (!b) return EM_NONE;
     em_serialize_key(c, ls, b->key);
+    c->dma_keys = NULL;
     memcpy(b->gpr, gpr, sizeof b->gpr);
     EM_ADD(ts, c->kind, ES_COPIED_MISS, c->klen);
     c->state = EM_MISS; c->t1 = EM_TICKS();
@@ -656,8 +752,9 @@ static void em_leave(EmCall* c, const uint8_t* ls, const void* gpr)
         for (uint32_t i = 0; i < c->ne; i++) {
             const uint32_t a = em_rd32(p), n = em_rd32(p + 4);
             p += 8;
-            if (memcmp(p, ls + a, n)) {
-                for (uint32_t j = 0; j < n; j++) if (p[j] != ls[a + j]) { if (first == 0xFFFFFFFFu) first = a + j; nb++; }
+            const uint8_t* expected = c->dma_audit_bytes && b && b->scratch_ok == 1 ? b->scratch + a : p;
+            if (memcmp(expected, ls + a, n)) {
+                for (uint32_t j = 0; j < n; j++) if (expected[j] != ls[a + j]) { if (first == 0xFFFFFFFFu) first = a + j; nb++; }
                 bad = 1;
             }
             p += n;

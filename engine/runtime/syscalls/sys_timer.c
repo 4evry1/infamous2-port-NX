@@ -15,6 +15,7 @@
 
 #ifdef __SWITCH__
 #include "ps3emu/rsx_ref_wake.h"
+#include "ps3emu/hz_light_wake.h"
 #include "cellGcmSys.h"
 #include "../memory/guest_mem_atomic.h"
 
@@ -326,6 +327,15 @@ static int64_t sys_timer_usleep_body(ppu_context* ctx)
     if (ps3_jobwait_usleep(ctx, usec)) return CELL_OK;
 #ifdef __SWITCH__
     if (rsx_ref_wait_from_usleep(ctx, usec)) return CELL_OK;
+    /* These two guest poll loops keep the lighting object in r31. Restrict
+     * speculative field reads to the matching calls and an aligned main-memory object. */
+    if (ctx->lr == 0x001EF2A0u || ctx->lr == 0x00350C54u || ctx->lr == 0x00350C88u) {
+        const uint64_t object = ctx->gpr[31];
+        if (vm_base && object >= VM_MAIN_MEM_BASE &&
+            object <= VM_MAIN_MEM_BASE + VM_MAIN_MEM_SIZE - 0x31cu && !(object & 3u) &&
+            hz_light_wait(ctx->thread_id, ctx->lr, usec, vm_to_host((uint32_t)object),
+                          vm_to_host(VM_HLE_INJECT_BASE), VM_HLE_INJECT_BASE)) return CELL_OK;
+    }
 #endif
 
 #ifdef _WIN32

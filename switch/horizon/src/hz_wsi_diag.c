@@ -25,6 +25,10 @@ extern uint64_t hz_output_frame_count(void);
 
 static __thread const char *s_native_call;
 static __thread uint32_t s_native_result;
+static __thread int s_session_closed;
+static const char *s_phase = "idle";
+static int s_focus_state;
+static int s_surface_lost;
 static __thread int s_ctx_slot = -1;                 /* the slot and fence of the nwindowQueueBuffer in progress on this thread, for the log line */
 static __thread const NvMultiFence *s_ctx_fence;
 static uint64_t s_ok_tick[2];   /* [0] last nwindowQueueBuffer success, [1] last bqDequeueBuffer success (any thread) */
@@ -76,16 +80,78 @@ static void retry_sleep(unsigned attempt)
     svcSleepThread((int64_t)1000000ll << (attempt < 6 ? attempt : 6));
 }
 
+static int session_closed(Result rc)
+{
+    return (R_MODULE(rc) == 1 && R_DESCRIPTION(rc) == 123) ||
+           R_VALUE(rc) == MAKERESULT(Module_LibnxBinder, LibnxBinderError_DeadObject);
+}
+
+void hz_wsi_phase(const char *phase)
+{
+    __atomic_store_n(&s_phase, phase, __ATOMIC_RELAXED);
+}
+
+const char *hz_wsi_current_phase(void)
+{
+    return __atomic_load_n(&s_phase, __ATOMIC_RELAXED);
+}
+
+int hz_wsi_session_closed(void)
+{
+    return s_session_closed;
+}
+
+int hz_wsi_focus_state(void)
+{
+    return __atomic_load_n(&s_focus_state, __ATOMIC_RELAXED);
+}
+
+void hz_wsi_focus_poll(void)
+{
+    const int focus = appletGetFocusState();
+    if (focus == hz_wsi_focus_state()) return;
+    __atomic_store_n(&s_focus_state, focus, __ATOMIC_RELAXED);
+    fprintf(stderr, "[wsi-focus] state=%d tick=%llu\n", focus, (unsigned long long)armGetSystemTick());
+}
+
+int hz_wsi_window_hidden(void)
+{
+    const int focus = hz_wsi_focus_state();
+    return focus == AppletFocusState_OutOfFocus || focus == AppletFocusState_Background;
+}
+
+int hz_wsi_surface_lost(void)
+{
+    return __atomic_load_n(&s_surface_lost, __ATOMIC_RELAXED);
+}
+
+void hz_wsi_mark_surface_lost(void)
+{
+    __atomic_store_n(&s_surface_lost, 1, __ATOMIC_RELAXED);
+}
+
+void hz_wsi_reset_surface(void)
+{
+    __atomic_store_n(&s_surface_lost, 0, __ATOMIC_RELAXED);
+}
+
+int hz_wsi_auto_profile_allowed(void)
+{
+    return !hz_wsi_surface_lost() && !hz_wsi_window_hidden();
+}
+
 void hz_wsi_begin(void)
 {
     if (__atomic_load_n(&s_init_state, __ATOMIC_ACQUIRE) != 2) read_toggles();
     s_native_call = NULL;
     s_native_result = 0;
+    s_session_closed = 0;
 }
 
 void hz_wsi_native_error(const char *call, uint32_t result)
 {
     if (result && !s_native_call) { s_native_call = call; s_native_result = result; }
+    if (result && session_closed(result)) s_session_closed = 1;
 }
 
 static const char *module_name(unsigned m)
@@ -181,9 +247,9 @@ void hz_wsi_report(const char *call, int32_t result, const char *action)
         if (result < 0 || s_native_call) nw_state(nw, sizeof nw);
         /* the process heap in use: a swapchain re-create rebuilds the whole LSFG connection, and the emulator showed the heap running out after a few */
         const size_t heap_mb = (size_t)mallinfo().uordblks >> 20;
-        snprintf(line, sizeof line, "[wsi] up=%llu.%03llus tick=%llu thread=0x%x pres=%llu call=%s VkResult=%d libnx=%s action=%s heap_used=%zuM %s\n",
+        snprintf(line, sizeof line, "[wsi] up=%llu.%03llus tick=%llu thread=0x%x pres=%llu call=%s VkResult=%d libnx=%s action=%s heap_used=%zuM focus=%d %s\n",
                  ms / 1000ull, ms % 1000ull, (unsigned long long)armGetSystemTick(), (unsigned)threadGetCurHandle(),
-                 (unsigned long long)hz_output_frame_count(), call, (int)result, native, action, heap_mb, nw);
+                 (unsigned long long)hz_output_frame_count(), call, (int)result, native, action, heap_mb, hz_wsi_focus_state(), nw);
         emit(line);
     }
     hz_wsi_begin();
@@ -263,8 +329,9 @@ Result hz_wsi_queue_buffer(NWindow *nw, s32 slot, const NvMultiFence *fence)
             if (attempt) libnx_recovered("nwindowQueueBuffer", attempt);
             return rc;
         }
-        libnx_failed("nwindowQueueBuffer", rc, attempt, max);
-        if (attempt >= max) { s_ctx_fence = NULL; return rc; }
+        const int stop = session_closed(rc);
+        libnx_failed("nwindowQueueBuffer", rc, attempt, stop ? attempt : max);
+        if (stop || attempt >= max) { s_ctx_fence = NULL; return rc; }
         retry_sleep(attempt++);
     }
 }
@@ -284,8 +351,9 @@ Result hz_wsi_queue_buffer(NWindow *nw, s32 slot, const NvMultiFence *fence)
                 return rc;                                                            \
             }                                                                         \
             if (PASS(rc)) return rc;                                                  \
-            libnx_failed(#NAME, rc, attempt, max);                                    \
-            if (attempt >= max) return rc;                                            \
+            const int stop = session_closed(rc);                                     \
+            libnx_failed(#NAME, rc, attempt, stop ? attempt : max);                   \
+            if (stop || attempt >= max) return rc;                                    \
             retry_sleep(attempt++);                                                   \
         }                                                                             \
     }

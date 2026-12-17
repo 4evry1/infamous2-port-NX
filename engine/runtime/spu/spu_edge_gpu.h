@@ -39,8 +39,38 @@ int spu_egpu_ready(void);
 int spu_egpu_room(uint32_t bytes);
 /* space for an item (header + inputs, `bytes`, a multiple of 16): its address and word offset; NULL = no room */
 uint8_t* spu_egpu_alloc(uint32_t bytes, uint32_t* word_off, uint32_t* gen);
+/* An accepted split upload has the same writer pin as spu_egpu_alloc.
+ * The ordinary contiguous path owns declines, including cache contention. */
+int spu_egpu_resident_enabled(void);
+/* An exact, read-only borrow of live streams in the resident CPU mirror.
+ * The owner retains per-item palette and suffix bytes until release. */
+typedef struct {
+    const uint8_t *data;
+    uint64_t binding;
+    unsigned set, slot;
+    uint32_t key;
+    /* A miss can only exclude already rejected candidates for this job.
+     * Zero revisions denote sets we could not examine. */
+    uint32_t mask, live, rows, directions, attributes, bucket;
+    uint64_t rejected[4]; /* two primary sets, two large-mesh overflow sets */
+} spu_egpu_snapshot;
+int spu_egpu_snapshot_take(spu_egpu_snapshot *, const uint32_t *, uint32_t, const uint8_t *const [20]);
+int spu_egpu_snapshot_store(const spu_egpu_snapshot *, const uint32_t *, uint32_t, const uint8_t *const [20],
+                            uint32_t *, uint32_t *);
+void spu_egpu_snapshot_release(spu_egpu_snapshot *);
+int spu_egpu_store_after_probe(const uint32_t *layout, uint32_t live,
+                              const uint8_t *const inputs[20], uint32_t *word_off,
+                              uint32_t *gen, const spu_egpu_snapshot *probe);
+int spu_egpu_store_resident(const uint32_t *layout, uint32_t live,
+                            const uint8_t *const inputs[20], uint32_t *word_off, uint32_t *gen);
+void spu_egpu_unpack_resident(uint32_t *h, const uint8_t *ring, uint32_t base,
+                             uint8_t *copy, uint32_t live);
 /* the item goes into the table (seq is assigned and returned in it); 0 = not published (its region is full or gone) */
 int spu_egpu_publish(spu_egpu_item* it);
+int spu_egpu_put_batch(void);
+/* Revoke exactly this PUT even if publication fails. Consumes the writer pin. */
+int spu_egpu_publish_put(spu_egpu_item* it, uint32_t lo, uint32_t hi);
+void spu_egpu_upload_stats(unsigned pieces, unsigned copies);
 void spu_egpu_stamp(uint64_t seq, uint8_t out[16]);
 /* the item is found no more (its PUTs did not go where the first one said; or the renderer materialized it) */
 void spu_egpu_revoke(uint32_t ea0, uint64_t seq);
@@ -73,6 +103,8 @@ uint32_t spu_egpu_gen(void);
 typedef struct {
     unsigned long long published, no_room, table_full, revoked, finds, found, stale_stamp, too_old, taken_slots, jobs,
         materialized, unfit, frames, lost, lag[4];
+    unsigned long long blend_deferred, blend_published, blend_vertices, blend_bytes;
+    unsigned long long blend_no_room, blend_materialized, blend_put_cpu;
     unsigned long long overwritten;   /* items a later PUT overwrote (spu_egpu_revoke_range) */
 } spu_egpu_stats;
 extern spu_egpu_stats g_spu_egpu_stats;

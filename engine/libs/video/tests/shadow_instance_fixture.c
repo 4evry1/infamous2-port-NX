@@ -25,8 +25,20 @@ static u32 s_dset_gen,s_gp_ops[8];
 #define pvkDestroyPipeline vkDestroyPipeline
 #define pvkDestroyShaderModule vkDestroyShaderModule
 #define pvkCreateShaderModule vkCreateShaderModule
-#define pvkCmdBindDescriptorSets vkCmdBindDescriptorSets
-#define pvkCmdBindPipeline vkCmdBindPipeline
+static u32 pipeline_binds, descriptor_binds;
+static void fixture_descriptor_bind(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipelineLayout layout,
+                                    u32 first, u32 count, const VkDescriptorSet *sets, u32 ndyn, const u32 *dyn)
+{
+    ++descriptor_binds;
+    vkCmdBindDescriptorSets(cmd, point, layout, first, count, sets, ndyn, dyn);
+}
+static void fixture_pipeline_bind(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipeline)
+{
+    ++pipeline_binds;
+    vkCmdBindPipeline(cmd, point, pipeline);
+}
+#define pvkCmdBindDescriptorSets fixture_descriptor_bind
+#define pvkCmdBindPipeline fixture_pipeline_bind
 #define pvkCmdDrawIndexed vkCmdDrawIndexed
 static vk_sc_mem_ent cached;
 static vk_eng_pipe program;
@@ -50,7 +62,7 @@ void fixture_begin(VkCommandBuffer cmd,VkBuffer buf,void *mapped,size_t bytes,u3
     s_vk.cmd=cmd;s_batch.uarena=(vk_buffer){buf,bytes,mapped,1};
     s_batch.ualign=align;s_batch.ucur=cursor;s_batch.rp_open=1;
     s_eng_bound.depth=1;s_eobj[1].route_shadow=1;s_e2.vs_bytes=8224;
-    s_gp_ops[7]=0;++s_dset_gen;scope.finish=NULL;rsx_current_draw_scope=&scope;
+    s_gp_ops[7]=0;pipeline_binds=descriptor_binds=0;++s_dset_gen;scope.finish=NULL;rsx_current_draw_scope=&scope;
 }
 void fixture_draw(VkDescriptorSet set,u32 vs,u32 ps,int shadow)
 {
@@ -58,11 +70,21 @@ void fixture_draw(VkDescriptorSet set,u32 vs,u32 ps,int shadow)
     VkPipeline pipe=program.variant[0][0];
     VkBuffer b=s_batch.uarena.buf;
     if(vk_shadow_join(&program,pipe,set,b,0,b,0,3,vs,ps)) return;
-    vk_shadow_flush(); /* the backend's before-command hook */
+    vk_shadow_before_descriptor_bind(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                      s_g.pipe_layout, 0, 1, 2);
     u32 dyn[]={vs,ps};
-    vkCmdBindDescriptorSets(s_vk.cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,s_g.pipe_layout,0,1,&set,2,dyn);
+    fixture_descriptor_bind(s_vk.cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,s_g.pipe_layout,0,1,&set,2,dyn);
     vk_shadow_draw(1,&program,0,pipe,set,b,0,b,0,3,vs,ps);
 }
-void fixture_boundary(void){vk_shadow_flush();}
+void fixture_boundary(void)
+{
+    vk_shadow_before_pipeline_bind(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+    fixture_pipeline_bind(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, program.variant[0][0]);
+}
+void fixture_bind_counts(u32 *pipelines, u32 *descriptors)
+{
+    *pipelines = pipeline_binds;
+    *descriptors = descriptor_binds;
+}
 u32 fixture_end(void){if(scope.finish)scope.finish();rsx_current_draw_scope=NULL;return s_gp_ops[7];}
 void fixture_release(void){vk_shadow_release(program.shadow);program.shadow=NULL;}

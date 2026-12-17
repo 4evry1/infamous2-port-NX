@@ -6,6 +6,7 @@
 #include <vector>
 
 #include <vulkan/vulkan_core.h>
+#include "output_pacing.h"
 
 
 
@@ -49,6 +50,9 @@ struct Options {
   std::string shader_dll_path;
   // Path of the backend pipeline cache; empty disables it.
   std::string pipeline_cache_path;
+  // Present real images only during a player-confirmed pause.
+  bool pause_direct = false;
+  OutputPacingMode pacing = OutputPacingMode::kOff;
 };
 
 // Everything the adapter needs to run, injected once by the wiring layer and immutable afterwards.

@@ -1,9 +1,10 @@
 /* One display-resolution triangle in the upper left. No guest descriptors or staging allocations. */
 #include <hz_build.h>
+#include <hz_input_probe.h>
 #include <hz_fps_hud.h>
 
 enum { HUD_CELL_WIDTH = 12, HUD_CELL_HEIGHT = 18, HUD_COLUMNS = 36 };
-static const char hud_alphabet[] = " 0123456789.hz-BASEOTLFP";
+static const char hud_alphabet[] = " 0123456789.hz-BASEOTLFPgfast";
 static const VkRect2D hud_rect = {{0,0}, {HUD_COLUMNS * HUD_CELL_WIDTH, HUD_CELL_HEIGHT}};
 static const char hud_fragment[] =
     "#version 450\n"
@@ -34,7 +35,12 @@ static const char hud_fragment[] =
     "uvec2(0x2109fu,0x1084u)," /* T */
     "uvec2(0x84210u,0x7e10u)," /* L */
     "uvec2(0xf421fu,0x4210u)," /* F */
-    "uvec2(0xf463eu,0x4210u));" /* P */
+    "uvec2(0xf463eu,0x4210u)," /* P */
+    "uvec2(0x8bc00u,0x382fu)," /* g */
+    "uvec2(0xe2126u,0x2108u)," /* f */
+    "uvec2(0x0b800u,0x3e2fu)," /* a */
+    "uvec2(0x83c00u,0x782eu)," /* s */
+    "uvec2(0x47100u,0x1928u));" /* t */
     "void main() {"
     "  ivec2 p = ivec2(gl_FragCoord.xy); uint cell = uint(p.x / 12);"
     "  uint glyph = (text.letters[cell / 4u] >> ((cell % 4u) * 8u)) & 255u;"
@@ -127,13 +133,23 @@ static int vk_fps_hud_record(VkCommandBuffer cmd, u32 index)
 {
     if (!fps_hud.pipeline) return 0;
     hz_fps_window *w = &fps_hud.rate;
-    if (hz_fps_update(w, ps3_ft_now(), hz_guest_frame_count(), hz_output_frame_count())) {
+    const int changed = hz_fps_update(w, ps3_ft_now(), hz_guest_frame_count(), hz_output_frame_count());
+    const int show_stamps = hz_input_overlay_enabled();
+    if (changed || show_stamps) {
         char text[HUD_COLUMNS + 1];
-        if (w->valid)
-            snprintf(text, sizeof text, " %s BASE %u.%u TOTAL %u.%u FPS ", HZ_VERSION,
+        if (show_stamps) {
+            const uint64_t stamp = hz_input_stamp();
+            const unsigned frame = (unsigned)(stamp >> 32) % 1000000u;
+            snprintf(text, sizeof text, "F%06u F%06u E%05u B%u.%u", frame, frame,
+                     (unsigned)stamp % 100000u, w->base_tenths / 10, w->base_tenths % 10);
+        } else if (!w->valid) {
+            snprintf(text, sizeof text, "%s BASE -- TOTAL --", HZ_VERSION);
+        } else if (w->base_tenths < 1000 && w->output_tenths < 1000) {
+            snprintf(text, sizeof text, "%s BASE %u.%u TOTAL %u.%u", HZ_VERSION,
                      w->base_tenths / 10, w->base_tenths % 10, w->output_tenths / 10, w->output_tenths % 10);
-        else
-            snprintf(text, sizeof text, " %s BASE -- TOTAL -- FPS ", HZ_VERSION);
+        } else {
+            snprintf(text, sizeof text, "%s B%u T%u", HZ_VERSION, w->base_tenths / 10, w->output_tenths / 10);
+        }
         static unsigned announced;
         if (announced < 3) { VK_LOG("FPS HUD%s\n", text); ++announced; }
         memset(fps_hud.packed, 0, sizeof fps_hud.packed);

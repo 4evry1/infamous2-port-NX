@@ -820,6 +820,9 @@ enum {
 
 static int s_empty_204_mode;
 static int s_direct_204_mode;
+#if PS3_SPU_XFER_LEAN
+static int s_direct_204_preflight;
+#endif
 static uint64_t s_empty_204_examined, s_empty_204_candidates, s_empty_204_verified;
 static uint64_t s_empty_204_mismatch, s_empty_204_skipped;
 static uint64_t s_direct_204_candidates, s_direct_204_verified, s_direct_204_mismatch, s_direct_204_run;
@@ -850,6 +853,8 @@ void wws_job204_configure(int empty_mode, int direct_mode, int staging_check)
         if (empty_mode == EMPTY_204_ACTIVE || empty_mode == EMPTY_204_SHADOW) s_empty_204_mode = empty_mode;
 #if PS3_SPU_XFER_LEAN
         if (direct_mode == 1 || direct_mode == 2) s_direct_204_mode = direct_mode;
+        const char* preflight = getenv("PS3_WWS_204_PREFLIGHT");
+        s_direct_204_preflight = preflight && !strcmp(preflight, "1");
 #endif
     }
     fprintf(stderr, "[j204-empty] mode %d (0 normal, 1 shortcut with shadow, 2 shadow only); requested %d\n",
@@ -925,9 +930,23 @@ static bool wws_try_direct_204(wws_worker* w, const wws_job* j, wws_result* out)
     _Alignas(16) uint8_t input[WWS_JOB204_INPUT_SIZE];
     _Alignas(16) uint8_t material[WWS_JOB204_MATERIAL_SIZE];
     _Alignas(16) uint8_t partition[WWS_JOB204_PARTITION_SIZE];
-    spu_get_copy(input, inputs.input, sizeof input);
-    spu_get_copy(material, inputs.material, sizeof material);
-    spu_get_copy(partition, inputs.partition, sizeof partition);
+    if (s_direct_204_preflight) {
+        spu_get_copy(material, inputs.material, JOB204_HEADER_BYTES);
+        spu_get_copy(partition, inputs.partition, sizeof partition);
+        if (!job204_direct_shape(material, partition)) {
+            static _Thread_local unsigned rejected;
+            if (!(++rejected & 0x3fffu))
+                fprintf(stderr, "[j204-preflight] worker rejected=%u\n", rejected);
+            return false;
+        }
+        spu_get_copy(input, inputs.input, sizeof input);
+        spu_get_copy(material + JOB204_HEADER_BYTES, inputs.material + JOB204_HEADER_BYTES,
+                     sizeof material - JOB204_HEADER_BYTES);
+    } else {
+        spu_get_copy(input, inputs.input, sizeof input);
+        spu_get_copy(material, inputs.material, sizeof material);
+        spu_get_copy(partition, inputs.partition, sizeof partition);
+    }
     job204_render_product* product = job204_prepare_direct(input, material, partition);
     if (!product) return false;
 

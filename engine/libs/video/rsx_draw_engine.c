@@ -32,6 +32,8 @@ static int s_rr_on = -1;   /* (rsx-replay) PS3RECOMP_RSX_REPLAY=2: 1 on, 0 off, 
 #include "rsx_split.h"          /* (rsx-par2) rsx_diag_wait: PS3_STALL_MS */
 
 #include "rsx_button_icons.h"   /* prompt glyphs that follow the controller */
+#include "rsx_draw_direct_remap.h"
+#include "rsx_vertex_implicit.h"
 #include "rsx_fp_decompiler.h"
 #include "rsx_primitives.h"
 #include "rsx_restart_cuts.h"
@@ -41,6 +43,7 @@ static int s_rr_on = -1;   /* (rsx-replay) PS3RECOMP_RSX_REPLAY=2: 1 on, 0 off, 
 #define XXH_NAMESPACE ps3recomp_
 #include "../../third_party/xxhash/xxhash.h"
 #include "rsx_hash_seeds.h"
+#include "rsx_hash_pair.h"
 #include "rsx_vertex_spans.h"
 #include "rsx_wtrack.h"         /* page-protection write tracking of cached guest bytes */
 #include "rsx_hash_epoch.h"    /* (rhash) one hash per guest span per RSX sync epoch */
@@ -650,6 +653,14 @@ static struct {
     /* The draw's fragment-program constants: the program memo's block (see
      * eng_fp_current), valid until the next draw's lookup. */
     const rsx_fp_constant_block* fp_constants;
+    int animated_index_reuse;
+    int animated_index_cache_used;
+    u64 animated_index_draws, animated_index_bytes;
+    int direct_remap_enabled;
+    int implicit_range_enabled;
+    u64 implicit_draws, implicit_indices, implicit_ref_bytes, implicit_fallbacks;
+    int hash_pair_enabled;
+    u64 direct_remap_draws, direct_remap_indices, direct_remap_zero_based, direct_remap_sparse;
 } g;
 
 /* (rnd1) PS3RECOMP_ENG_DELTA (rsx_draw_delta.inc, included before sink_end):
@@ -777,10 +788,10 @@ static struct {
     rsx_vertex_ref* refs;
     u32 n_refs, cap_refs, n_source_refs;
     int refs_remapped;
-    /* An index-cache hit leaves refs[1..n_refs) unwritten (they are span
-     * consecutive ids from refs[0], base lazy_base): dc_refs_fill() writes them
-     * for the one later reader (a non-indexed refetch). 0 = all written. */
+    /* A cache hit or a dense direct run can leave refs[1..n_refs)
+     * unwritten. Materialize before a general fetch or CPU refetch. */
     u32 refs_lazy, lazy_base;
+    int implicit_range;
     rsx_vertex_remap ref_remap;
 
     u32* cuts;
@@ -807,6 +818,7 @@ static struct {
      * FIFO rather than from a vertex array. */
     const u8* inl;
     u32 inl_bytes;
+    int animated_index_eligible;
 } dc;
 
 /* ---- guest memory -------------------------------------------------------- */
@@ -1901,6 +1913,8 @@ static u64 eng_texture_content_hash(u32 location, u32 offset, u32 span,
     const u8* src = span ? eng_guest_ptr(NULL, location, offset, span) : NULL;
     if (!src) { *readable = 0; return 0; }
     *readable = 1;
+    if (g.hash_pair_enabled && span > XXH3_MIDSIZE_MAX)
+        return rsx_hash_pair_long(src, span, XXH3_kSecret);
     return XXH3_64bits(src, span);
 }
 
@@ -3219,15 +3233,23 @@ static inline u32 eng_tmemo_slot(u32 location, u32 offset, u32 fmt, u32 w)
 #define ENG_TEX_STAMP_REST_FRAMES 240u
 #define ENG_TEX_STAMP_DIRTY_RUN   3u
 #define ENG_TEX_STAMP_FOR_EVER    (~0u)
-static u32 eng_tex_audit_frames(void)
+static __attribute__((noinline)) u32 eng_tex_audit_frames(u32 location)
 {
-    static u32 frames;
+    static u32 frames, main_frames;
     if (__builtin_expect(!frames, 0)) {
         const char* e = getenv("PS3RECOMP_ENG_TEX_STAMPS_AUDIT");
         const long v = e && *e ? atol(e) : 8;
         frames = v < 1 ? 1u : v > 3600 ? 3600u : (u32)v;
+        const char* main_value = getenv("PS3RECOMP_ENG_TEX_STAMPS_AUDIT_MAIN");
+        char* end = NULL;
+        const long main_period = main_value ? strtol(main_value, &end, 10) : 0;
+        if (main_period > 0 && main_period <= 3600 && end && !*end) {
+            main_frames = (u32)main_period;
+            fprintf(stderr, "[wtrack] texture stamp audit: main every %u frames, local every %u\n",
+                    main_frames, frames);
+        }
     }
-    return frames;
+    return location == RSX_LOCATION_MAIN && main_frames ? main_frames : frames;
 }
 /* The write-stamp mode this texture is checked under: PS3RECOMP_WTRACK's if set, else the texture stamps' (*ts = 1)
  * unless the texture rests. 0: the hashing as before. */
@@ -3309,7 +3331,7 @@ static u32 eng_texture_slot_impl(u32 location, u32 offset, u32 fmt, u32 w, u32 h
                 if (wt_clean) {
                     ts_trust = wt_mode == 1;
                     ts_changed = ts_sentinel != e->coarse_hash;
-                    ts_due = ts_changed || g.frames - e->wt_audit_frame >= eng_tex_audit_frames();
+                    ts_due = ts_changed || g.frames - e->wt_audit_frame >= eng_tex_audit_frames(location);
                     e->wt_dirty_run = 0;
                     rsx_wt_tc_add(RSX_WT_TC_CLEAN, 1);
                     rsx_wt_tc_add(RSX_WT_TC_SPARSE_SKIPPED, span / 32u);
@@ -3351,7 +3373,7 @@ static u32 eng_texture_slot_impl(u32 location, u32 offset, u32 fmt, u32 w, u32 h
              * always goes, so no size starves. A sparse-hash change is never
              * held back. PS3RECOMP_ENG_TEXHASH_BUDGET_MB (default 12, 0 = no
              * budget). */
-            if (!full && (ts_trust ? g.frames - e->wt_audit_frame >= eng_tex_audit_frames() : g.frames - e->last_full_frame >= 8u)) {
+            if (!full && (ts_trust ? g.frames - e->wt_audit_frame >= eng_tex_audit_frames(location) : g.frames - e->last_full_frame >= 8u)) {
                 static long budget_mb = -1;
                 static u32 budget_frame = ~0u;
                 static u64 budget_left;
@@ -3517,7 +3539,7 @@ static u32 eng_texture_slot_impl(u32 location, u32 offset, u32 fmt, u32 w, u32 h
             new_armed = rsx_wt_arm(src, span, &new_st);
             if (new_ts) e.coarse_hash = eng_texture_coarse_hash(src, span);   /* and the sentinel before the content hash */
         }
-        if (new_ts) e.wt_audit_frame = g.frames - index % eng_tex_audit_frames();   /* staggered, as last_full_frame */
+        if (new_ts) e.wt_audit_frame = g.frames - index % eng_tex_audit_frames(location);   /* staggered, as last_full_frame */
     }
     { e.content_hash = eng_texture_content_hash(location, offset, span, &new_readable);
       int readable = 0;
@@ -4972,12 +4994,38 @@ static __attribute__((noinline)) int dc_decode_indices(const u8* run, u32 count,
 }
 #undef DC_DECODE
 
+static u32 dc_decode_direct(const u8* run, u32 count, int wide, u32 base,
+                            rsx_vertex_ref_bounds* bounds, int use_implicit)
+{
+    const u32 span = use_implicit
+        ? rsx_decode_direct_remap_impl(run, dc.refs, count, wide, base, &dc.ref_remap, bounds, &dc.refs_lazy)
+        : rsx_decode_direct_remap(run, dc.refs, count, wide, base, &dc.ref_remap, bounds);
+    if (use_implicit && dc.refs_lazy) {
+        dc.implicit_range = 1;
+        dc.lazy_base = base;
+    }
+    if (!span) {
+        if (count > 1 && count <= dc.ref_remap.occurrence_capacity && bounds->high - bounds->low >= count)
+            g.direct_remap_sparse += count;
+        return 0;
+    }
+    g.direct_remap_indices += count;
+    if (!bounds->low) g.direct_remap_zero_based += count;
+    if (++g.direct_remap_draws == 1 || !(g.direct_remap_draws % 65536u))
+        fprintf(stderr, "[direct-remap] draws=%llu indices=%llu zero_based_indices=%llu sparse_indices=%llu\n",
+                (unsigned long long)g.direct_remap_draws, (unsigned long long)g.direct_remap_indices,
+                (unsigned long long)g.direct_remap_zero_based, (unsigned long long)g.direct_remap_sparse);
+    return span;
+}
+
 /* ---- draw accumulation --------------------------------------------------- */
 
 static void dc_reset(void)
 {
     dc.n_arr = dc.n_idx = dc.n_packets = 0;
     dc.idx_base = 0; dc.idx_mixed = 0;
+    dc.animated_index_eligible = 0;
+    dc.implicit_range = 0;
     dc.n_refs = dc.n_source_refs = dc.n_verts = dc.n_cuts = 0;
     dc.refs_remapped = 0;
     dc.vbuf = 0;
@@ -5299,14 +5347,19 @@ static eng_vc_entry* s_vc_prev;
 static int s_vc_want = -1, s_vc_applied = -2;   /* -2: not used yet */
 static void eng_vc_set(int id, int on) { (void)id; __atomic_store_n(&s_vc_want, on != 0, __ATOMIC_RELAXED); }
 static void eng_vc_drop(eng_vc_entry* e);
+static void eng_vc_clear(void)
+{
+    for (u32 i = 0; i < ENG_VC_SIZE; i++) eng_vc_drop(&s_vc[i]);
+    memset(s_vc, 0, sizeof s_vc);
+    s_vc_used = 0;
+    s_vc_prev = NULL;
+}
+
 static __attribute__((noinline)) int eng_vc_switch(void)
 {
     if (__atomic_load_n(&s_vc_want, __ATOMIC_RELAXED) < 0) ps3_toggle_watch(PS3T_ENG_VCACHE, eng_vc_set);
     const int want = __atomic_load_n(&s_vc_want, __ATOMIC_RELAXED);
-    if (s_vc_applied >= 0) {   /* a change, not the first use */
-        for (u32 i = 0; i < ENG_VC_SIZE; i++) eng_vc_drop(&s_vc[i]);
-        memset(s_vc, 0, sizeof s_vc); s_vc_used = 0;
-    }
+    if (s_vc_applied >= 0) eng_vc_clear();
     s_vc_applied = want;
     return want;
 }
@@ -5322,6 +5375,10 @@ static u64 eng_hash_span_raw(const u8* src, u64 n, u64 seed)
     /* Prepared parameters preserve the exact seeded hash while avoiding the
      * library's per-span 192-byte setup for the two common initial seeds. */
     if (n > XXH3_MIDSIZE_MAX) {
+        if (g.hash_pair_enabled) {
+            if (seed == RSX_VERTEX_HASH_SEED) return rsx_hash_pair_long(src, (size_t)n, rsx_vertex_hash_secret);
+            if (seed == RSX_INDEX_HASH_SEED) return rsx_hash_pair_long(src, (size_t)n, rsx_index_hash_secret);
+        }
         if (seed == RSX_VERTEX_HASH_SEED)
             return XXH3_64bits_withSecretandSeed(src, (size_t)n,
                 rsx_vertex_hash_secret, sizeof rsx_vertex_hash_secret, seed);
@@ -5335,11 +5392,13 @@ static u64 eng_hash_span_raw(const u8* src, u64 n, u64 seed)
 /* (rhash) PS3RECOMP_ENG_HASH_EPOCH (rsx_hash_epoch.h): a (pointer, length, seed)
  * hashed once in a sync epoch has the same hash for the rest of it. 2 = check:
  * the memo's hit is re-verified by hashing and the fresh hash is used. */
-static u64 eng_hash_span(const u8* src, u64 n, u64 seed)
+#include "eng_geometry_stamps.inc"
+
+static u64 eng_hash_span(const u8* src, u64 n, u64 seed, enum eng_stamp_kind kind)
 {
     if (__builtin_expect(s_rr_on > 0, 0)) rsx_replay_span(RSX_REPLAY_SPAN_HASH, src, n);   /* (rsx-replay) check mode */
     const int hm = rsx_he_mode();
-    if (hm == 0) return eng_hash_span_raw(src, n, seed);
+    if (hm == 0) return eng_geometry_hash_span(src, n, seed, kind);
     g_rsx_he_calls++; g_rsx_he_call_bytes += n;
     if (n < g_rsx_he_min || n > 0xFFFFFFFFull) return eng_hash_span_raw(src, n, seed);
     rsx_he_ent* he = &g_rsx_he_tab[rsx_he_slot((uintptr_t)src, n, seed)];
@@ -5673,7 +5732,7 @@ static eng_vc_entry* eng_vc_probe(const rsx_vertex_layout_plan* layout, u64* con
     s_spf_ncv = 0;   /* (rsx-vtx) PS3RECOMP_ENG_SPAN_PREFETCH: what this hash reads */
     for (u32 k = 0; k < nr; k++) {
         const u64 len = (uintptr_t)spans[k].end - (uintptr_t)spans[k].begin;
-        c = eng_hash_span(spans[k].begin, len, c);
+        c = eng_hash_span(spans[k].begin, len, c, ENG_STAMP_VERTEX);
         ds_vc_hashed += len;
         eng_spf_cap(k, spans[k].begin, len);
     }
@@ -5740,8 +5799,9 @@ static void eng_vc_after_fetch(eng_vc_entry* e, u64 content, u32 stride)
  * the index batches) and checked by a hash of the raw guest indices; when
  * the same bytes come back in a later frame the rebuilt list goes into a
  * persistent backend buffer (the vertex cache's vbuf_create), and later
- * draws with the same key and bytes skip all four passes when their vertices
- * also come from the vertex cache. Only draws whose indices form one range
+ * draws with the same key and bytes skip all four passes. Animated triangle
+ * draws can pair a freshly fetched vertex range with that resident list.
+ * Only draws whose indices form one range
  * with no restart cut qualify. PS3RECOMP_ENG_ICACHE=0 (live) = off. */
 typedef struct {
     u64 key, content;
@@ -5752,6 +5812,7 @@ typedef struct {
     u8 wt_ok;                    /* rsx_wtrack: runs armed, wt_content is their hash */
     u8 unhashed;                 /* (rsx-vtx) PS3RECOMP_ENG_LAZY_HASH: seen once, bytes not hashed yet */
     u16 next;                    /* PS3RECOMP_ENG_PREFETCH: the entry the next draw used, index + 1 */
+    u8 animated_ready;            /* resident list built with fresh index hashing in the animated path */
     u64 wt_stamp, wt_content;
     /* (rsx-vtx) PS3RECOMP_ENG_PAIR_MEMO: the vertex-cache entry an index-cache
      * hit drew from last time, and what it took to find it (eng_pair_try).
@@ -5913,6 +5974,8 @@ static void eng_ic_clear(void)
 {
     for (u32 i = 0; i < ENG_IC_SIZE; i++) eng_ic_drop(&s_ic[i]);
     memset(s_ic, 0, sizeof s_ic); s_ic_used = 0;
+    s_ic_prev = NULL;
+    s_spf_link = NULL;
 }
 static __attribute__((noinline)) int eng_ic_switch(void)
 {
@@ -6044,7 +6107,7 @@ static eng_ic_entry* eng_ic_probe(const rsx_dsp_index_array* ia, u32 ia_loc, int
             armed &= rsx_wt_arm(runs[b], (size_t)dc.idx[b].count * esz, &st);
     for (u32 b = 0; b < dc.n_idx; b++) {
         const u64 bytes = (u64)dc.idx[b].count * esz;
-        c = eng_hash_span(runs[b], bytes, c);
+        c = eng_hash_span(runs[b], bytes, c, ENG_STAMP_INDEX);
         ds_ic_hashed += bytes;
     }
     if (wt_clean) {                               /* shadow mode */
@@ -6075,6 +6138,8 @@ static void eng_ic_after_draw(eng_ic_entry* e, u64 content, u32 n_draw,
             if (e->ibuf) {
                 e->n_draw = n_draw; e->lo = dc.refs[0].vertex_id;
                 e->span = dc.n_refs; e->n_src = dc.n_source_refs;
+                e->animated_ready = (u8)dc.animated_index_eligible;
+                if (e->animated_ready) g.animated_index_cache_used = 1;
                 s_ic_bytes += (u64)n_draw * 4u; ds_ic_new++;
             }
         }
@@ -6096,7 +6161,7 @@ static void eng_plan_init(const rsx_vertex_layout_plan* layout)
     if (on) rsx_vertex_fetch_plan_init_layout(&dc.fetch_plan, &g.rsx, layout, eng_guest_ptr, NULL);
     else    rsx_vertex_fetch_plan_init(&dc.fetch_plan, &g.rsx, layout, eng_guest_ptr, NULL);
 }
-/* Write the references an index-cache hit left out (dc.refs_lazy). */
+/* Write any consecutive references left out of the scratch array. */
 static void dc_refs_fill(void)
 {
     if (!dc.refs_lazy) return;
@@ -6163,7 +6228,7 @@ static eng_vc_entry* eng_pair_try(const eng_ic_entry* e, u64 sig, const rsx_vert
         u64 c = RSX_VERTEX_HASH_SEED;
         s_spf_ncv = 0;   /* (rsx-vtx) PS3RECOMP_ENG_SPAN_PREFETCH: what this hash reads */
         for (u32 k = 0; k < e->pair.n[w]; k++) {
-            c = eng_hash_span(e->pair.host[w][k], e->pair.len[w][k], c);
+            c = eng_hash_span(e->pair.host[w][k], e->pair.len[w][k], c, ENG_STAMP_PAIR);
             ds_vc_hashed += e->pair.len[w][k];
             eng_spf_cap(k, e->pair.host[w][k], e->pair.len[w][k]);
         }
@@ -6232,6 +6297,7 @@ static inline int eng_fetch_fast_on(void)
  * -- or has it materialized: the CPU model writes the real bytes into guest memory and the draw fetches them as ever. A draw
  * that touches an item skips the index / vertex caches (their hashes would see the stamp and garbage, never the vertexes). */
 static int s_eg_on = -1;
+#include "rsx_edge_decode.h"
 #define ENG_EG_JOBS 8u
 static struct {
     int touch;                    /* this draw's attributes start inside the items' bounds */
@@ -6341,6 +6407,7 @@ static int eng_egpu_submit(int indexed, u32 uploaded)
     s_eg.fallback++;
     for (u32 j = 0; j < n; j++) eng_egpu_mat(&s_eg.it[j]);
     s_eg.skip = 0;
+    dc_refs_fill();
     return rsx_vertex_fetch_all_ex(&dc.fetch_plan, dc.refs, dc.n_refs, dc.verts, dc.consecutive && eng_fetch_fast_on());
 }
 void rsx_draw_engine_egpu_report(void)
@@ -6348,6 +6415,58 @@ void rsx_draw_engine_egpu_report(void)
     fprintf(stderr, "[edge-gpu] engine: draws touching items %llu, with slots taken %llu, items made real %llu (dropped, stamp gone "
                     "%llu), draws the backend refused %llu, spans over item ends %llu, draws without a backend that can %llu\n",
             s_eg.draws, s_eg.claimed, s_eg.mat_draws, s_eg.stale, s_eg.fallback, s_eg.span_unfit, s_eg.no_be);
+}
+
+static inline void dc_fetch_vertices(const rsx_vertex_layout_plan* layout,
+                                     eng_vc_entry* ve, u64 vc_content, int dso, u64 t0)
+{
+    if (!dc_reserve_verts((u64)dc.n_refs * layout->stride)) {
+        dc.fetch_ok = 0;
+        return;
+    }
+    /* A rejected job takes eng_egpu_submit's full CPU refetch. Only the
+     * regular indexed Edge path consumes the raw rows on success. */
+    if (s_eg.n == 1 && dc.consecutive && dc.refs && !dc.animated_index_eligible &&
+        s_eg.job[0].count == dc.n_refs && !s_eg.job[0].row0 && s_replay_capture_enabled == 0) {
+        static int decode = -1, pack_defaults;
+        if (decode < 0) {
+            const char* literals = getenv("PS3_EDGE_DEFAULTS");
+            pack_defaults = literals && !strcmp(literals,"1");
+            const char* setting = getenv("PS3_EDGE_DECODE");
+            decode = setting && !strcmp(setting,"1") &&
+                !getenv("PS3RECOMP_ENG_HUDLOG") && !getenv("PS3RECOMP_ENG_HUDLOG_KEY") &&
+                !getenv("PS3RECOMP_FX_LOG");
+        }
+        if (decode) {
+            const u32 first = rsx_vertex_element_index(dc.refs[0].vertex_id, dc.refs[0].base_index, 0, 0);
+            s_eg.skip |= rsx_edge_pack_slots(&dc.fetch_plan, first, dc.n_refs, s_eg.skip,
+                                             dc.verts, &s_eg.job[0].decode, g.be->edge_reserve,
+                                             g.be->user, &s_eg.job[0].source, pack_defaults);
+        }
+    }
+    const int fetched = dc.implicit_range && dc.refs_lazy
+        ? rsx_vertex_fetch_implicit(&dc.fetch_plan, dc.refs, dc.n_refs,
+                                    dc.verts, s_eg.skip, &dc.refs_lazy)
+        : rsx_vertex_fetch_all_ex2(&dc.fetch_plan, dc.refs, dc.n_refs,
+                                   layout->stride ? dc.verts : NULL,
+                                   dc.consecutive && eng_fetch_fast_on(), s_eg.skip);
+    if (!fetched) {
+        dc.fetch_ok = 0;
+        return;
+    }
+    dc.n_verts = dc.n_refs;
+    if (ve) eng_vc_after_fetch(ve, vc_content, layout->stride);
+    if (dso) {
+        ds.ns_fetch += eng_ds_now() - t0;
+        ds.refs += dc.n_source_refs;
+        ds.uniq += dc.n_refs;
+        ds.slots += (u64)dc.n_refs * layout->count;
+        for (u32 slot = 0; slot < layout->count; slot++) {
+            const rsx_vertex_fetch_attr* f = &dc.fetch_plan.attr[layout->attrs[slot]];
+            const u32 t = f->desc.type < 8 ? f->desc.type : 0, z = f->desc.size <= 4 ? f->desc.size : 0;
+            ds.fmt[t][z] += dc.n_refs;
+        }
+    }
 }
 
 static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
@@ -6369,6 +6488,11 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
         const u32 ia_loc = ia.location ? RSX_LOCATION_MAIN : RSX_LOCATION_LOCAL;
         const u32 base_index = eng_idx_base();
         const int restart_en = rsx_dsp_restart_index_enabled(&g.rsx, ia.is_u32);
+        /* A fresh index hash is required even if vertex buffers miss. Stamp
+         * validation modes still hash the bytes, but their fast modes can skip it. */
+        dc.animated_index_eligible = g.animated_index_reuse && s_rr_on <= 0 &&
+            g.rsx.current_primitive == RSX_PRIMITIVE_TRIANGLES && dc.n_idx == 1u &&
+            !restart_en && rsx_wt_mode() != 1 && rsx_wt_vtx_mode() != 1 && rsx_he_mode() != 1;
         s_ic_cur = eng_ic_probe(&ia, ia_loc, restart_en, rsx_dsp_restart_index(&g.rsx), base_index,
                                 &s_ic_cur_content);
         eng_ic_entry* e = s_ic_cur;
@@ -6437,10 +6561,24 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
                 if (eng_ds_enabled()) { ds.refs += dc.n_source_refs; ds.uniq += dc.n_refs; }
                 return;
             }
-            /* The vertices changed: the whole way, as if nothing were cached. */
             if (pv_chk) fd2_pair_vfail("the search found the vertices changed");   /* (fastdraw) */
+            memset(e->pair.sig, 0, sizeof e->pair.sig);
+            if (dc.animated_index_eligible && e->animated_ready && e->n_src == dc.idx[0].count &&
+                e->n_draw && e->n_draw == e->n_src - e->n_src % 3u) {
+                /* The resident list was rebased to this same ascending range.
+                 * Fetch the current attributes before submitting that list. */
+                const int dso = eng_ds_enabled();
+                const u64 fetch_start = dso ? eng_ds_now() : 0;
+                dc_refs_fill();
+                if (ve) ds_vc_miss++;
+                dc_fetch_vertices(layout, ve, vc_content, dso, fetch_start);
+                s_ic_hit = 1;
+                ds_ic_hit++;
+                e->last_frame = g.frames;
+                return;
+            }
             dc.n_refs = dc.n_source_refs = 0; dc.refs_remapped = 0; dc.refs_lazy = 0;
-            dc.consecutive = 0; memset(e->pair.sig, 0, sizeof e->pair.sig);
+            dc.consecutive = 0;
         }
         if (s_ic_cur) ds_ic_miss++;
     }
@@ -6449,6 +6587,7 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
     u64 t0 = dso ? eng_ds_now() : 0, t1;
     rsx_vertex_ref_bounds decoded_bounds;
     int have_decoded_bounds = 0;
+    u32 direct_span = 0;
     static int dedup = -1;
     if (dedup < 0) dedup = getenv("PS3RECOMP_ENG_DEDUP") ? 1 : 0;
     for (u32 b = 0; b < dc.n_arr && dc.fetch_ok; b++)
@@ -6482,7 +6621,12 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
             if (run && count) {
                 if (!dc_reserve_refs((u64)dc.n_refs + count)) { dc.fetch_ok = 0; break; }
                 if (g.index_bounds_enabled && !dedup && allow_remap && dc.n_idx == 1 && !dc.n_refs && !restart_en) {
-                    rsx_vertex_decode_index_run(run, dc.refs, count, ia.is_u32, bbase, &decoded_bounds);
+                    /* Drawstats inspects every original ref before remapping. */
+                    if (g.direct_remap_enabled && !dso)
+                        direct_span = dc_decode_direct(run, count, ia.is_u32, bbase, &decoded_bounds,
+                            g.implicit_range_enabled && layout->stride && !dc.inl && eng_fetch_fast_on());
+                    else
+                        rsx_vertex_decode_index_run(run, dc.refs, count, ia.is_u32, bbase, &decoded_bounds);
                     dc.n_refs = count;
                     have_decoded_bounds = 1;
                 } else if (!dc_decode_indices(run, count, ia.is_u32, restart_en, restart_val, bbase))
@@ -6532,10 +6676,13 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
          * rsx_vertex_remap_build_range), and fetching it in address order
          * skips deduplication, 11.6% of the RSX thread (T-0016).
          * PS3RECOMP_ENG_DEDUP=1 deduplicates always, for an A/B. */
-        u32 ranged = 0;
-        if (!dedup && (have_decoded_bounds
-            ? rsx_vertex_remap_build_range_with_bounds(&dc.ref_remap, dc.refs, dc.n_refs, &decoded_bounds, &ranged)
-            : rsx_vertex_remap_build_range(&dc.ref_remap, dc.refs, dc.n_refs, &ranged))) {
+        u32 ranged = direct_span;
+        int have_range = direct_span != 0;
+        if (!have_range && !dedup)
+            have_range = have_decoded_bounds
+                ? rsx_vertex_remap_build_range_with_bounds(&dc.ref_remap, dc.refs, dc.n_refs, &decoded_bounds, &ranged)
+                : rsx_vertex_remap_build_range(&dc.ref_remap, dc.refs, dc.n_refs, &ranged);
+        if (have_range) {
             dc.refs_remapped = 1;
             dc.n_refs = ranged;
             consecutive = 1;
@@ -6579,32 +6726,7 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
         }
         if (ve) ds_vc_miss++;
     }
-    if (!dc_reserve_verts((u64)dc.n_refs * layout->stride)) {
-        dc.fetch_ok = 0;
-        return;
-    }
-    /* Attribute by attribute with per-format loops; bit-identical to
-     * rsx_vertex_fetch_one per reference (tests/test_vertex_fetch.c).
-     * (rsx-vtx) PS3RECOMP_ENG_FETCH_FAST: a consecutive run reads straight
-     * down the spans (rsx_vertex_fetch_all_ex). */
-    if (!rsx_vertex_fetch_all_ex2(&dc.fetch_plan, dc.refs, dc.n_refs,
-                                  layout->stride ? dc.verts : NULL, consecutive && eng_fetch_fast_on(), s_eg.skip)) {
-        dc.fetch_ok = 0;
-        return;
-    }
-    dc.n_verts = dc.n_refs;
-    if (ve) eng_vc_after_fetch(ve, vc_content, layout->stride);
-    if (dso) {
-        ds.ns_fetch += eng_ds_now() - t0;
-        ds.refs += dc.n_source_refs;
-        ds.uniq += dc.n_refs;
-        ds.slots += (u64)dc.n_refs * layout->count;
-        for (u32 slot = 0; slot < layout->count; slot++) {
-            const rsx_vertex_fetch_attr* f = &dc.fetch_plan.attr[layout->attrs[slot]];
-            const u32 t = f->desc.type < 8 ? f->desc.type : 0, z = f->desc.size <= 4 ? f->desc.size : 0;
-            ds.fmt[t][z] += dc.n_refs;
-        }
-    }
+    dc_fetch_vertices(layout, ve, vc_content, dso, t0);
 }
 
 /* ---- sink ---------------------------------------------------------------- */
@@ -7861,6 +7983,134 @@ static void eng_rr_begin(void)
     rsx_replay_begin(&in);
 }
 
+#ifdef __SWITCH__
+#include <hz_input_probe.h>
+#include "rsx_pause_scene.h"
+#include "pause_present.h"
+#include "pause_boundary.h"
+#include <hz_jump_flow.h>
+#include <hz_pose_link.h>
+static pause_scene s_pause;
+static pause_present s_pause_target;
+static int s_pause_learn;
+static int s_pause_rotate;
+static pause_rotation s_rotation;
+static pause_boundary s_boundary;
+static int s_boundary_active;
+
+static int pause_display(u32 location, u32 offset)
+{
+    for (unsigned i=0;i<8;i++) {
+        const eng_display_buffer *d=&g.display_buffers[i];
+        if (d->valid && d->location==location && d->offset==offset) return 1;
+    }
+    return 0;
+}
+
+static int pause_world_draw(void)
+{
+    rsx_dsp_surface sf;
+    rsx_dsp_get_surface(&g.rsx,&sf);
+    const unsigned sel=sf.color_target==CELL_GCM_SURFACE_TARGET_1;
+    const unsigned key=sf.clip_w ^ ((unsigned)sf.clip_h<<16) ^ (sf.color_target<<8) ^
+                       (sf.color_format<<4) ^ g.rsx.current_primitive;
+    int display=pause_display(sf.color_location[sel],sf.color_offset[sel]);
+    if (s_pause_learn && s_pause.count>=PAUSE_CHECK_DRAWS) {
+        const u32 i=s_pause_rotate ? s_rotation.opening.slot : g.last_present_surface;
+        if (s_pause_rotate && (!s_pause_target.opened || i>=g.n_surfaces ||
+            g.surfaces[i].location!=s_rotation.opening.location ||
+            g.surfaces[i].offset!=s_rotation.opening.offset)) display=1;
+        if (i<g.n_surfaces && (g.surfaces[i].handle!=s_pause_target.presented ||
+            (g.surfaces[i].location==sf.color_location[sel] && g.surfaces[i].offset==sf.color_offset[sel])))
+            display=1;
+    }
+    return pause_skip(&s_pause,s_pause.skipped ? s_pause.epoch : hz_pause_epoch(),key,display);
+}
+
+static void pause_after_draw(u32 target)
+{
+    if (s_boundary_active) {
+        const unsigned w=g.surfaces[target].w, h=g.surfaces[target].h;
+        const int display=pause_display(g.surfaces[target].location,g.surfaces[target].offset);
+        const int full=w==g.width && h==g.height;
+        if (full || display || s_pause.count>=PAUSE_MIN_WORLD) {
+            const u64 shader=eng_current_fp_structural();
+            if (full || display || shader==0x136d0d1989147bd8ull)
+                pause_note_surface(&s_boundary,g.guest_draws,full,display,g.surfaces[target].handle,shader,(w<<16)|h);
+        }
+    }
+    const u32 surface=g.surfaces[target].handle;
+    const int full=g.surfaces[target].w==g.width && g.surfaces[target].h==g.height;
+    int op;
+    if (s_pause_learn) {
+        if (s_pause_rotate && s_pause.count==1 && full)
+            pause_open_color(&s_rotation,&s_pause_target,&s_pause,(pause_color_id){
+                surface,target,g.surfaces[target].location,g.surfaces[target].offset});
+        if (s_pause.count!=1 && (!full || surface!=s_pause_target.presented)) return;
+        const u64 fp=eng_current_fp_structural();
+        const unsigned prior=s_pause.composites;
+        op=pause_observe(&s_pause_target,&s_pause,full ? surface : 0,fp);
+        if (s_pause_rotate && !prior && s_pause.composites)
+            op=pause_check_composite(&s_rotation,&s_pause,fp,op);
+    } else {
+        if (!full || !pause_display(g.surfaces[target].location,g.surfaces[target].offset) ||
+            eng_current_fp_structural()!=0x136d0d1989147bd8ull) return;
+        op=pause_composite(&s_pause,surface);
+    }
+    if (op) {
+        s_pause.copied=g.be->pause_scene_copy(g.be->user,surface,op==PAUSE_RESTORE);
+        ++s_dl_ev; /* A transfer ended the render pass. Rebind the first overlay. */
+    }
+}
+
+static void pause_presented(u32 target)
+{
+    const unsigned epoch=g.be->pause_scene_copy ? hz_pause_epoch() : 0;
+    if (!epoch && !s_pause.epoch) return;
+    if (s_boundary_active) {
+        fprintf(stderr,"[pause-target] f=%u handle=%u expected=%ux%u draws=%u groups=%u dropped=%u\n",
+                (unsigned)(hz_input_stamp()>>32),target==ENG_INVALID ? 0 : g.surfaces[target].handle,
+                g.width,g.height,g.guest_draws,s_boundary.used,s_boundary.dropped);
+        for (unsigned i=0;i<s_boundary.used;++i) {
+            const pause_hit *q=&s_boundary.hits[i];
+            fprintf(stderr,"[pause-target] draws=%u-%u handle=%u size=%ux%u full=%u display=%u fp=%016llx\n",
+                    q->first,q->last,q->handle,q->size>>16,q->size&65535u,q->full,q->display,(unsigned long long)q->shader);
+        }
+    }
+    if (epoch && !s_pause.epoch) {
+        const char *trace=getenv("HZ_PAUSE_TARGETS");
+        s_boundary.enabled=trace && !strcmp(trace,"1");
+        const char *learn=getenv("HZ_PAUSE_PRESENT");
+        s_pause_learn=learn && !strcmp(learn,"1");
+        const char *rotate=getenv("HZ_PAUSE_ROTATE");
+        s_pause_rotate=s_pause_learn && rotate && !strcmp(rotate,"1");
+        s_rotation=(pause_rotation){0};
+    }
+    s_boundary_active=s_boundary.enabled && pause_probe_frame(&s_boundary,epoch,g.frames+1);
+    const pause_scene old=s_pause;
+    const u32 presented=target==ENG_INVALID ? 0 : g.surfaces[target].handle;
+    const pause_present observed=s_pause_target;
+    if (s_pause_rotate && old.epoch && (target!=s_rotation.opening.slot || target==ENG_INVALID ||
+        g.surfaces[target].location!=s_rotation.opening.location ||
+        g.surfaces[target].offset!=s_rotation.opening.offset)) s_pause.cancelled=1;
+    if (s_pause_learn) pause_confirm_target(&s_pause_target,&s_pause,epoch,presented);
+    else pause_flip(&s_pause,epoch,presented);
+    if (s_pause_rotate && old.epoch) {
+        pause_finish_color(&s_rotation,&s_pause);
+        if (++s_rotation.frames<=12 || g.frames%60==0 || (old.skipped && !s_pause.cached))
+            fprintf(stderr,"[pause-color] f=%u open=%u flip=%u valid=%u world=%u comp=%u menu=%u reject=%u display=%u stable=%u colors=%u skipped=%u\n",
+                    (unsigned)(hz_input_stamp()>>32),observed.presented,presented,observed.opened,
+                    observed.world,old.composites,observed.menu,old.cancelled,old.display_seen,
+                    s_pause.stable,s_rotation.used,old.skipped);
+    }
+    if (epoch!=old.epoch || s_pause.cached!=old.cached || old.stable==PAUSE_WARMUP ||
+        (g.frames%60)==0 || (old.skipped && !s_pause.cached))
+        fprintf(stderr,"[pause-scene] f=%u epoch=%u next=%u full_prefix=%u comps=%u copied=%u cached=%u skipped=%u drawn=%u\n",
+                (unsigned)(hz_input_stamp()>>32),old.epoch,epoch,old.count,old.composites,old.copied,
+                s_pause.cached,old.skipped,g.guest_draws);
+}
+#endif
+
 static void sink_end_body(void* user, const rsx_dispatch* r)
 {
     (void)user; (void)r;
@@ -8243,7 +8493,8 @@ static void sink_end_body(void* user, const rsx_dispatch* r)
                       cm, cmm, be & 1, bem, tl); } } }
 
     /* PS3RECOMP_ENG_ICACHE: the rebuilt list is resident (dc_fetch). */
-    const u32 ic_buf = (s_ic_hit && indexed && dc.vbuf && s_ic_cur && s_ic_cur->n_draw == n_draw)
+    const u32 ic_buf = (s_ic_hit && indexed && (dc.vbuf || dc.animated_index_eligible) &&
+                        s_ic_cur && s_ic_cur->n_draw == n_draw)
                      ? s_ic_cur->ibuf : 0u;
     if (s_ic_hit && !ic_buf) {   /* cannot happen: the entry was made from this same state */
         static int n; if (PS3_LOG_FIRST(n, 4))
@@ -8266,7 +8517,8 @@ static void sink_end_body(void* user, const rsx_dispatch* r)
                 g.indices);
             draw_indices = g.indices;
         }
-        if (s_ic_cur && dc.vbuf) eng_ic_after_draw(s_ic_cur, s_ic_cur_content, n_draw, draw_indices);
+        if (s_ic_cur && (dc.vbuf || dc.animated_index_eligible))
+            eng_ic_after_draw(s_ic_cur, s_ic_cur_content, n_draw, draw_indices);
     }
 
     /* The transform constant block, then the viewport epilogue the vertex
@@ -8911,10 +9163,29 @@ static void sink_end_body(void* user, const rsx_dispatch* r)
     }
     DS_MARK(ns_bind);
     DL_MARK_DRAW0();
+#ifdef __SWITCH__
+    const unsigned pose_jobs=s_eg.n;
+#endif
     if (__builtin_expect(s_eg.n != 0, 0) && !eng_egpu_submit(indexed, uploaded)) { eng_drop("edge-gpu", prim); return; }
+    if (dc.implicit_range) {
+        g.implicit_indices += dc.n_source_refs;
+        if (dc.refs_lazy) g.implicit_ref_bytes += (u64)(dc.n_refs - 1u) * sizeof(*dc.refs);
+        else g.implicit_fallbacks++;
+        if (++g.implicit_draws == 1 || !(g.implicit_draws % 32768u))
+            fprintf(stderr, "[implicit-range] draws=%llu indices=%llu refs_bytes_saved=%llu materialized=%llu\n",
+                    (unsigned long long)g.implicit_draws, (unsigned long long)g.implicit_indices,
+                    (unsigned long long)g.implicit_ref_bytes, (unsigned long long)g.implicit_fallbacks);
+    }
     eng_shadow_start_draw();
     rsx_replay_tail_submit(g.be, topology, dc.verts, uploaded, layout.stride,
         draw_indices, n_draw, indexed, dc.vbuf, ic_buf);
+    if (ic_buf && !dc.vbuf) {
+        const u64 draws = ++g.animated_index_draws;
+        g.animated_index_bytes += (u64)n_draw * sizeof(u32);
+        if (draws == 1u || (draws & 4095u) == 0)
+            fprintf(stderr, "[animated-index] reused %llu index lists (%llu index bytes)\n",
+                    (unsigned long long)draws, (unsigned long long)g.animated_index_bytes);
+    }
     DL_MARK_DRAW1();
     DS_MARK(ns_draw);
 #undef DS_MARK
@@ -8922,6 +9193,12 @@ static void sink_end_body(void* user, const rsx_dispatch* r)
      * the test hook means: a draw through the built-in pair is a draw, not
      * evidence that the decompile-translate-compile path worked. */
     if (!pipeline_is_fixed) g.guest_draws++;
+#ifdef __SWITCH__
+    if (__builtin_expect(s_pause.epoch!=0,0) && !pipeline_is_fixed) pause_after_draw(target);
+    if (g.guest_draws==1 && !pipeline_is_fixed && hz_flow_enabled) hz_flow_render();
+    if (pose_jobs && s_eg.skip && hz_link_enabled && hz_flow_watching())
+        for (u32 j=0;j<pose_jobs;j++) hz_link_draw(s_eg.it[j].seq,g.guest_draws);
+#endif
     if (ds_t0) {
         ds.draws++;
         ds.vbytes += (u64)uploaded * layout.stride;
@@ -8952,6 +9229,12 @@ static void sink_end_body(void* user, const rsx_dispatch* r)
 /* (rnd1) PS3RECOMP_ENG_DELTA's counters: the time a draw takes on this thread. */
 static void sink_end(void* user, const rsx_dispatch* r)
 {
+#ifdef __SWITCH__
+    if (__builtin_expect(s_pause.epoch!=0,0) && !s_pause.composites && g.ready && pause_world_draw()) {
+        ++s_dl_ev;
+        return;
+    }
+#endif
     if (__builtin_expect(s_replay_capture_enabled < 0, 0)) eng_replay_capture_init();
     if (s_replay_capture_enabled) rsx_replay_output_begin(&s_replay_output);
     if (__builtin_expect(g.shadow.sample_frame && g.ready, 0) && eng_is_shadow_caster(r)) {
@@ -9204,6 +9487,9 @@ static void eng_present(u32 buffer_id)
                       ps3_lightfx_get(PS3_LFX_TONE_HIGHLIGHTS), ps3_lightfx_get(PS3_LFX_CLARITY)); }
     eng_mods_poll();   /* the PC menu switched texture packs or their dump (and the tests' toggle file) */
     const u32 target = eng_present_surface(buffer_id);
+#ifdef __SWITCH__
+    pause_presented(target);
+#endif
     if (target == ENG_INVALID) return;
     if (getenv("PS3RECOMP_METAL_FRAME_DUMP") && g.frames % 120 == 0) {
         u32 current = eng_current_surface();
@@ -9372,7 +9658,7 @@ presented:;
     eng_occl_flip();
     g.frames++;
     if (__atomic_load_n(&s_fx_dof_mode, __ATOMIC_RELAXED) == 2) eng_fx_dof_frame();   /* (dofov) =play */
-    if (rsx_wt_mode() || rsx_wt_tex_mode()) rsx_wt_frame(g.frames);
+    eng_hash_track_frame();
     rsx_he_frame(g.frames);                    /* (rhash) frame boundary = sync epoch, 10 s stats */
     s_icon_gen = rsx_button_icons_frame();
     eng_shadow_frame_end();
@@ -9432,6 +9718,16 @@ int rsx_draw_engine_init(u32 width, u32 height)
       g.direct_triangle_indices_enabled = !(e && !strcmp(e, "0")); }
     { const char* e = getenv("PS3RECOMP_ENG_INDEX_BOUNDS");
       g.index_bounds_enabled = !(e && !strcmp(e, "0")); }
+    { const char* e = getenv("PS3RECOMP_ENG_DIRECT_REMAP");
+      g.direct_remap_enabled = e && !strcmp(e, "1"); }
+    { const char* e = getenv("PS3RECOMP_ENG_IMPLICIT_RANGE");
+      g.implicit_range_enabled = e && !strcmp(e, "1");
+      if (g.implicit_range_enabled) fprintf(stderr, "[implicit-range] enabled\n"); }
+    { const char* e = getenv("PS3RECOMP_ENG_HASH_PAIR");
+      g.hash_pair_enabled = e && !strcmp(e, "1");
+      if (g.hash_pair_enabled) fprintf(stderr, "[rsx] paired XXH3 validation active\n"); }
+    { const char* e = getenv("PS3RECOMP_ENG_ANIM_INDEX_REUSE");
+      g.animated_index_reuse = g.be->draw_vertices_ib && e && !strcmp(e, "1"); }
     g.width  = width  ? width  : 1280;
     g.height = height ? height : 720;
     g.vp_cb = (u8*)calloc(1, ENG_VP_CB_BYTES);
@@ -9494,6 +9790,12 @@ void rsx_draw_engine_shutdown(void)
 {
     if (!g.be) return;
     dl_frame_report_ex(1);   /* (rnd1) PS3RECOMP_ENG_DELTA: the last counters */
+    /* Only draws that admitted animated index buffers need this cache cleanup.
+     * The backend retires those releases after the submitted draws. */
+    if (g.animated_index_cache_used) {
+        eng_ic_clear();
+        eng_vc_clear();
+    }
     if (g.ready && g.be->submit_and_wait)
         g.be->submit_and_wait(g.be->user, RSX_BE_FLUSH_SHUTDOWN);
     for (u32 i = 0; i < g.n_textures; i++)

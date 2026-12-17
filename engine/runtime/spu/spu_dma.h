@@ -14,6 +14,9 @@
 
 #ifndef SPU_DMA_H
 #define SPU_DMA_H
+#ifdef __SWITCH__
+#include <hz_pose_link.h>
+#endif
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include "spu_vis.h"
@@ -24,6 +27,8 @@
 #include "../../include/ps3emu/log_first.h"   /* PS3_LOG_FIRST */
 #include "../memory/guest_mem_atomic.h"
 #include "../syscalls/ps3_jobwait.h"   /* PS3_JOBWAIT_HOOK: PS3_MAIN_JOBWAIT wake on a PUT */
+#include "spu_get_observer.h"
+
 static inline void spu_get_copy(void* dst, const uint8_t* g, size_t n);   /* (spurt3) below: PS3_SPU_GET_WIDE */
 #include <stdint.h>
 #include <string.h>
@@ -795,7 +800,10 @@ static inline int mfc_do_transfer_raw(spu_context* spu, uint32_t lsa, uint64_t e
                   fputs(b, stderr);
               } } }
         /* GET: main memory -> local store */
+        const spu_get_observer *observer = __atomic_load_n(&g_spu_get_observer, __ATOMIC_RELAXED);
+        void *token = spu_get_before(observer, spu, lsa, ea, size);
         spu_get_copy(ls_ptr, (const uint8_t*)ea_ptr, size);   /* (spurt3) PS3_SPU_GET_WIDE */
+        spu_get_after(observer, spu, token);
         SPU_EDGE_VP_AFTER_GET(ls_ptr, size);   /* (edgevp) */
         /* SPU_STACKEA_WATCH (b): scan the just-loaded payload for a 0xD00Cxxxx
          * dword = the completion-word EA arriving in a job buffer. */
@@ -1181,11 +1189,13 @@ static inline __attribute__((always_inline)) int mfc_lean_check(spu_context* spu
     *plsa = lsa;
     return 1;
 }
-static __attribute__((noinline, unused)) int mfc_lean_get(spu_context* spu, uint32_t lsa, uint64_t ea, uint32_t size, uint32_t cmd)
+/* Keep the ordinary entry out of line. Only the dedicated command front
+ * instantiates a second copy, with the command known to be GET. */
+static inline __attribute__((always_inline)) int mfc_lean_get_body(spu_context* spu, uint32_t lsa, uint64_t ea, uint32_t size, uint32_t cmd)
 {
     int rc;
 #if PS3_SPU_DMA_GET_ENABLE
-    const int dcfg = spu_dma_get_cfg();   /* PS3_SPU_DMA_GET: bit 2 = start the main-memory side's first lines on their way before the checks */
+    const int dcfg = spu_dma_read_cfg();  /* GET-only hints and copy settings, independent of PUT */
     if (dcfg & SPU_DMA_GET_PF) spu_dma_pf_get(ea, size);
 #endif
     if (!mfc_lean_check(spu, &lsa, ea, size, cmd, &rc)) return rc;
@@ -1206,9 +1216,17 @@ static __attribute__((noinline, unused)) int mfc_lean_get(spu_context* spu, uint
     if (__builtin_expect(g_spu_ls_watch_n != 0, 0)) mfc_lean_ls_watch_get(spu, lsa, ea, size);
     return 0;
 }
+static __attribute__((noinline, unused)) int mfc_lean_get(spu_context* spu, uint32_t lsa, uint64_t ea, uint32_t size, uint32_t cmd)
+{
+    return mfc_lean_get_body(spu, lsa, ea, size, cmd);
+}
 /* Shared publication for validated ordinary PUTs from local store or native job buffers. */
 static inline void mfc_lean_publish(spu_context* spu, uint32_t ea, const uint8_t* bytes, uint32_t size)
 {
+#ifdef __SWITCH__
+    /* WWS keeps the worker image installed while the job runs as an overlay. */
+    if (spu->resident_ovl==218 && hz_link_enabled && size>=96) hz_link_put(ea,bytes,size);
+#endif
     uint8_t* ea_ptr = vm_base + ea;
     /* mfc_do_transfer_raw's PUT: the same copy-and-notify protocol. */
     extern int  spu_coh_is_reserved(uint32_t);

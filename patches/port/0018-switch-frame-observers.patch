@@ -1,0 +1,61 @@
+--- a/game_clock.c
++++ b/game_clock.c
+@@ -379,1 +379,48 @@
++#ifdef __SWITCH__
++#include <hz_input_probe.h>
++#include <hz_mission.h>
++#include <hz_bertrand.h>
++#include <hz_jump_trace.h>
++static const uint32_t jump_player_slot = 0x00a6e9e4u;
++static const uint32_t jump_skill_vtable = 0x0093f788u;
++static void publish_mission_clock(double t)
++{
++    const uint32_t position = 0x1560u; /* run 240 GCLOCK_PROBE */
++    uint32_t player, bits;
++    int xyz[3] = {0};
++    int valid = read_guest_word(GCLOCK_COLE_POINTER_EA,&player) && player &&
++                player <= UINT32_MAX - position - 11u;
++    for (unsigned i=0; valid && i<3; ++i) {
++        valid = read_guest_word(player+position+4u*i,&bits) && (bits&0x7fffffffu)<0x49800000u; /* |v| < 2^20 */
++        if (valid) xyz[i]=(int)float_from_bits(bits);
++    }
++    hz_mission_world((unsigned)(hz_input_stamp()>>32), (unsigned)(uint64_t)(t*1000.0),
++                     rd32(GCLOCK_EA+0x04), rd32(GCLOCK_EA+0x24), hz_input_paused(),
++                     valid, xyz[0], xyz[1], xyz[2]);
++}
++void hz_jump_request(unsigned manager, unsigned pc) {
++    uint32_t player, current;
++    if (hz_jump_active() && read_guest_word(jump_player_slot,&player) && player &&
++        player<=UINT32_MAX-0x378u && read_guest_word(player+0x378u,&current) && manager && current==manager)
++        hz_jump_mark(HZ_JUMP_REQUEST,0,pc,manager);
++}
++static uint32_t jump_player_owner(unsigned skill) {
++    uint32_t player, owner, vtable;
++    if (!hz_jump_active() || !skill || skill>UINT32_MAX-0x118u) return 0;
++    return read_guest_word(skill,&vtable) && vtable==jump_skill_vtable &&
++        read_guest_word(skill+0x1cu,&owner) && owner &&
++        read_guest_word(jump_player_slot,&player) && owner==player ? owner : 0;
++}
++void hz_jump_bind(unsigned skill) {
++    uint32_t owner=jump_player_owner(skill);
++    if (owner) hz_jump_mark(HZ_JUMP_BIND,skill,0x0030e474u,owner);
++}
++void hz_jump_after_dispatch(unsigned event, unsigned skill) {
++    uint32_t state;
++    if (jump_player_owner(skill) && read_guest_word(skill+0x118u,&state)) {
++        if (event) hz_jump_return(event,skill,state);
++        if (hz_flow_enabled) hz_flow_update(skill,state,1);
++    }
++}
++#endif
+ void infamous2_gclock_frame(void)
+@@ -442,2 +489,9 @@
+     const double t = now_s();
++#ifdef __SWITCH__
++    hz_bertrand_frame();
++    if (hz_input_updates_enabled())
++        hz_input_frame(t, rdf(GCLOCK_EA + 0x10) == 0.0f && rdf(GCLOCK_EA + 0x20) == 0.0f &&
++                          rdf(GCLOCK_EA + 0x30) > 0.0f);
++    if (hz_mission_enabled()) publish_mission_clock(t);
++#endif
+     if (s_snap_next < s_nsnaps && t >= s_snap_at[s_snap_next]) {

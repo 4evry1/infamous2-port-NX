@@ -203,6 +203,7 @@ int pthread_mutex_timedlock(pthread_mutex_t *m, const struct timespec *abstime)
  * the same swap is made here, where the engine opens and stats host files (linked with
  * --wrap=open and --wrap=stat): a path .../movies/cutscene/<name>.bik is answered with the
  * placeholder's. Nothing on the card changes; the story movies are simply not shown. */
+#include <hz_mission.h>
 #define HZ_MOVIE_DIR "/movies/cutscene/"
 #define HZ_MOVIE_PLACEHOLDER "sdmc:/switch/infamous2-port/game/disc/PS3_GAME/USRDIR/movies/cutscene/cut_scene_place_holder.bik"
 uint64_t hz_fast_movie_opens;
@@ -231,7 +232,15 @@ int __wrap_open(const char *path, int flags, ...)
         if (__atomic_fetch_add(&hz_fast_movie_opens, 1, __ATOMIC_RELAXED) < 64)
             fprintf(stderr, "[hz] fast movies: %s -> the 4 s placeholder\n", strrchr(path, '/') + 1);
     }
-    return __real_open(use, flags, mode);
+    int fd = __real_open(use, flags, mode);
+    if (hz_mission_enabled() && path) {
+        int saved = errno;
+        size_t length = strlen(path);
+        if (length >= 4 && !strcasecmp(path + length - 4, ".bik"))
+            hz_mission_movie(use != path, fd < 0);
+        errno = saved;
+    }
+    return fd;
 }
 int __real_stat(const char *path, struct stat *out);
 int __wrap_stat(const char *path, struct stat *out)

@@ -1268,6 +1268,146 @@ static void test_instanced_base_index(void)
     rsx_draw_engine_set_backend(NULL);
 }
 
+static int mixed_draws, refuse_test_indices;
+static FILE* animated_draw_trace;
+
+enum { ANIM_TRIANGLES, ANIM_RESTART, ANIM_QUAD, ANIM_MIXED_BASE };
+
+static u32 animated_vbuf_create(void* user, const void* data, u32 bytes)
+{
+    if (refuse_test_indices && bytes == 6u * sizeof(u32)) return 0;
+    return stub_vbuf_create(user, data, bytes);
+}
+
+#ifndef TEST_REFERENCE_ENGINE
+static void stub_draw_vertices_ib(void* user, rsx_topology topology, const void* vertices,
+                                  u32 vertex_count, u32 stride, u32 ib, u32 index_count)
+{
+    mixed_draws++;
+    stub_draw(user, topology, vertices, vertex_count, stride,
+              ib && ib <= stub_vb_n ? (const u32*)stub_vb[ib] : NULL, index_count);
+}
+#endif
+
+static void animated_draw_frame(u32 frame, int rewound, int form)
+{
+    enum { ANIM_VERTICES = 0x30000, ANIM_INDICES = 0x39000, BASE_VERTEX = 5,
+           RESTART_ENABLE = 0x1DAC, RESTART_INDEX = 0x1DB0 };
+    static const u16 alternate[6] = { 0, 2, 1, 1, 3, 0 };
+    static const u16 restarted[7] = { 0, 1, 2, 0xffff, 2, 3, 0 };
+    static const u16 quad[4] = { 0, 1, 2, 3 };
+    static const u16 mixed[6] = { 0, 1, 2, 0, 1, 2 };
+    static const u16 mixed_effective[6] = { 0, 1, 2, 1, 2, 3 };
+    const u16* order = rewound ? alternate : s_tri;
+    const u16* stream = order;
+    u32 count = 6;
+    if (form == ANIM_RESTART) { stream = restarted; count = 7; }
+    if (form == ANIM_QUAD) { stream = quad; count = 4; }
+    if (form == ANIM_MIXED_BASE) { stream = mixed; order = mixed_effective; }
+    float expected[4][4];
+    static const float z_values[4] = { 0.125f, -0.5f, 0.875f, 1.0f };
+    for (u32 vertex = 0; vertex < 4; ++vertex) {
+        expected[vertex][0] = 2.0f * (float)frame + (float)vertex;
+        expected[vertex][1] = -3.0f * (float)frame + (float)vertex;
+        expected[vertex][2] = z_values[vertex];
+        expected[vertex][3] = 1.0f;
+        for (u32 component = 0; component < 4; ++component)
+            put_f32_be(ANIM_VERTICES + (BASE_VERTEX + vertex) * 16u + component * 4u,
+                       expected[vertex][component]);
+    }
+    for (u32 i = 0; i < count; ++i) {
+        vm_base[ANIM_INDICES + i * 2u] = (u8)(stream[i] >> 8);
+        vm_base[ANIM_INDICES + i * 2u + 1] = (u8)stream[i];
+    }
+    m(M_VTXBUF_OFFSET, 0x80000000u | ANIM_VERTICES);
+    m(M_IDXBUF_OFFSET, ANIM_INDICES);
+    m(M_IDXBUF_FORMAT, 0x11);
+    const int draws_before = stub.n_draw;
+    m(RESTART_INDEX, 0xffff);
+    m(RESTART_ENABLE, form == ANIM_RESTART);
+    m(M_BEGIN_END, form == ANIM_QUAD ? RSX_PRIMITIVE_QUADS : RSX_PRIMITIVE_TRIANGLES);
+    m(M_VB_ELEMENT_BASE, BASE_VERTEX);
+    if (form == ANIM_MIXED_BASE) {
+        m(M_DRAW_INDEX_ARRAY, 2u << 24);
+        m(M_VB_ELEMENT_BASE, BASE_VERTEX + 1u);
+        m(M_DRAW_INDEX_ARRAY, (2u << 24) | 3u);
+    } else {
+        m(M_DRAW_INDEX_ARRAY, (count - 1u) << 24);
+    }
+    m(M_VB_ELEMENT_BASE, 0);
+    m(M_BEGIN_END, 0);
+    int exact = stub.n_draw == draws_before + 1 && stub.draw_topology == RSX_TOPOLOGY_TRIANGLES &&
+                stub.draw_stride == sizeof stub_verts[0];
+    if (form == ANIM_MIXED_BASE) {
+        exact &= stub.draw_vertices == 6 && stub.draw_indices == 0;
+        for (u32 i = 0; i < 6; ++i)
+            exact &= memcmp(stub_verts[i][0], expected[order[i]], sizeof expected[0]) == 0;
+    } else {
+        exact &= stub.draw_vertices == 4 && stub.draw_indices == 6;
+        for (u32 i = 0; i < 6; ++i) exact &= stub_indices[i] == order[i];
+        for (u32 i = 0; i < 4; ++i)
+            exact &= memcmp(stub_verts[i][0], expected[i], sizeof expected[i]) == 0;
+    }
+    if (!exact)
+        printf("   draws=%d topo=%d vertices=%u stride=%u indices=%u first=(%g,%g,%g,%g)\n",
+               stub.n_draw - draws_before, (int)stub.draw_topology, stub.draw_vertices,
+               stub.draw_stride, stub.draw_indices, stub_verts[0][0][0], stub_verts[0][0][1],
+               stub_verts[0][0][2], stub_verts[0][0][3]);
+    CHECK(exact, "animated frame %u matches all vertex bytes and the ordered triangle indices", frame);
+    if (animated_draw_trace) {
+        const u32 draw[] = { stub.draw_topology, stub.draw_vertices, stub.draw_stride, stub.draw_indices };
+        if (fwrite(draw, sizeof draw, 1, animated_draw_trace) != 1 ||
+            fwrite(stub_verts, sizeof stub_verts, 1, animated_draw_trace) != 1 ||
+            fwrite(stub_indices, sizeof stub_indices, 1, animated_draw_trace) != 1) exit(1);
+    }
+    rsx_draw_engine_present();
+}
+
+static void test_animated_index_reuse(void)
+{
+    const char* configured = getenv("PS3RECOMP_ENG_ANIM_INDEX_REUSE");
+    const int enable = configured && !strcmp(configured, "1");
+    const int backend_supports = getenv("PS3_TEST_NO_MIXED_BACKEND") == NULL;
+    refuse_test_indices = getenv("PS3_TEST_REFUSE_INDEX_ALLOC") != NULL;
+    const int expect_mixed = enable && backend_supports && !refuse_test_indices;
+    const char* trace = getenv("PS3_TEST_ANIM_TRACE");
+    if (trace && !(animated_draw_trace = fopen(trace, "wb"))) exit(1);
+    rsx_draw_backend backend = g_stub_backend;
+    backend.vbuf_create = animated_vbuf_create;
+    backend.vbuf_release = stub_vbuf_release;
+    backend.draw_vbuf = stub_draw_vbuf;
+    backend.draw_vbuf_ib = stub_draw_vbuf_ib;
+#ifndef TEST_REFERENCE_ENGINE
+    if (backend_supports) backend.draw_vertices_ib = stub_draw_vertices_ib;
+#endif
+    memset(&stub, 0, sizeof stub);
+    mixed_draws = 0;
+    rsx_draw_engine_set_backend(&backend);
+    CHECK(rsx_draw_engine_init(1280, 720) == 0, "animated index fixture initialized");
+    m(M_CONTEXT_DMA_COLOR_A, DMA_LOCAL);
+    m(M_SURFACE_CLIP_H, 256u << 16);
+    m(M_SURFACE_CLIP_V, 256u << 16);
+    m(M_COLOR_A_OFFSET, 0x40000u);
+    m(M_VTXFMT, 2u | (4u << 4) | (16u << 8));
+    for (u32 frame = 0; frame < 6; ++frame) animated_draw_frame(frame, 0, ANIM_TRIANGLES);
+    CHECK(expect_mixed ? mixed_draws >= 3 : mixed_draws == 0,
+          "resident indices used only when enabled and supported (%d mixed draws)", mixed_draws);
+    const int before = mixed_draws;
+    animated_draw_frame(6, 1, ANIM_TRIANGLES);
+    CHECK(mixed_draws == before, "changed index order with the same bounds misses the cache");
+    for (u32 frame = 7; frame < 12; ++frame) animated_draw_frame(frame, 1, ANIM_TRIANGLES);
+    CHECK(expect_mixed ? mixed_draws > before : mixed_draws == 0,
+          "the changed index list can become resident again (%d mixed draws)", mixed_draws);
+    const int after_triangles = mixed_draws;
+    for (int form = ANIM_RESTART; form <= ANIM_MIXED_BASE; ++form)
+        for (u32 frame = 0; frame < 5; ++frame)
+            animated_draw_frame(12u + (u32)form * 5u + frame, 0, form);
+    CHECK(mixed_draws == after_triangles, "restart, quads and mixed packet bases retain the normal draw path");
+    if (animated_draw_trace && fclose(animated_draw_trace)) exit(1);
+    animated_draw_trace = NULL;
+    engine_down();
+}
+
 int main(void)
 {
     vm_base = (u8*)calloc(1, GUEST_BYTES);
@@ -1278,6 +1418,12 @@ int main(void)
     for (u32 i = 0; i < 3 * 4; i++) {
         u8* p = vm_base + VTX_OFFSET + i * 4;
         p[0] = 0x3F; p[1] = 0x80; p[2] = 0; p[3] = 0;    /* 1.0f big-endian */
+    }
+
+    if (getenv("PS3_TEST_ANIM_INDEX_ONLY")) {
+        test_animated_index_reuse();
+        free(vm_base);
+        return g_failures ? 1 : 0;
     }
 
     test_surface_set();
@@ -1294,6 +1440,7 @@ int main(void)
     test_queued_flip_buffer();
     test_inline_array();
     test_instanced_base_index();
+    test_animated_index_reuse();
 
     free(vm_base);
     printf(g_failures ? "\n%d check(s) FAILED\n" : "\nall checks passed\n",

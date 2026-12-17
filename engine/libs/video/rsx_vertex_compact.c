@@ -1,4 +1,5 @@
 #include "rsx_vertex_compact.h"
+#include "rsx_vertex_implicit.h"
 #include "rsx_commands.h"
 #include "rsx_vertex_formats.h"
 
@@ -498,6 +499,14 @@ static inline const u8* rsx_fetch_source(
         memcpy(v, fetch->default_value, 16);                                 \
     }
 
+static inline void rsx_vertex_fill_default_slot(const rsx_vertex_fetch_plan* plan,
+    u32 slot, u32 count, u8* out)
+{
+    const float* value = plan->attr[plan->layout.attrs[slot]].default_value;
+    for (u32 i = 0; i < count; ++i)
+        memcpy(out + (u64)i * plan->layout.stride + slot * 16u, value, 16);
+}
+
 /* One slot of rsx_vertex_fetch_all: 0 exactly when some reference's
  * fetch_one would fail on this attribute (an invalid ATTR0). */
 static int rsx_vertex_fetch_slot(
@@ -509,9 +518,7 @@ static int rsx_vertex_fetch_slot(
     const rsx_vertex_fetch_attr* fetch = &plan->attr[attr];
     const u32 type = fetch->desc.type, size = fetch->desc.size;
     if (!type || !size) {
-        for (u32 i = 0; i < count; i++)
-            memcpy(out + (u64)i * ostride + slot * 16u,
-                   fetch->default_value, 16);
+        rsx_vertex_fill_default_slot(plan, slot, count, out);
         return 1;
     }
     if (type == RSX_VTX_TYPE_FLOAT && size == 3) {
@@ -977,6 +984,32 @@ int rsx_vertex_fetch_all_ex2(
         } else if (!rsx_vertex_fetch_slot(plan, slot, refs, count, out)) return 0;
     }
     return 1;
+}
+
+int rsx_vertex_fetch_implicit(const rsx_vertex_fetch_plan* plan,
+    rsx_vertex_ref* refs, u32 count, u8* out, u32 skip_slots, u32* lazy)
+{
+    if (!plan || !refs || !count || !lazy || !*lazy) return 0;
+    const u32 first = rsx_vertex_element_index(refs[0].vertex_id, refs[0].base_index, 0, 0);
+    if (out && plan->layout.stride && !plan->inline_data &&
+        (u64)first + count - 1u <= 0x000FFFFFu) {
+        for (u32 slot = 0; slot < plan->layout.count; ++slot) {
+            if ((skip_slots >> slot) & 1u) continue;
+            const rsx_dsp_vertex_attr* desc = &plan->attr[plan->layout.attrs[slot]].desc;
+            if (!desc->type || !desc->size)
+                rsx_vertex_fill_default_slot(plan, slot, count, out);
+            else if (!rsx_vertex_fetch_slot_fast(plan, slot, first, count, out))
+                goto fallback;
+            /* A later slow slot must not cause completed slots to be
+             * reread, even if a source changed during this draw. */
+            skip_slots |= 1u << slot;
+        }
+        return 1;
+    }
+fallback:
+    rsx_fill_implicit_refs(refs, count);
+    *lazy = 0;
+    return rsx_vertex_fetch_all_ex2(plan, refs, count, out, 1, skip_slots);
 }
 
 /* (edge-gpu) the cmp32 decode as a table, made with the decoder itself: [0, 2048) the 11-bit x / y component's float bits,

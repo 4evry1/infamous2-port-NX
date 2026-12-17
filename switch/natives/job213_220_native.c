@@ -503,6 +503,239 @@ static inline int k_fpcr_ok(void)
 #  endif
 #endif
 }
+/* Plane transform reuse for the c10 copy of 0x6140. Its arithmetic reads
+ * the plane, four basis rows and two shuffle controls. It overwrites every
+ * register r2..r50 on both float paths. r1 is restored and its stack
+ * write is still required, even if it aliases one of the inputs. */
+enum { PLANE_SET_BITS=6, PLANE_SETS=1u<<PLANE_SET_BITS, PLANE_WAYS=4,
+       PLANE_FAST_SET_BITS=7, PLANE_FAST_SETS=1u<<PLANE_FAST_SET_BITS,
+       PLANE_OUTPUT_FIRST=2, PLANE_OUTPUT_COUNT=50-PLANE_OUTPUT_FIRST+1,
+       PLANE_COMPACT_WORDS=28 };
+typedef struct {
+    u128 input[7];
+    unsigned valid, fold;
+    u128 *output;
+} J220PlaneEntry;
+typedef struct {
+    _Alignas(J220PlaneEntry) J220PlaneEntry (*slot)[PLANE_WAYS];
+    unsigned char *count, *next;
+    unsigned id, hits, misses;
+    unsigned compact, fast, live_only;
+} J220Planes;
+static pthread_key_t s_plane_key;
+static int s_planes_enabled;
+static int s_plane_compact;
+static int s_plane_fast;
+static int s_plane_live_only;
+static unsigned s_plane_threads;
+static _Thread_local J220Planes *t_planes;
+static _Thread_local int t_plane_attempted;
+
+/* One allocation and the same pthread-key destructor for both sizes. Place
+ * the two byte arrays last so the slot and output arrays stay aligned. */
+static size_t j220_plane_bytes(unsigned sets,unsigned words)
+{
+    return sizeof(J220Planes)+sets*PLANE_WAYS*(sizeof(J220PlaneEntry)+words*sizeof(u128))+2*sets;
+}
+
+static void j220_plane_configure(void)
+{
+    const char *flag=getenv("PS3_NATIVE_J220_PLANES");
+    if (!flag || strcmp(flag,"1") || pthread_key_create(&s_plane_key,free)!=0) return;
+    s_planes_enabled=1;
+    const char *compact=getenv("PS3_J220_COMPACT");
+    s_plane_compact=compact && !strcmp(compact,"1");
+    const char *fast=getenv("PS3_J220_FASTKEY");
+    s_plane_fast=s_plane_compact && fast && !strcmp(fast,"1");
+    const char *live=getenv("PS3_J220_238");
+    s_plane_live_only=s_plane_fast && live && !strcmp(live,"1");
+    if (s_plane_live_only)
+        fprintf(stderr,"[j220-238] enabled live registers=37\n");
+    const unsigned sets=s_plane_fast ? PLANE_FAST_SETS : PLANE_SETS;
+    if (s_plane_fast)
+        fprintf(stderr,"[j220-fastkey] enabled sets=%u ways=%u\n",sets,(unsigned)PLANE_WAYS);
+    if (s_plane_compact)
+        fprintf(stderr,"[j220-compact] enabled bytes/transform=%zu\n",PLANE_COMPACT_WORDS*sizeof(u128));
+    fprintf(stderr,"[j220-plane] enabled sets=%u ways=%u bytes/thread=%zu\n",
+            sets,(unsigned)PLANE_WAYS,
+            j220_plane_bytes(sets,s_plane_compact?PLANE_COMPACT_WORDS:PLANE_OUTPUT_COUNT));
+}
+
+static void j220_plane_start(void)
+{
+    if (!s_planes_enabled || t_plane_attempted) return;
+    t_plane_attempted=1;
+    const unsigned words=s_plane_compact?PLANE_COMPACT_WORDS:PLANE_OUTPUT_COUNT;
+    const unsigned sets=s_plane_fast ? PLANE_FAST_SETS : PLANE_SETS;
+    J220Planes *p=calloc(1,j220_plane_bytes(sets,words));
+    if (!p || pthread_setspecific(s_plane_key,p)!=0) {
+        free(p);
+        fprintf(stderr,"[j220-plane] thread cache unavailable, using original transform\n");
+        return;
+    }
+    p->id=__atomic_add_fetch(&s_plane_threads,1,__ATOMIC_RELAXED);
+    p->compact=s_plane_compact;
+    p->fast=s_plane_fast;
+    p->live_only=s_plane_live_only;
+    p->slot=(void *)(p+1);
+    u128 *storage=(void *)(p->slot+sets);
+    p->count=(void *)(storage+sets*PLANE_WAYS*words);
+    p->next=p->count+sets;
+    for (unsigned i=0;i<sets;++i)
+        for (unsigned j=0;j<PLANE_WAYS;++j)
+            p->slot[i][j].output=storage+(i*PLANE_WAYS+j)*words;
+    t_planes=p;
+}
+
+static inline void j220_plane_report(const J220Planes *p,int first_hit)
+{
+    if (first_hit || !((p->hits+p->misses)%8192u)) {
+        fprintf(stderr,"[j220-plane] thread hits=%u misses=%u id=%u\n",p->hits,p->misses,p->id);
+        if (p->live_only && (first_hit || !((p->hits+p->misses)%131072u)))
+            fprintf(stderr,"[j220-238] id=%u skipped_regs=%llu\n",p->id,12ULL*p->hits);
+    }
+}
+
+/* Both arms between c10_ret and spu_spec_done_17 replace r4..6, r9..10,
+ * r43 and r45..50 without reading them. Reuse the freed cache slots for
+ * r13, r26, r28, r29 and r37 to eliminate shuffles on every hit. No
+ * observable exit or branch around the replacements is permitted here. */
+static inline void j220_store_live(u128 *restrict dst,const u128 *restrict g)
+{
+    dst[0]=g[2]; dst[1]=g[3]; dst[2]=g[7]; dst[3]=g[8];
+    memcpy(dst+4,g+11,5*sizeof(u128));
+    memcpy(dst+9,g+19,4*sizeof(u128));
+    memcpy(dst+13,g+25,13*sizeof(u128));
+    dst[26]=g[39]; dst[27]=g[42];
+}
+
+static inline void j220_restore_live(u128 *restrict g,const J220PlaneEntry *restrict entry)
+{
+    const u128 *src=entry->output, *in=entry->input;
+    g[2]=src[0]; g[3]=src[1]; g[7]=src[2]; g[8]=src[3];
+    memcpy(g+11,src+4,5*sizeof(u128));
+    g[16]=spu_ilhu(0x3F80);
+    g[17]=spu_iohl(spu_ilhu(0xDA2),0x425F);
+    g[18]=spu_ila(0x10203);
+    memcpy(g+19,src+9,4*sizeof(u128));
+    g[23]=in[6]; g[24]=in[5];
+    memcpy(g+25,src+13,13*sizeof(u128));
+    g[38]=in[3]; g[39]=src[26];
+    g[40]=spu_splat_u32(in[0]._u32[2]);
+    g[41]=in[2]; g[42]=src[27]; g[44]=in[1];
+}
+
+/* c10 has the same output layout on the speculative and exact paths.
+ * The other 21 registers are constants, original input quads or integer
+ * permutations. Never recompute floating point or reread aliased LS here. */
+static inline void j220_plane_store(J220PlaneEntry *entry,const u128 *g)
+{
+    u128 *dst=entry->output;
+    if (t_planes->live_only) {
+        j220_store_live(dst,g);
+    } else if (!t_planes->compact) {
+        memcpy(dst,g+PLANE_OUTPUT_FIRST,PLANE_OUTPUT_COUNT*sizeof(u128));
+    } else {
+        memcpy(dst,g+2,6*sizeof(u128));
+        memcpy(dst+6,g+8,5*sizeof(u128));
+        dst[11]=g[14]; dst[12]=g[15];
+        memcpy(dst+13,g+19,4*sizeof(u128));
+        dst[17]=g[25]; dst[18]=g[27];
+        memcpy(dst+19,g+30,7*sizeof(u128));
+        dst[26]=g[39]; dst[27]=g[42];
+    }
+    entry->valid=1;
+}
+
+/* The live SPU registers and the thread's separately allocated cache cannot overlap. */
+static inline void j220_plane_restore(u128 *restrict g,const J220PlaneEntry *restrict entry)
+{
+    const u128 *src=entry->output, *in=entry->input;
+    memcpy(g+2,src,6*sizeof(u128));
+    memcpy(g+8,src+6,5*sizeof(u128));
+    g[13]=spu_ilhu(0x3F00);
+    g[14]=src[11]; g[15]=src[12];
+    g[16]=spu_ilhu(0x3F80);
+    g[17]=spu_iohl(spu_ilhu(0xDA2),0x425F);
+    g[18]=spu_ila(0x10203);
+    memcpy(g+19,src+13,4*sizeof(u128));
+    g[23]=in[6]; g[24]=in[5]; g[25]=src[17];
+    g[26]=spu_fsmbi(0xF);
+    g[27]=src[18];
+    memcpy(g+30,src+19,7*sizeof(u128));
+    g[37]=spu_fsmbi(0xFFF0);
+    g[38]=in[3]; g[39]=src[26]; g[41]=in[2]; g[42]=src[27];
+    g[44]=in[1]; g[49]=in[4];
+    g[48]=spu_and(in[0],g[37]);
+    g[47]=spu_rotqbyi(g[48],4);
+    g[46]=spu_rotqbyi(g[48],8);
+    g[50]=spu_rotqbyi(in[0],12);
+    g[28]=spu_splat_u32(g[50]._u32[0]);
+    g[29]=spu_splat_u32(g[30]._u32[0]);
+    g[40]=spu_splat_u32(g[46]._u32[0]);
+    g[43]=spu_splat_u32(g[47]._u32[0]);
+    g[45]=spu_splat_u32(g[48]._u32[0]);
+}
+
+/* The selector is only a filter. OR together differences across all seven
+ * quads, including the two arbitrary shuffle controls, before accepting. */
+static inline int j220_key_equal(const u128 *a,const u128 *b)
+{
+    typedef uint32_t Quad __attribute__((vector_size(16)));
+    Quad diff={0};
+    for (unsigned i=0;i<7;++i) {
+        Quad x,y;
+        memcpy(&x,a+i,sizeof(x));
+        memcpy(&y,b+i,sizeof(y));
+        diff |= x^y;
+    }
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    return vmaxvq_u32(diff)==0;
+#else
+    return !(diff[0]|diff[1]|diff[2]|diff[3]);
+#endif
+}
+
+static __attribute__((noinline)) int j220_plane_probe(spu_context *ctx,J220PlaneEntry **miss)
+{
+    J220Planes *p=t_planes;
+    const u128 plane=ctx->gpr[3];
+    const uint32_t base=ctx->gpr[4]._u32[0];
+    uint32_t fold=plane._u32[0]^plane._u32[1]^plane._u32[2]^plane._u32[3];
+    const u128 key[]={plane,spu_ls_read128(ctx,base),spu_ls_read128(ctx,base+16),
+        spu_ls_read128(ctx,base+32),spu_ls_read128(ctx,base+48),
+        spu_ls_read128(ctx,0x9E70),spu_ls_read128(ctx,0x9E80)};
+    /* A plane is shared by distinct transforms. Mix in the three diagonal
+     * elements and the translation so those entries do not all evict each other. */
+    if (p->fast) fold ^= key[1]._u32[0]^key[2]._u32[1]^key[3]._u32[2]^key[4]._u32[0];
+    const unsigned bits=p->fast ? PLANE_FAST_SET_BITS : PLANE_SET_BITS;
+    const unsigned set=(fold*UINT32_C(2654435761))>>(32-bits);
+    const unsigned count=p->count[set];
+    for (unsigned i=0;i<count;++i) {
+        const J220PlaneEntry *entry=&p->slot[set][i];
+        if (!entry->valid || entry->fold!=fold) continue;
+        if (p->fast ? !j220_key_equal(entry->input,key) : memcmp(entry->input,key,sizeof(key))!=0) continue;
+        /* Read all inputs before the stack write, as in the original. */
+        spu_ls_write128(ctx,ctx->gpr[1]._u32[0]-48u,ctx->gpr[1]);
+        if (p->live_only) j220_restore_live(ctx->gpr,entry);
+        else if (p->compact) j220_plane_restore(ctx->gpr,entry);
+        else memcpy(ctx->gpr+PLANE_OUTPUT_FIRST,entry->output,PLANE_OUTPUT_COUNT*sizeof(u128));
+        ++p->hits;
+        j220_plane_report(p,p->hits==1);
+        return 1;
+    }
+    ++p->misses;
+    j220_plane_report(p,0);
+    const unsigned victim=p->next[set];
+    p->next[set]=(victim+1u)%PLANE_WAYS;
+    if (count<PLANE_WAYS) ++p->count[set];
+    *miss=&p->slot[set][victim];
+    (*miss)->valid=0;
+    (*miss)->fold=fold;
+    memcpy((*miss)->input,key,sizeof(key));
+    return 0;
+}
+
 #include "job220_k_7470.inc"
 #include "job213_k_10C88.inc"
 
@@ -591,6 +824,7 @@ static void j220k_init_config(void)
     const char* mask = getenv("PS3_NATIVE_J220_K_FN");
     if (mask && mask[0]) s_kfn = (unsigned)strtoul(mask, NULL, 16) & ((1u << K_N) - 1u);
     s_kcollect = mode == 2 || getenv("PS3_NATIVE_J220_K_STATS");
+    if (mode && (s_kfn & (1u<<K_ID_220_7470))) j220_plane_configure();
     fprintf(stderr, "[j220k] native ray query (images %d 0x7470 and %d 0x10C88; mask %X): %s\n",
             J220_IMAGE, J213_IMAGE, s_kfn, mode == 2 ? "check run against the lifted code" : mode ? "on" : "off");
     __atomic_store_n(&s_kmode, mode, __ATOMIC_RELEASE);
@@ -605,6 +839,7 @@ static int j220k_entry(spu_context* ctx, int id)
     }
     if (!mode || !((s_kfn >> id) & 1u)) return 0;
     if (mode == 2 && t_kbypass) { s_kst[id].declined[KD_BYPASS]++; return 0; }
+    if (id==K_ID_220_7470) j220_plane_start();
 
     /* A timing run needs no per-call diagnostics or shared counters. */
     if (!s_kcollect) return k_fpcr_ok() && k_fn[id].native(ctx);

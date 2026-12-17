@@ -19,7 +19,9 @@ static inline void rsx_replay_tail_submit(const rsx_draw_backend* backend,
     rsx_topology topology, const void* vertices, u32 uploaded, u32 stride,
     const u32* indices, u32 count, int indexed, u32 vbuf, u32 ibuf)
 {
-    if (ibuf)
+    if (ibuf && !vbuf)
+        backend->draw_vertices_ib(backend->user, topology, vertices, uploaded, stride, ibuf, count);
+    else if (ibuf)
         backend->draw_vbuf_ib(backend->user, topology, vbuf, uploaded, stride,
             ibuf, count);
     else if (vbuf && indexed)

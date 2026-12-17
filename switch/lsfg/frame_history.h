@@ -45,7 +45,13 @@ class FrameHistory {
   // not a guest output frame. `interpolation_allowed` is false for UI-thread paints.
   // `source_index` of a capture decision alternates only on accepted new frames.
   PresentationPlan Observe(uint64_t guest_serial, bool interpolation_allowed,
-                           uint64_t monotonic_milliseconds) {
+                           uint64_t monotonic_milliseconds, bool direct_action = false) {
+    if (direct_action) {
+      // No source capture or backend dispatch. Retain the next source index
+      // and seed both history images before showing another interpolation.
+      warmup_remaining_ = kAcceptedFramesPerWarmup;
+      return PresentationPlan{PresentationDecision::kPassthrough, 0};
+    }
     const bool is_new_guest_frame =
         interpolation_allowed && guest_serial != 0 && (!has_accepted_serial_ || guest_serial > last_accepted_serial_);
     if (!is_new_guest_frame) {

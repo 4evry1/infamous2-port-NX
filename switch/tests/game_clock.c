@@ -22,6 +22,31 @@ static void expect(const char* what, int ok) { printf("%s %s\n", ok ? "PASS" : "
 
 #define COLE_PTR    0x00A6E9E4u
 #define COLE        0x01000000u
+#ifdef __SWITCH__
+#include <hz_input_probe.h>
+#include <hz_bertrand.h>
+#include <hz_mission.h>
+#include <hz_jump_trace.h>
+static unsigned clock_samples, input_samples, mission_samples;
+static int mission_valid;
+void hz_bertrand_frame(void) { ++clock_samples; }
+int hz_input_updates_enabled(void) { return 1; }
+int hz_input_paused(void) { return 0; }
+uint64_t hz_input_stamp(void) { return (uint64_t)input_samples << 32; }
+void hz_input_frame(double time, int paused) { ++input_samples; }
+int hz_mission_enabled(void) { return 1; }
+void hz_mission_world(unsigned frame, unsigned ms, unsigned world, unsigned ui, int paused,
+                      int valid, int x, int y, int z)
+{
+    ++mission_samples;
+    mission_valid = valid && frame == input_samples && x == -17 && y == 23 && z == 8;
+}
+int hz_flow_enabled;
+int hz_jump_active(void) { return 0; }
+int hz_jump_mark(enum hz_jump_stage stage, unsigned skill, unsigned pc, unsigned value) { return 0; }
+int hz_jump_return(unsigned event, unsigned skill, unsigned state) { return 0; }
+void hz_flow_update(unsigned skill, unsigned state, int returned) {}
+#endif
 #define MODE_OFFSET 0x1CACu
 #define MODE        (COLE + MODE_OFFSET)
 #define STEP0       0x009A0AD4u
@@ -63,8 +88,17 @@ int main(int argc, char** argv)
     wr32(STEP1, fbits(1.0f / 30));
     for (int l = 0; l < 4; l++) wr32(LANES + 4 * l, fbits(2.0f));
     vm_base[GUARD] = 1;                    /* the game built its 2.0 already */
+#ifdef __SWITCH__
+    wr32(COLE + 0x1560, fbits(-17.5f));
+    wr32(COLE + 0x1564, fbits(23.5f));
+    wr32(COLE + 0x1568, fbits(8.0f));
+#endif
 
     infamous2_gclock_frame();
+#ifdef __SWITCH__
+    expect("clock publishes controller and world samples together",
+           clock_samples == 1 && input_samples == 1 && mission_samples == 1 && mission_valid);
+#endif
     expect("idle: step floats untouched", rd32(STEP0) == fbits(1.0f / 15) && rd32(STEP1) == fbits(1.0f / 30));
     int lanes_ok = 1; for (int l = 0; l < 4; l++) lanes_ok &= rd32(LANES + 4 * l) == fbits(5.0f);
     expect("arrival radius 2.0 -> 5.0 in all lanes", lanes_ok);

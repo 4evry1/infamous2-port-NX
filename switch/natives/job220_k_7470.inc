@@ -3364,6 +3364,9 @@ loc_000084CC:;
     ctx->gpr[104] = K_ROTW(ctx->gpr[105], 1);
     ctx->gpr[3] = spu_ls_read128(ctx, ctx->gpr[104]._u32[0] + ctx->gpr[87]._u32[0]);
     ctx->gpr[0] = spu_link(0x84F8);
+    /* Local hook around the generated c10 arithmetic, tested against 230g. */
+    J220PlaneEntry *plane_miss=NULL;
+    if (t_planes && j220_plane_probe(ctx,&plane_miss)) goto c10_ret;
     ctx->gpr[18] = spu_ila(0x10203);
 #ifdef K_VERIFY
     K_VER_C(ctx->gpr[18], 0x00010203U, 0x00010203U, 0x00010203U, 0x00010203U, "n2202");
@@ -3486,6 +3489,7 @@ loc_000084CC:;
     ctx->gpr[2] = spu_and(ctx->gpr[8], ctx->gpr[4]);
     ctx->gpr[3] = spu_selb(ctx->gpr[6], ctx->gpr[2], ctx->gpr[8]);
     c10_spu_spec_done_2:; }
+    if (plane_miss) j220_plane_store(plane_miss,ctx->gpr);
     goto c10_ret;
 c10_ret:;
     { spu_spec_acc sa = SPU_SPEC_INIT();

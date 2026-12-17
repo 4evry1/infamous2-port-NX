@@ -1510,12 +1510,7 @@ static _Thread_local J* t_direct;
 job204_render_product* job204_prepare_direct(const uint8_t* input, const uint8_t* material,
                                              const uint8_t* partition)
 {
-    const uint32_t type = R32(material + 4);
-    const uint32_t bucket = R32(material) & 0xFFu;
-    const uint32_t parts = R32(partition);
-    const uint32_t part = R32(partition + 4);
-    if ((type != 0 && type != 2) || bucket > (512 - 0x12) / 2 || R32(partition + 12) ||
-        (!material[0x0A] && (!parts || parts > 64 || part >= parts))) return NULL;
+    if (!job204_direct_shape(material, partition)) return NULL;
     if (!t_direct) {
         t_direct = (J*)calloc(1, sizeof(J));
         if (!t_direct) return NULL;

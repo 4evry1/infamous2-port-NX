@@ -2282,6 +2282,9 @@ void cellPad_poll(void)
  *   all   as 1, for every port
  * "t" is seconds since the first read, "dt" ms since that port's last packet
  * -- the game's own read cadence. */
+#ifdef __SWITCH__
+#include <hz_input_probe.h>
+#endif
 static void pad_trace_packet(u32 port, const CellPadData* d)
 {
     static int mode = -1;
@@ -2928,6 +2931,13 @@ emit:
         pad_stats_tick();
     }
     pad_route_apply(port_no, data);   /* PS3_PAD_RECORD / PS3_PAD_REPLAY */
+#ifdef __SWITCH__
+    if (!port_no && data->len && hz_input_updates_enabled()) {
+        const unsigned buttons = data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |
+                                 (data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] << 8);
+        hz_input_packet(buttons, data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y]);
+    }
+#endif
     pad_trace_packet(port_no, data);
     {
         unsigned int ea = (unsigned int)(uintptr_t)data_guest;

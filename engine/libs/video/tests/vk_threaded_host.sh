@@ -22,7 +22,7 @@ seeds=${1:-8}
 variants=${*:-plain sw tsan}
 INC="-I$E/include -I$E/libs/system -I$E/libs/filesystem -I$E/libs/input -I$E/libs/audio -I$E/libs/video -I$E/libs/network -I$E/libs/spurs -I$E/libs/sync -I$E/libs/codec -I$E/libs/font -I$E/libs/misc -I$E/runtime/spu -I$E/libs/video/tests"
 SRCS="$V/tests/test_vk_threaded.c $V/tests/delta_test_stubs.c $V/rsx_draw_engine.c $V/rsx_dispatch.c $V/rsx_vertex_compact.c $V/rsx_vertex_fetch.c $V/rsx_texture_layout.c $V/rsx_fp_decompiler.c $V/rsx_vp_decompiler.c $V/rsx_button_icons.c $V/rsx_wtrack.c $V/rsx_split.c"
-for f in $V/rsx_replay.c $V/rsx_hash_epoch.c $E/runtime/spu/spu_edge_gpu.c; do [ -f "$f" ] && SRCS="$SRCS $f"; done
+for f in $V/rsx_replay.c $V/rsx_hash_epoch.c $V/hz_occl.c $E/runtime/spu/spu_edge_gpu.c; do [ -f "$f" ] && SRCS="$SRCS $f"; done
 export BTH_ALARM_S=${BTH_ALARM_S:-100}
 
 build() {   # build <dir> <extra cflags...>

@@ -97,6 +97,34 @@ static inline __attribute__((always_inline)) int spu_dma_get_cfg(void)
     return v;
 }
 
+/* Only the opt-in flag is private to the channel owner. Keep sampling the
+ * shared copy mode for GET, including when a diagnostic changes it. */
+#if defined(SPU_DMA_STREAM_OWNER)
+#define SPU_DMA_GET_STREAM 16
+static int s_dma_stream = -1;
+static __attribute__((cold, noinline)) int spu_dma_stream_init(void)
+{
+    const char* e = getenv("PS3_SPU_GET_STREAM");
+    const int enabled = e && !strcmp(e, "1");
+    int expected = -1;
+    if (!__atomic_compare_exchange_n(&s_dma_stream, &expected, enabled, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        return expected;
+    if (enabled)
+        fprintf(stderr, "[spu-dma] PS3_SPU_GET_STREAM=1: early GET hints, 128-byte loop\n");
+    return enabled;
+}
+static inline __attribute__((always_inline)) int spu_dma_read_cfg(void)
+{
+    const int cfg = spu_dma_get_cfg();
+    if (!cfg || (cfg & SPU_DMA_GET_DEEP)) return cfg;
+    int enabled = __atomic_load_n(&s_dma_stream, __ATOMIC_RELAXED);
+    if (__builtin_expect(enabled < 0, 0)) enabled = spu_dma_stream_init();
+    return enabled ? cfg | SPU_DMA_GET_STREAM | SPU_DMA_GET_PF : cfg;
+}
+#else
+#define spu_dma_read_cfg spu_dma_get_cfg
+#endif
+
 /* the hints */
 #if defined(__aarch64__)
 #  define SPU_DMA_PF_L2(p) __asm__ __volatile__("prfm pldl2strm, [%0]" : : "r"(p))
@@ -106,9 +134,11 @@ static inline __attribute__((always_inline)) int spu_dma_get_cfg(void)
 /* a transfer's main-memory side: the first line, and the second for a transfer of more than 64 bytes. A prefetch does not fault. */
 static inline __attribute__((always_inline)) void spu_dma_pf_get(uint64_t ea, uint32_t size)
 {
-    const uint8_t* p = vm_base + (uint32_t)ea;
-    __builtin_prefetch(p, 0, 0);
-    if (size > 64) __builtin_prefetch(p + 64, 0, 0);
+    /* A hint may precede address validation. Do not form an out-of-bounds
+     * C pointer by adding an untrusted offset to the guest mapping. */
+    const uintptr_t p = (uintptr_t)vm_base + (uint32_t)ea;
+    __builtin_prefetch((const void*)p, 0, 0);
+    if (size > 64) __builtin_prefetch((const void*)(p + 64), 0, 0);
 }
 static inline __attribute__((always_inline)) void spu_dma_pf_put(uint64_t ea, uint32_t size)
 {
@@ -116,6 +146,36 @@ static inline __attribute__((always_inline)) void spu_dma_pf_put(uint64_t ea, ui
     __builtin_prefetch(p, 1, 3);
     if (size > 64) __builtin_prefetch(p + 64, 1, 3);
 }
+
+#if defined(SPU_DMA_STREAM_OWNER)
+/* Only the destination is private. Keep each guest read volatile, in order
+ * and exactly once even at the tail. LS destinations can be unaligned. */
+static inline __attribute__((always_inline)) void spu_dma_get_pair(uint8_t* d, const uint8_t* g)
+{
+    const gm_v128 a = gm_ld128(g), b = gm_ld128(g + 16), c = gm_ld128(g + 32), e = gm_ld128(g + 48);
+    const gm_v128 f = gm_ld128(g + 64), h = gm_ld128(g + 80), j = gm_ld128(g + 96), k = gm_ld128(g + 112);
+    memcpy(d, &a, 16); memcpy(d + 16, &b, 16); memcpy(d + 32, &c, 16); memcpy(d + 48, &e, 16);
+    memcpy(d + 64, &f, 16); memcpy(d + 80, &h, 16); memcpy(d + 96, &j, 16); memcpy(d + 112, &k, 16);
+}
+static __attribute__((noinline)) void spu_dma_get_stream(uint8_t* d, const uint8_t* g, size_t n)
+{
+    enum { STEP = 128, AHEAD = 4 * STEP };
+    while (n >= AHEAD + STEP) {
+        __builtin_prefetch(g + AHEAD, 0, 0);
+        __builtin_prefetch(g + AHEAD + STEP / 2, 0, 0);
+        spu_dma_get_pair(d, g);
+        n -= STEP; d += STEP; g += STEP;
+    }
+    while (n >= STEP) {
+        spu_dma_get_pair(d, g);
+        n -= STEP; d += STEP; g += STEP;
+    }
+    for (size_t i = 0; i < n; i += 16) {
+        const gm_v128 a = gm_ld128(g + i);
+        memcpy(d + i, &a, 16);
+    }
+}
+#endif
 
 /* ---- GET: main memory -> local store; g and d 16-byte aligned, n a multiple of 16, n > 64 ---- */
 static __attribute__((noinline)) void spu_dma_get_big(uint8_t* d, const uint8_t* g, size_t n, int cfg)
@@ -198,7 +258,12 @@ static inline __attribute__((always_inline)) void spu_dma_get_copy(void* dst, co
                 if (n == 64) { const gm_v128 e = gm_ld128(g + 48); memcpy(d, &a, 16); memcpy(d + 16, &b, 16); memcpy(d + 32, &c, 16); memcpy(d + 48, &e, 16); }
                 else { memcpy(d, &a, 16); memcpy(d + 16, &b, 16); memcpy(d + 32, &c, 16); }
             }
-        } else spu_dma_get_big(d, g, n, cfg);
+        }
+#if defined(SPU_DMA_STREAM_OWNER)
+        else if ((cfg & SPU_DMA_GET_STREAM) && n >= 128 && !(cfg & SPU_DMA_GET_DEEP))
+            spu_dma_get_stream(d, g, n);
+#endif
+        else spu_dma_get_big(d, g, n, cfg);
     }
     if (__builtin_expect(cfg & SPU_DMA_GET_CHECK, 0)) spu_dma_chk_cmp("GET", d, g, n, 0);
 }

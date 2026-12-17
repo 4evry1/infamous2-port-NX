@@ -7,10 +7,14 @@ import tempfile
 source = (Path(__file__).resolve().parents[1] / "horizon/src/hz_entry.c").read_text()
 number = source.split("static unsigned long long env_number(", 1)[1].split("\n}", 1)[0]
 mode = source.split("    from_file = s_env_from_file;\n", 1)[1].split("    /* The console keeps", 1)[0]
+quiet_start = source.index("static int s_quiet_env_n;")
+quiet_reader = source[quiet_start:source.index("\n}", quiet_start)+2]
 host = """
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#define HZ_APP "."
+""" + quiet_reader + """
 static unsigned long long env_number(""" + number + "\n}\n" + """
 int main(int argc, char **argv) {
     int s_quiet = 0;
@@ -39,6 +43,6 @@ with tempfile.TemporaryDirectory() as temp:
                 if value is not None:
                     env[key] = value
             result = subprocess.check_output(["sdmc:/switch/infamous2-port/" + filename],
-                                             executable=binary, env=env, text=True).split()
+                                             executable=binary, cwd=temp, env=env, text=True).split()
             assert result == [str(int(quiet)), *("unset" if quiet or v is None else v for v in flags)], result
 print("Passed 16 logged/quiet filename, override and shared-settings cases")

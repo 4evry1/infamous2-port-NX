@@ -11,6 +11,18 @@ CC=$DKP/devkitA64/bin/aarch64-none-elf-gcc
 O="$B/horizon"
 E="$R/engine"
 [ -f "$B/build.ninja" ] || { echo "== FAILED: no work/build-switch: run switch/build.sh compile first"; exit 1; }
+# The runtime archive contains bink_native.o. The ordinary launcher has no
+# extra link arguments, while profile builders supply their own archives.
+if [ "$#" -eq 0 ]; then
+    ff="$R/work/bink-sdk-switch/ffmpeg-7.1"
+    set -- "$ff/libavcodec/libavcodec.a" "$ff/libavutil/libavutil.a"
+    for lib in "$@"; do
+        if [ ! -s "$lib" ]; then
+            echo "== FAILED: missing $lib. Build the Switch FFmpeg libraries in work/bink-sdk-switch (switch/CHECKPOINT-238g.md)." >&2
+            exit 1
+        fi
+    done
+fi
 mkdir -p "$O"
 objs=""
 pgo_flags=""

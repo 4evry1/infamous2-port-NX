@@ -103,7 +103,7 @@ static inline __attribute__((always_inline)) uint32x4_t dec2_pack4(uint32_t a, u
 {
     return vreinterpretq_u32_u64(vcombine_u64(vcreate_u64((uint64_t)a | (uint64_t)b << 32), vcreate_u64((uint64_t)c | (uint64_t)d << 32)));
 }
-/* edge_rsq4n (edge223_neon.h) with the table lookups as four independent loads and a pack, for the same words */
+/* Reciprocal square-root interpolation for positive normal unit-vector inputs. */
 static inline __attribute__((always_inline)) uint32x4_t dec2_rsq4n(uint32x4_t s)
 {
     const uint32x4_t idx = vandq_u32(vshrq_n_u32(s, 18), EN_U(63));
@@ -115,9 +115,7 @@ static inline __attribute__((always_inline)) uint32x4_t dec2_rsq4n(uint32x4_t s)
     const uint32x4_t mh = vsubq_u32(vsubq_u32(t, st), vshrq_n_u32(vaddq_u32(vmulq_u32(st, y), EN_U(255)), 8));
     const uint32x4_t below1 = vcgtq_s32(vdupq_n_s32(0x1000000), vreinterpretq_s32_u32(mh));   /* all ones where mh < 2^24 */
     const uint32x4_t frac = vandq_u32(vbslq_u32(below1, mh, vshrq_n_u32(mh, 1)), EN_U(0x7FFFFF));
-    uint32x4_t rexp = vsubq_u32(EN_U(190), vshrq_n_u32(vaddq_u32(e, EN_U(1)), 1));
-    rexp = vbslq_u32(vceqq_u32(e, EN_U(0)), EN_U(0xFF), rexp);
-    rexp = vaddq_u32(rexp, below1);                                                          /* -1 where below1 */
+    const uint32x4_t rexp = vaddq_u32(vsubq_u32(EN_U(190), vshrq_n_u32(vaddq_u32(e, EN_U(1)), 1)), below1);
     return vsliq_n_u32(frac, rexp, 23);
 }
 /* dec_uv8_n for four vertices, from the records at p0..p3 (their first four bytes), the quads to out (64 bytes); acc collects the vertices whose selector is past the table */
@@ -134,18 +132,20 @@ static inline __attribute__((always_inline)) void dec_uv4_m(uint8_t* out, const 
     const float32x4_t k1 = vreinterpretq_f32_u32(EN_U(DEC_K1)), k2 = vreinterpretq_f32_u32(EN_U(DEC_K2));
     const float32x4_t ma = vfmaq_f32(k2, k1, vreinterpretq_f32_u32(qa)), mb = vfmaq_f32(k2, k1, vreinterpretq_f32_u32(qb));
     const float32x4_t s = vsubq_f32(vreinterpretq_f32_u32(EN_U(F1)), vaddq_f32(vmulq_f32(ma, ma), vmulq_f32(mb, mb)));
+    /* The 10-bit inputs and DEC_K1/K2 bound abs(ma) and abs(mb) below
+     * 0.70707. The radicand exceeds 0.0001, so it and h are positive normals. */
     const uint32x4_t sb = vreinterpretq_u32_f32(s);
-    const uint32x4_t hm = vreinterpretq_u32_f32(vmulq_f32(s, vreinterpretq_f32_u32(dec2_rsq4n(sb))));
-    const uint32x4_t hh = vbicq_u32(hm, vceqq_u32(vandq_u32(sb, EN_U(0x7F800000)), EN_U(0)));        /* an exponent-0 s gives +0 */
+    const uint32x4_t h = vreinterpretq_u32_f32(vmulq_f32(s, vreinterpretq_f32_u32(dec2_rsq4n(sb))));
     /* the descriptor byte of the selector in byte 0 of each lane (the other bytes are table entries too and are never read: every use below tests or shifts out a bit of byte 0) */
     const uint32x4_t d = vreinterpretq_u32_u8(vqtbl1q_u8(dm, vreinterpretq_u8_u32(sel)));
-    const uint32x4_t hs = vorrq_u32(vandq_u32(hh, EN_U(0x7FFFFFFF)), vandq_u32(vshlq_n_u32(d, 25), EN_U(0x80000000u)));
+    const uint32x4_t hs = vorrq_u32(h, vandq_u32(vshlq_n_u32(d, 25), EN_U(0x80000000u)));
     const uint32x4_t ma_u = vreinterpretq_u32_f32(ma), mb_u = vreinterpretq_u32_f32(mb);
     /* the lane masks by one compare-with-bit each (opaque: the compiler would turn "bit set" into an and and a compare with zero, two instructions, and swap the bit-select's operands) */
 #define DEC2_TST(bit) ({ uint32x4_t m_ = vtstq_u32(d, EN_U(bit)); ESN_OPAQUE(m_); m_; })
-    const uint32x4_t c0 = vbslq_u32(DEC2_TST(1), ma_u, vbslq_u32(DEC2_TST(8), mb_u, hs));
+    /* k_dec_tab orders ma before mb in each of its three permutations. */
+    const uint32x4_t c0 = vbslq_u32(DEC2_TST(1), ma_u, hs);
     const uint32x4_t c1 = vbslq_u32(DEC2_TST(2), ma_u, vbslq_u32(DEC2_TST(16), mb_u, hs));
-    const uint32x4_t c2 = vbslq_u32(DEC2_TST(4), ma_u, vbslq_u32(DEC2_TST(32), mb_u, hs));
+    const uint32x4_t c2 = vbslq_u32(DEC2_TST(32), mb_u, hs);
 #undef DEC2_TST
     const uint32x4_t c3 = vorrq_u32(EN_U(F1), vandq_u32(vshlq_n_u32(d, 24), EN_U(0x80000000u)));
 #define DEC2_BS(c) vreinterpretq_u8_u32(c)

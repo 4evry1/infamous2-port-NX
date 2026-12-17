@@ -22,7 +22,6 @@ typedef struct { unsigned error_desc; reg pc,lr,far,sp,fp,cpu_gprs[29]; } Thread
 static uint64_t hz_mman_stats[3];
 static int sync_fd = -1;
 static int hz_mman_query(const void *p, int *committed) { (void)p; *committed = 1; return 1; }
-static void text_console_refresh(void) {}
 static void svcSleepThread(uint64_t ns) { (void)ns; _exit(sync_fd >= 0 ? 42 : 1); }
 int __real_fsync(int fd);
 int __wrap_fsync(int fd) { int rc = __real_fsync(fd); if (!rc) sync_fd = fd; return rc; }
@@ -52,7 +51,7 @@ with tempfile.TemporaryDirectory() as tmp:
         run = subprocess.run([exe, str(logged)], cwd=folder, stdout=subprocess.DEVNULL)
         assert run.returncode == 42
         fault = (folder / "fault.log").read_text()
-        assert "FAULT type 0x7" in fault and "0000000000001234" in fault and "x28" in fault
+        assert "FAULT type 0x00000007" in fault and "0000000000001234" in fault and "x28" in fault
         assert "Press HOME" in fault
         routine = folder / "routine.log"
         if logged:

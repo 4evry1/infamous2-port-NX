@@ -509,7 +509,7 @@ static int dl_consts_ok(u32 prim)
         u64 c = RSX_INDEX_HASH_SEED;
         for (u32 b = 0; b < d->n_idx; b++) {
             const u64 bytes = (u64)dc.idx[b].count * d->esz;
-            c = eng_hash_span(d->runs[b], bytes, c);
+            c = eng_hash_span(d->runs[b], bytes, c, ENG_STAMP_DELTA);
             ds_ic_hashed += bytes;
         }
         return c == e->content;

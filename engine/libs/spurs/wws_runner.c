@@ -141,8 +141,14 @@
  * manager's state), a cell of no known manager, an array reset with work left.
  */
 #include "wws_native.h"
+#ifdef __SWITCH__
+#include <hz_bertrand.h>
+#include <hz_jump_flow.h>
+#include <hz_input_probe.h>
+#endif
 #include "../../runtime/spu/job204_capture.h"
 #include "wws_poll.h"
+#include "wws_collision.h"
 #include "wws_sync.h"
 #include "spurs_instance.h"                  /* the CellSpurs layout: SPURS_WKL_SIGNAL1 etc. (late takeover looks at the signal bit) */
 #include "../../runtime/ppu/ppu_context.h"
@@ -193,6 +199,7 @@ enum {
 
 /* ---- configuration ----------------------------------------------------------------------------- */
 static int s_on, s_all, s_check, s_check_every, s_threads, s_wait, s_stats, s_log, s_help, s_sticky, s_heal, s_nodetect, s_stack_mb;
+static int s_collision_assist, s_service_trace;
 static int s_polls, s_sweep_ms, s_late, s_watch, s_ready_reuse;
 static int s_stats_sec = 10;
 static uint64_t s_spin_ns = 10000;
@@ -266,6 +273,9 @@ static __attribute__((noinline, cold)) void cfg_init_round6(void)
     if (s_resident > RESIDENT_MAX) s_resident = RESIDENT_MAX;
     while (s_resident > 1 && (s_threads + 1) * s_resident * (s_check ? 2 : 1) > RESIDENT_CONTEXT_BUDGET) s_resident--;
     s_fast = env_int("PS3_WWS_NATIVE_FAST", 0) > 0;
+    s_collision_assist = s_threads>=2 && s_fast && s_sticky && s_ready_reuse &&
+                         env_int("PS3_WWS_220_ASSIST",0)==1;
+    s_service_trace = s_stats && env_int("PS3_WWS_220_TRACE",0)==1;
 }
 
 /* ---- managers ------------------------------------------------------------------------------------- */
@@ -273,7 +283,7 @@ static __attribute__((noinline, cold)) void cfg_init_round6(void)
 #define SLOT_MAX 2048                  /* entries per array (the game's arrays hold a few hundred) */
 #define MQ_CAP   2048                  /* queued jobs per manager (a power of two) */
 
-typedef struct qjob { uint32_t slot, index, hi, lo; int module; uint64_t t_push; } qjob;
+typedef struct qjob { uint32_t slot, index, hi, lo; int module; unsigned pose_event; uint64_t t_push; } qjob;
 
 typedef struct slot_state {
     uint32_t seq;                      /* the array's sequence byte this state belongs to (0x100 = none) */
@@ -315,8 +325,25 @@ typedef struct mgr_state {
     /* PS3_WWS_NATIVE_FAST, under `lock`: the waiters registered on `pub` (want_register); the array and token index (WANT_DRAINED = the
      * array's end) of the one registered while want_multi is 0; want_multi stays set until the last one has left */
     uint32_t want_n, want_multi, want_slot, want_below;
+    uint32_t animation_slot, animation_below; /* helper's requested prefix, under lock */
 } mgr_state;
 
+/* Manager allocations live for the runner's lifetime. This advisory pointer
+ * never grants ownership. Only a locked FIFO pop may take a job. */
+static mgr_state *s_collision_hint;
+static int s_animation_assist, s_animation_queue;
+static mgr_state *s_animation_hint;
+enum { ANIMATION_MODULE=218, ANIMATION_MIN_QUEUE=2, ANIMATION_BURST=4, ANIMATION_WORKER=1 };
+enum { EDGE_TURN_MODULE=223, EDGE_TURN_MIN_THREADS=3, EDGE_TURN_REPORT_INTERVAL=1024 };
+static struct {
+    uint64_t published, mixed, short_queue, different_module, token_boundary, old_eligible;
+    uint64_t edges, preclaimed, empty, same, peer, solo, edge_busy, demand, changed, target_busy, stale, taken, idle_origin;
+} s_anim_stats;
+
+static inline void animation_count(uint64_t *field)
+{
+    if (s_animation_queue) __atomic_add_fetch(field,1,__ATOMIC_RELAXED);
+}
 static mgr_state* s_mgr[MAX_MGRS];
 static long s_nmgr;
 static wws_mutex s_mgr_lock = WWS_MUTEX_INIT;
@@ -534,6 +561,70 @@ static mgr_state* ready_pop(int sweeper)
     }
 }
 
+/* A manager can carry several modules. Detect both the threshold crossing
+ * on push and a new collision head exposed by popping another module. */
+static void collision_refresh_locked(mgr_state *m)
+{
+    mgr_state *hint=__atomic_load_n(&s_collision_hint,__ATOMIC_RELAXED);
+    if (m->qt!=m->qh && collision_ready(m->q[m->qh & (MQ_CAP-1)].module,m->qt-m->qh)) {
+        if (hint!=m) __atomic_store_n(&s_collision_hint,m,__ATOMIC_RELEASE);
+    } else if (hint==m) {
+        __atomic_compare_exchange_n(&s_collision_hint,&hint,NULL,0,__ATOMIC_RELAXED,__ATOMIC_RELAXED);
+    }
+}
+
+/* The helper has already taken the oldest job it needs. Keep only the
+ * remaining animation prefix in this slot eligible for an early turn. */
+static int animation_pending_locked(const mgr_state *m)
+{
+    if (m->qt-m->qh < ANIMATION_MIN_QUEUE) return 0;
+    const qjob *head=&m->q[m->qh & (MQ_CAP-1)];
+    return head->module==ANIMATION_MODULE && head->slot==m->animation_slot &&
+           head->index<m->animation_below;
+}
+
+static void animation_clear_locked(mgr_state *m)
+{
+    mgr_state *hint=__atomic_load_n(&s_animation_hint,__ATOMIC_RELAXED);
+    if (hint==m)
+        __atomic_compare_exchange_n(&s_animation_hint,&hint,NULL,0,__ATOMIC_RELAXED,__ATOMIC_RELAXED);
+}
+
+/* A token limits what the waiting thread may help with. A pool worker may
+ * take any claimed FIFO head. Track how often the old request was possible
+ * without letting a narrow token erase the worker's queue hint. */
+static inline void animation_request_locked(mgr_state *m,uint32_t slot,uint32_t below)
+{
+    if (s_animation_queue) {
+        const qjob *head=&m->q[m->qh & (MQ_CAP-1)];
+        if (m->qt-m->qh<ANIMATION_MIN_QUEUE) animation_count(&s_anim_stats.short_queue);
+        else if (head->module!=ANIMATION_MODULE) animation_count(&s_anim_stats.different_module);
+        else if (head->slot!=slot || head->index>=below) animation_count(&s_anim_stats.token_boundary);
+        else animation_count(&s_anim_stats.old_eligible);
+        return;
+    }
+    m->animation_slot=slot;
+    m->animation_below=below;
+    if (!animation_pending_locked(m)) animation_clear_locked(m);
+    else if (__atomic_load_n(&s_animation_hint,__ATOMIC_RELAXED)!=m)
+        __atomic_store_n(&s_animation_hint,m,__ATOMIC_RELEASE);
+}
+
+/* Called only on an empty-to-ready transition or when a pop exposes a
+ * new animation head. Jobs past a barrier have not entered this FIFO. */
+static void animation_publish_locked(mgr_state *m,int mixed)
+{
+    m->animation_slot=m->q[m->qh & (MQ_CAP-1)].slot;
+    if (__atomic_load_n(&s_animation_hint,__ATOMIC_RELAXED)!=m) {
+        __atomic_store_n(&s_animation_hint,m,__ATOMIC_RELEASE);
+        animation_count(&s_anim_stats.published);
+        if (mixed) animation_count(&s_anim_stats.mixed);
+    }
+}
+
+#ifdef __SWITCH__
+#include <hz_pose_link.h>
+#endif
 static void mq_push_locked(mgr_state* m, const qjob* j)   /* the claim adds the tickets (ready_add_n) */
 {
     if (m->qt - m->qh >= MQ_CAP) { fprintf(stderr, "[wws] FATAL: queue of %08X full\n", m->ea); fflush(stderr); abort(); }
@@ -541,7 +632,17 @@ static void mq_push_locked(mgr_state* m, const qjob* j)   /* the claim adds the 
     __atomic_store_n(&m->q[m->qt & (MQ_CAP - 1)].index, j->index, __ATOMIC_RELAXED);
     m->q[m->qt & (MQ_CAP - 1)].hi = j->hi; m->q[m->qt & (MQ_CAP - 1)].lo = j->lo;
     m->q[m->qt & (MQ_CAP - 1)].module = j->module; m->q[m->qt & (MQ_CAP - 1)].t_push = j->t_push;
+#ifdef __SWITCH__
+    if (hz_bertrand_enabled && j->module == 220) hz_bertrand_claim(j->module);
+    if (hz_flow_enabled && j->module == 218) hz_flow_job(0);
+    m->q[m->qt & (MQ_CAP - 1)].pose_event =
+        j->module==218 && hz_link_enabled ? hz_link_owner() : 0;
+#endif
     __atomic_store_n(&m->qt, m->qt + 1, __ATOMIC_RELEASE);
+    if (s_collision_assist && m->qt-m->qh>=COLLISION_BACKLOG &&
+        m->q[m->qh & (MQ_CAP-1)].module==COLLISION_MODULE) collision_refresh_locked(m);
+    if (s_animation_queue && j->module==ANIMATION_MODULE && m->qt-m->qh==1)
+        animation_publish_locked(m,0);
 }
 /* take the oldest job of m (caller holds m->lock) */
 static int mq_pop_locked(mgr_state* m, qjob* out)
@@ -549,6 +650,14 @@ static int mq_pop_locked(mgr_state* m, qjob* out)
     if (m->qh == m->qt) return 0;
     *out = m->q[m->qh & (MQ_CAP - 1)];
     __atomic_store_n(&m->qh, m->qh + 1, __ATOMIC_RELEASE);
+    if (s_collision_assist && (out->module==COLLISION_MODULE ||
+        (m->qt!=m->qh && m->q[m->qh & (MQ_CAP-1)].module==COLLISION_MODULE))) collision_refresh_locked(m);
+    if (s_animation_queue) {
+        if (m->qt!=m->qh && m->q[m->qh & (MQ_CAP-1)].module==ANIMATION_MODULE)
+            animation_publish_locked(m,out->module!=ANIMATION_MODULE);
+        else if (out->module==ANIMATION_MODULE) animation_clear_locked(m);
+    } else if (s_animation_assist && out->module==ANIMATION_MODULE && !animation_pending_locked(m))
+        animation_clear_locked(m);
     return 1;
 }
 
@@ -641,6 +750,7 @@ static int slot_check_locked(mgr_state* m, uint32_t s, int force)
         fprintf(stderr, "[wws] WARN #%ld %s: manager %08X array %u reset (seq %02X -> %02X) with %u of %u claimed "
                 "entries unfinished\n", LD(s_warn_n[W_RESET]), s_warn_name[W_RESET], m->ea, s, ss->seq & 0xFF, seq,
                 ss->claimed - ss->k, ss->claimed);
+    if (s_animation_assist && m->animation_slot==s) animation_clear_locked(m);
     ss->seq = seq;
     ss->claimed = 0;
     ss->k = 0;
@@ -684,6 +794,7 @@ static int reinit_check_locked(mgr_state* m, int force)
                 LD(s_warn_n[W_REINIT]), s_warn_name[W_REINIT],
                 m->ea, m->wid, wid, m->base[0], m->base[1], b0, b1, m->active, act, m->ver, ver, m->qt - m->qh,
                 m->running, m->s[0].claimed, m->s[1].claimed, m->s[0].k, m->s[1].k);
+    if (s_animation_assist) animation_clear_locked(m);
     m->wid = wid;
     m->spurs = G32(m->ea + MGR_SPURS);
     m->base[0] = b0; m->base[1] = b1;
@@ -792,7 +903,7 @@ static void claim_locked(mgr_state* m)
                 fprintf(stderr, "[wws] WARN #%ld %s: manager %08X array %u entry %u = %08X:%08X (claimed as type 3)\n",
                         LD(s_warn_n[W_TYPE]), s_warn_name[W_TYPE], m->ea, s, i, hi, lo);
             if (type == 1) {
-                qjob j = { s, i, hi, lo, module_of_desc(lo, (hi >> 16) & 511), s_stats ? wws_ns() : 0 };
+                qjob j = { s, i, hi, lo, module_of_desc(lo, (hi >> 16) & 511), 0, s_stats ? wws_ns() : 0 };
                 __atomic_add_fetch(&m->running, 1, __ATOMIC_ACQ_REL);
                 mq_push_locked(m, &j);
                 pushed++;
@@ -1044,6 +1155,7 @@ static __attribute__((noinline)) wws_worker* worker_for(resident_table* t, wws_w
 static __thread int t_pop_next;          /* this thread is a sticky pool thread: its completions pop the manager's next job */
 static __thread int t_next_valid;
 static __thread qjob t_next;
+static __thread int t_animation_worker;
 static volatile uint64_t s_fast_deps;    /* completions of jobs with cells while FAST is on (the rest are the merged ones) */
 static __attribute__((noinline)) void pool_thread_init(void) { t_pop_next = s_fast && s_sticky; hz_occl_thread_may_build(); }
 static __attribute__((noinline)) void job_done(mgr_state* m, const qjob* q, uint32_t n_deps)
@@ -1064,7 +1176,11 @@ static __attribute__((noinline)) void job_done(mgr_state* m, const qjob* q, uint
     advance_locked(m, q->slot);
     __atomic_sub_fetch(&m->running, 1, __ATOMIC_ACQ_REL);
     claim_locked(m);
-    t_next_valid = t_pop_next && mq_pop_locked(m, &t_next);
+    /* A producer may have queued animation while this Edge job ran.
+     * Decide before claiming another job. An existing preclaim is final. */
+    const int check_animation=t_animation_worker && q->module==EDGE_TURN_MODULE &&
+        __atomic_load_n(&s_animation_hint,__ATOMIC_RELAXED);
+    t_next_valid = t_pop_next && !check_animation && mq_pop_locked(m, &t_next);
     const int met = want_met_locked(m);
     wws_mutex_unlock(&m->lock);
     wws_event_bump(&m->pub);
@@ -1089,7 +1205,110 @@ static __attribute__((noinline)) int sticky_pop(mgr_state* last, qjob* q)
 }
 
 /* ---- running a job ----------------------------------------------------------------------------- */
-static void run_one(wws_worker* w, uint32_t own_spu, mgr_state* m, const qjob* q)
+#define POOL_MAX 8
+static volatile uint32_t s_pool_state[POOL_MAX];
+static volatile uint64_t s_pool_since[POOL_MAX];
+#include "wws_service.inc"
+
+static inline void report_job_service(uint64_t now)
+{
+    service_report(now);
+    if (!s_animation_queue) return;
+#define ANIM_TOTAL(field) (unsigned long long)LD(s_anim_stats.field)
+    fprintf(stderr,"[wws-anim-queue] tick_ns=%llu published=%llu mixed=%llu short=%llu different=%llu boundary=%llu eligible=%llu "
+        "edges=%llu preclaimed=%llu empty=%llu same=%llu peer=%llu solo=%llu edge_busy=%llu demand=%llu "
+        "changed=%llu target_busy=%llu stale=%llu taken=%llu idle_origin=%llu\n",
+        (unsigned long long)now,ANIM_TOTAL(published),ANIM_TOTAL(mixed),ANIM_TOTAL(short_queue),
+        ANIM_TOTAL(different_module),ANIM_TOTAL(token_boundary),ANIM_TOTAL(old_eligible),ANIM_TOTAL(edges),
+        ANIM_TOTAL(preclaimed),ANIM_TOTAL(empty),ANIM_TOTAL(same),ANIM_TOTAL(peer),ANIM_TOTAL(solo),
+        ANIM_TOTAL(edge_busy),ANIM_TOTAL(demand),ANIM_TOTAL(changed),ANIM_TOTAL(target_busy),
+        ANIM_TOTAL(stale),ANIM_TOTAL(taken),ANIM_TOTAL(idle_origin));
+#undef ANIM_TOTAL
+}
+
+/* Edge jobs occupy a worker much longer than ordinary queue entries. When
+ * all peers are serving other modules, let the existing collision volunteer
+ * check the backlog after one Edge job. A hint alone never owns a job. */
+static int edge_turn_enabled(void)
+{
+    const char *setting=getenv("PS3_WWS_220_EDGE_TURN");
+    return s_threads>=EDGE_TURN_MIN_THREADS && setting && setting[0]=='1' && !setting[1];
+}
+
+static int collision_peer_running(void)
+{
+    for (int w=1;w<s_threads && w<POOL_MAX;++w)
+        if (LD(s_pool_state[w])==COLLISION_MODULE+1u) return 1;
+    return 0;
+}
+
+static inline void animation_turn_configure(int reuse,int help)
+{
+    const char *flag=getenv("PS3_WWS_218_EDGE_TURN");
+    s_animation_assist=s_threads>=EDGE_TURN_MIN_THREADS && s_fast && s_sticky &&
+        reuse && help==1 && flag && flag[0]=='1' && !flag[1];
+    const char *queue=getenv("PS3_WWS_218_QUEUE_TURN");
+    s_animation_queue=s_animation_assist && queue && queue[0]=='1' && !queue[1];
+}
+
+static mgr_state *animation_reject(uint64_t *reason)
+{
+    animation_count(reason);
+    return NULL;
+}
+
+/* A registered waiter may need a different array or an already claimed
+ * prefix. Preserve the head it actually needs and all ambiguous waits. */
+static int animation_may_yield_locked(const mgr_state *last)
+{
+    if (last->qh==last->qt) {
+        if (last->want_n) animation_count(&s_anim_stats.demand);
+        return s_animation_queue && !last->want_n;
+    }
+    const qjob *head=&last->q[last->qh & (MQ_CAP-1)];
+    if (head->module!=EDGE_TURN_MODULE) {
+        animation_count(&s_anim_stats.changed);
+        return 0;
+    }
+    if (last->want_n && (!s_animation_queue || last->want_multi ||
+        (head->slot==last->want_slot && head->index<last->want_below))) {
+        animation_count(&s_anim_stats.demand);
+        return 0;
+    }
+    return 1;
+}
+
+/* Peer states are scheduling hints only. Never hold both managers' locks. */
+static mgr_state *animation_pop(mgr_state *last,qjob *q)
+{
+    mgr_state *m=__atomic_load_n(&s_animation_hint,__ATOMIC_ACQUIRE);
+    if (!m || !last) return animation_reject(&s_anim_stats.empty);
+    if (m==last) return animation_reject(&s_anim_stats.same);
+    int edge_peer=0;
+    for (int i=0;i<s_threads && i<POOL_MAX;++i) {
+        if (i==ANIMATION_WORKER) continue;
+        unsigned state=LD(s_pool_state[i]);
+        if (state==ANIMATION_MODULE+1u) return animation_reject(&s_anim_stats.peer);
+        if (state==EDGE_TURN_MODULE+1u) edge_peer=1;
+    }
+    if (!edge_peer) return animation_reject(&s_anim_stats.solo);
+    if (!wws_mutex_trylock(&last->lock)) return animation_reject(&s_anim_stats.edge_busy);
+    const int origin_empty=last->qh==last->qt;
+    const int may_yield=animation_may_yield_locked(last);
+    wws_mutex_unlock(&last->lock);
+    if (!may_yield) return NULL;
+    if (!wws_mutex_trylock(&m->lock)) return animation_reject(&s_anim_stats.target_busy);
+    const int eligible=s_animation_queue ?
+        m->qh!=m->qt && m->q[m->qh & (MQ_CAP-1)].module==ANIMATION_MODULE :
+        animation_pending_locked(m);
+    const int got=__atomic_load_n(&s_animation_hint,__ATOMIC_RELAXED)==m && eligible && mq_pop_locked(m,q);
+    wws_mutex_unlock(&m->lock);
+    animation_count(got ? &s_anim_stats.taken : &s_anim_stats.stale);
+    if (got && origin_empty) animation_count(&s_anim_stats.idle_origin);
+    return got ? m : NULL;
+}
+
+static void run_one(wws_worker* w, uint32_t own_spu, mgr_state* m, const qjob* q, enum service_path path)
 {
     const uint32_t base = G32(arr_hdr(m->ea, q->slot) + ARR_BASE);
     const uint32_t pair = base + 8 * (q->index ^ 1);
@@ -1104,16 +1323,30 @@ static void run_one(wws_worker* w, uint32_t own_spu, mgr_state* m, const qjob* q
         __atomic_add_fetch(&s_lat_b[l < 20000 ? 0 : l < 100000 ? 1 : l < 1000000 ? 2 : 3], 1, __ATOMIC_RELAXED);
     }
     wws_result r;
+    if (s_service_trace && q->module==COLLISION_MODULE && path==HELPER_PATH) collision_workers();
     const int wex = s_watch ? watch_begin(m, q, base) : -1;
 #if defined(__SWITCH__)
+    if (q->pose_event) hz_link_begin(q->pose_event,q->index);
     if (q->module == 204) wws_native_run_204(w, &j, &r);
     else
 #endif
     wws_native_run(w, &j, &r);
+#ifdef __SWITCH__
+    if (q->pose_event) hz_link_end();
+#endif
     if (wex >= 0) watch_end(wex);
     if (tok != 0xFF) token_give(tok);
+    const uint64_t d = s_stats ? wws_ns() - t0 : 0;
+    if (s_service_trace && (q->module==218 || q->module==220) && q->t_push && t0>=q->t_push)
+        service_note(q->module,path,d,t0-q->t_push);
+#ifdef __SWITCH__
+    if (hz_flow_enabled && q->module == 218) hz_flow_job(1);
+    if (hz_bertrand_enabled && (q->module == 218 || q->module == 220)) {
+        const int timed = s_stats && q->t_push && t0 >= q->t_push;
+        hz_bertrand_job_done(q->module, d, timed ? t0 - q->t_push : 0, timed);
+    }
+#endif
     if (s_stats) {
-        const uint64_t d = wws_ns() - t0;
         __atomic_add_fetch(&s_busy_ns, d, __ATOMIC_RELAXED);
         __atomic_add_fetch(&s_mod_ns[r.module & 255], d, __ATOMIC_RELAXED);
     }
@@ -1142,13 +1375,24 @@ static void sweep_owned(void);
 
 /* hz-0.169 flight recorder (hz_tls.c hz_hb_main reads this through wws_hb_state): what each pool thread is doing right now.
  * 0 = looking for a job or asleep, n = running a job of module n-1; since = wws_ns() of the last change. Two relaxed stores a job. */
-#define POOL_MAX 8
-static volatile uint32_t s_pool_state[POOL_MAX];
-static volatile uint64_t s_pool_since[POOL_MAX];
+
 /* the time the heartbeat is given when a job ends: the clock, or with PS3_WWS_NATIVE_FAST the time it already holds (the job's start) */
 static __attribute__((noinline)) uint64_t pool_since_after_job(uint32_t idx)
 {
     return s_fast ? __atomic_load_n(&s_pool_since[idx], __ATOMIC_RELAXED) : wws_ns();
+}
+
+/* As for sticky_pop, the queued ticket can go stale. Ready reuse already
+ * tracks unconsumed tickets. No ring lock or second manager lock is held. */
+static mgr_state *collision_pop(mgr_state *last, qjob *q)
+{
+    mgr_state *m=__atomic_load_n(&s_collision_hint,__ATOMIC_ACQUIRE);
+    if (!m || m==last) return NULL;
+    wws_mutex_lock(&m->lock);
+    const int got=m->qt!=m->qh && collision_ready(m->q[m->qh & (MQ_CAP-1)].module,m->qt-m->qh)
+                  && mq_pop_locked(m,q);
+    wws_mutex_unlock(&m->lock);
+    return got ? m : NULL;
 }
 
 static void* pool_main(void* arg)
@@ -1158,6 +1402,18 @@ static void* pool_main(void* arg)
     pool_thread_init();
     wws_worker* w = wws_worker_create(idx % 6);
     mgr_state* last = NULL;
+    collision_turn turn={0};
+    const int volunteer=s_collision_assist && idx==0;
+    const int edge_turn=volunteer && edge_turn_enabled();
+    const int animation_worker=s_animation_assist && idx==ANIMATION_WORKER;
+    t_animation_worker=animation_worker && s_animation_queue;
+    unsigned animation_left=0, animation_bursts=0;
+    if (animation_worker)
+        fprintf(stderr,"[wws-anim-turn] enabled worker=%u cap=%u\n",idx,(unsigned)ANIMATION_BURST);
+    if (t_animation_worker)
+        fprintf(stderr,"[wws-anim-queue] enabled worker=%u cap=%u\n",idx,(unsigned)ANIMATION_BURST);
+    int check_after_edge=0;
+    unsigned early_bursts=0;
     const int sweeper = idx == 0 && s_sweep_ms > 0;
     for (;;) {
         /* PS3_WWS_NATIVE_STICKY (default on): the next job of the manager this thread just ran first -- a manager is
@@ -1165,8 +1421,25 @@ static void* pool_main(void* arg)
          * stale and the thread that pops it moves on. Fan-out is the tickets'. */
         mgr_state* m = NULL;
         qjob q;
-        int got = 0;
-        if (last && s_sticky) {
+        int report_animation=0, report_burst=0;
+        if (animation_left && t_next_valid) animation_count(&s_anim_stats.preclaimed);
+        if (animation_left && !t_next_valid) {
+            m=animation_pop(last,&q);
+            if (!m) animation_left=0;
+            else if (animation_left==ANIMATION_BURST)
+                report_animation=++animation_bursts==1 || !(animation_bursts%EDGE_TURN_REPORT_INTERVAL);
+        } else if (collision_due(&turn,volunteer,idx,t_next_valid)) m=collision_pop(last,&q);
+        else if (check_after_edge && !t_next_valid && !collision_peer_running()) {
+            m=collision_pop(last,&q);
+            if (m) {
+                turn.ordinary=ORDINARY_QUOTA;
+                report_burst=++early_bursts==1 || !(early_bursts%EDGE_TURN_REPORT_INTERVAL);
+            }
+        }
+        check_after_edge=0;
+        const int redirected=m!=NULL;
+        int got=redirected;
+        if (!got && last && s_sticky) {
             got = sticky_pop(last, &q);
             if (got) m = last;
         }
@@ -1182,11 +1455,36 @@ static void* pool_main(void* arg)
                 __atomic_store_n(&s_pool_since[idx], wws_ns(), __ATOMIC_RELAXED);
                 __atomic_store_n(&s_pool_state[idx], 1u + (uint32_t)q.module, __ATOMIC_RELAXED);
             }
-            run_one(worker_for(&t_resident, w, q.module, idx % 6), idx % 6, m, &q); last = m;
+            if (volunteer) {
+                collision_account(&turn,redirected);
+                /* A preclaim belongs to 'last'. Never preclaim from a
+                 * redirected queue or abandon a job taken before a hint. */
+                const int full_turn=turn.ordinary>=ORDINARY_QUOTA;
+                const int edge_candidate=edge_turn && q.module==EDGE_TURN_MODULE && !full_turn;
+                const int backlog=(full_turn || edge_candidate) &&
+                    __atomic_load_n(&s_collision_hint,__ATOMIC_RELAXED);
+                check_after_edge=edge_candidate && backlog;
+                t_pop_next=!redirected && !backlog;
+            } else if (animation_worker) {
+                if (redirected) --animation_left;
+                else animation_left=q.module==EDGE_TURN_MODULE &&
+                    (t_animation_worker || __atomic_load_n(&s_animation_hint,__ATOMIC_RELAXED)) ? ANIMATION_BURST : 0;
+                if (!redirected && animation_left) animation_count(&s_anim_stats.edges);
+                /* A redirected job must never preclaim. A fresh quota
+                 * requires running another ordinary Edge job first. */
+                t_pop_next=!redirected && (t_animation_worker || !animation_left);
+            }
+            run_one(worker_for(&t_resident, w, q.module, idx % 6), idx % 6, m, &q,
+                    redirected ? REDIRECT_PATH : POOL_PATH);
+            if (!redirected) last=m;
             if (idx < POOL_MAX) {
                 __atomic_store_n(&s_pool_since[idx], pool_since_after_job(idx), __ATOMIC_RELAXED);
                 __atomic_store_n(&s_pool_state[idx], 0, __ATOMIC_RELAXED);
             }
+            if (report_burst)
+                fprintf(stderr,"[wws-edge-turn] early collision bursts=%u\n",early_bursts);
+            if (report_animation)
+                fprintf(stderr,"[wws-anim-turn] bursts=%u\n",animation_bursts);
         }
     }
     return NULL;
@@ -1217,12 +1515,14 @@ static int help_one(mgr_state* m, uint32_t slot, uint32_t below)
     if (m->qh != m->qt) {
         const qjob* h = &m->q[m->qh & (MQ_CAP - 1)];
         if (any || (h->slot == slot && h->index < below)) got = mq_pop_locked(m, &q);
+        if (got && s_animation_assist && q.module==ANIMATION_MODULE)
+            animation_request_locked(m,slot,below);
     }
     wws_mutex_unlock(&m->lock);
     if (!got) return 0;
     if (!t_helper) t_helper = wws_worker_create(5);
     const uint64_t t0 = s_stats ? wws_ns() : 0;
-    run_one(worker_for(&t_resident, t_helper, q.module, 5), 5, m, &q);
+    run_one(worker_for(&t_resident, t_helper, q.module, 5), 5, m, &q, HELPER_PATH);
     if (s_stats) __atomic_add_fetch(&s_help_ns, wws_ns() - t0, __ATOMIC_RELAXED);
     __atomic_add_fetch(&s_help_jobs, 1, __ATOMIC_RELAXED);
     return 1;
@@ -1306,7 +1606,7 @@ static int heal(mgr_state* m, const char* where, uint32_t a, uint32_t b, uint64_
             if (ss->done[i]) continue;
             const uint32_t hi = G32(base + 8 * i), lo = G32(base + 8 * i + 4);
             if ((hi & 0xFFFF) == 1) {
-                qjob j = { s, i, hi, lo, module_of_desc(lo, (hi >> 16) & 511), s_stats ? wws_ns() : 0 };
+                qjob j = { s, i, hi, lo, module_of_desc(lo, (hi >> 16) & 511), 0, s_stats ? wws_ns() : 0 };
                 __atomic_add_fetch(&m->running, 1, __ATOMIC_ACQ_REL);
                 mq_push_locked(m, &j);
             } else ss->done[i] = 1;
@@ -1969,6 +2269,7 @@ static void stats_tick(void)
     if (!s_stats_next) { s_stats_next = now + (uint64_t)s_stats_sec * 1000000000ull; return; }
     if (now < s_stats_next) return;
     if (__atomic_exchange_n(&s_stats_busy, 1, __ATOMIC_ACQUIRE)) return;
+    if (s_service_trace) report_job_service(now);
     static uint64_t last_t, last_n, last_busy, last_help, last_wait, last_wn, last_hns, last_th, last_fl, last_wc, last_wch, last_code_bytes;
     static uint64_t lj[256], lns[256], last_mod_bytes[256];
     const uint64_t P = last_t ? (now - last_t) / 1000000000ull : (uint64_t)s_stats_sec;
@@ -2110,6 +2411,7 @@ void wws_runner_install(void)
     cfg_init();
     cfg_init_round6();
     if (!s_on) return;
+    animation_turn_configure(s_ready_reuse,s_help);
     if (!ppu_hook_exists(HOOK_FLUSH)) {
         fprintf(stderr, "[wws] PS3_WWS_NATIVE: no hook slot at 0x%08X (lift with switch/hooks-switch.txt): native runner off\n", HOOK_FLUSH);
         s_on = 0;

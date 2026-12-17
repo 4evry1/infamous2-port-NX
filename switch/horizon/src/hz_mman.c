@@ -121,50 +121,61 @@ static void slab_map_failure_regions(void *backing, void *alias)
     }
 }
 
-static bool slab_acquire(hz_window *w, uint32_t index)
+static bool slab_acquire(hz_window *w, uint32_t index, uint32_t count, bool *can_split)
 {
+    const size_t bytes = (size_t)count * HZ_SLAB_BYTES;
     void *backing, *alias;
     Result result = 0;
     const char *stage = "commit_cap";
-    if (s_committed_bytes + HZ_SLAB_BYTES > hz_mman_commit_cap) goto failed;
+    if (s_committed_bytes + bytes > hz_mman_commit_cap) goto failed;
     stage = "aligned_heap";
     /* The mapping syscalls require page alignment. Slab alignment makes newlib
      * request an extra 2 MiB contiguous span and fragments the shared heap. */
-    backing = hz_slab_arena_take();   /* PS3_HZ_SLAB_ALIGN=2m: a 2 MiB aligned piece of a larger aligned chunk; NULL when off */
-    if (!backing) backing = memalign(HZ_BACKING_ALIGNMENT, HZ_SLAB_BYTES);
+    backing = count == 1 ? hz_slab_arena_take() : NULL;
+    if (!backing) backing = memalign(HZ_BACKING_ALIGNMENT, bytes);
     if (!backing) goto failed;
-    memset(backing, 0, HZ_SLAB_BYTES);
+    memset(backing, 0, bytes);
     stage = "code_alias";
     virtmemLock();
-    alias = virtmemFindCodeMemory(HZ_SLAB_BYTES, HZ_SLAB_BYTES);
+    alias = virtmemFindCodeMemory(bytes, HZ_SLAB_BYTES);
     if (alias) {
         stage = "map_code";
-        result = svcMapProcessCodeMemory(s_process, (u64)(uintptr_t)alias, (u64)(uintptr_t)backing, HZ_SLAB_BYTES);
+        result = svcMapProcessCodeMemory(s_process, (u64)(uintptr_t)alias, (u64)(uintptr_t)backing, bytes);
     }
     virtmemUnlock();
     if (!alias || R_FAILED(result)) {
-        if (alias && hz_mman_stats[1] < 4) slab_map_failure_regions(backing, alias);
-        if (!hz_slab_arena_give_back(backing)) free(backing);
+        if (count == 1 && alias && hz_mman_stats[1] < 4) slab_map_failure_regions(backing, alias);
+        if (count > 1 || !hz_slab_arena_give_back(backing)) free(backing);
         goto failed;
     }
     stage = "permission";
-    result = svcSetProcessMemoryPermission(s_process, (u64)(uintptr_t)alias, HZ_SLAB_BYTES, Perm_Rw);
+    result = svcSetProcessMemoryPermission(s_process, (u64)(uintptr_t)alias, bytes, Perm_Rw);
     if (R_SUCCEEDED(result)) {
         stage = "map_process";
         result = svcMapProcessMemory((void *)(w->base + (uintptr_t)index * HZ_SLAB_BYTES), s_process,
-                                     (u64)(uintptr_t)alias, HZ_SLAB_BYTES);
+                                     (u64)(uintptr_t)alias, bytes);
     }
     if (R_FAILED(result)) {
-        svcUnmapProcessCodeMemory(s_process, (u64)(uintptr_t)alias, (u64)(uintptr_t)backing, HZ_SLAB_BYTES);
-        if (!hz_slab_arena_give_back(backing)) free(backing);
+        Result undo = svcUnmapProcessCodeMemory(s_process, (u64)(uintptr_t)alias, (u64)(uintptr_t)backing, bytes);
+        if (R_FAILED(undo)) {
+            /* The kernel still owns the backing. Do not recycle it or split this request. */
+            stage = "unmap_code";
+            result = undo;
+            *can_split = false;
+        } else if (count > 1 || !hz_slab_arena_give_back(backing)) free(backing);
         goto failed;
     }
-    w->slabs[index].backing = backing;
-    w->slabs[index].alias = alias;
-    s_committed_bytes += HZ_SLAB_BYTES;
+    /* Window mappings live for the process lifetime. Publish individual slab
+     * addresses only once the entire run is mapped at the guest address. */
+    for (uint32_t i = 0; i < count; ++i) {
+        w->slabs[index + i].backing = (uint8_t *)backing + i * HZ_SLAB_BYTES;
+        w->slabs[index + i].alias = (uint8_t *)alias + i * HZ_SLAB_BYTES;
+    }
+    s_committed_bytes += bytes;
     hz_mman_stats[0] = s_committed_bytes;
     return true;
 failed:
+    if (count > 1 && *can_split) return false;
     ++hz_mman_stats[1];
     hz_mman_stats[2] = result;
     const uint64_t failures = hz_mman_stats[1];
@@ -179,22 +190,46 @@ failed:
 }
 /* Put memory behind [address, address + length) of a window. Already committed slabs stay as
  * they are (their contents too). 0, or -1 with errno = ENOMEM. */
-int hz_mman_commit(void *address, size_t length)
+typedef struct hz_startup_maps {
+    bool grouped;
+    unsigned maps, slabs, fallbacks, limit;
+} hz_startup_maps;
+static int commit_range(void *address, size_t length, hz_startup_maps *startup)
 {
     int rc = 0;
     hz_window *w;
     if (!length) return 0;
     mutexLock(&s_lock);
     w = window_of((uintptr_t)address);
-    if (!w || (uintptr_t)address - w->base + length > w->size) { mutexUnlock(&s_lock); errno = EINVAL; return -1; }
+    if (!w || length > w->size - ((uintptr_t)address - w->base)) { mutexUnlock(&s_lock); errno = EINVAL; return -1; }
     {
         const uint64_t first = ((uintptr_t)address - w->base) / HZ_SLAB_BYTES;
         const uint64_t last = ((uintptr_t)address - w->base + length - 1) / HZ_SLAB_BYTES;
-        for (uint64_t slab = first; slab <= last; ++slab)
-            if (!w->slabs[slab].backing && !slab_acquire(w, (uint32_t)slab)) { errno = ENOMEM; rc = -1; break; }
+        for (uint32_t slab = (uint32_t)first; slab <= last;) {
+            if (w->slabs[slab].backing) { ++slab; continue; }
+            uint32_t count = 1;
+            if (startup && startup->grouped) {
+                while (count < startup->limit && slab + count <= last &&
+                       !w->slabs[slab + count].backing) ++count;
+            }
+            bool can_split = true;
+            while (!slab_acquire(w, slab, count, &can_split)) {
+                if (!can_split || count == 1) { errno = ENOMEM; rc = -1; break; }
+                ++startup->fallbacks;
+                count /= 2;
+                startup->limit = count;
+            }
+            if (rc) break;
+            if (startup) { ++startup->maps; startup->slabs += count; }
+            slab += count;
+        }
     }
     mutexUnlock(&s_lock);
     return rc;
+}
+int hz_mman_commit(void *address, size_t length)
+{
+    return commit_range(address, length, NULL);
 }
 /* Is this address in a window, and has it memory behind it? (for a fault handler and VirtualQuery) */
 int hz_mman_query(const void *address, int *committed)
@@ -220,13 +255,23 @@ static void hz_mman_precommit_window(uintptr_t base, uint64_t size)
 {
     const uintptr_t guest0 = (base + 0xFFFFFFFFull) & ~(uintptr_t)0xFFFFFFFFull;
     if (size < 0x100000000ull) return;
+    const char *group = getenv("HZ_GROUP_MAPPINGS");
+    /* Limit each backing allocation to 16 MiB and retain any smaller limit
+     * discovered while splitting a failed allocation for this window. */
+    hz_startup_maps startup = { .grouped = group && !strcmp(group, "1") && !hz_slab_align_2m(), .limit = 8 };
+    unsigned heap_mib = 0;
     for (int i = 0; i < HZ_PRECOMMIT_MAX; ++i) {
         const struct hz_precommit_range r = hz_mman_precommit[i];
         if (!r.length) continue;
+        if (r.guest == 0x40000000u) heap_mib = r.length >> 20;
         if (guest0 - base + r.guest + r.length > size ||
-            hz_mman_commit((void *)(guest0 + r.guest), r.length) != 0)
+            commit_range((void *)(guest0 + r.guest), r.length, &startup) != 0)
             ++hz_mman_precommit_failed;
     }
+    if (startup.grouped || heap_mib)
+        fprintf(stderr, "[hz-map] grouped=%d heap_mib=%u maps=%u slabs=%u fallbacks=%u failures=%llu\n",
+                startup.grouped, heap_mib, startup.maps, startup.slabs, startup.fallbacks,
+                (unsigned long long)hz_mman_precommit_failed);
     hz_slab_selftest((void *)guest0, base);   /* PS3_HZ_SLAB_TEST=1 only */
 }
 

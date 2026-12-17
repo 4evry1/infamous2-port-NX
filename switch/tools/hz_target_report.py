@@ -58,7 +58,7 @@ def main():
     args = parser.parse_args()
     lines = args.capture.read_text().splitlines()
     # The trace format is independent of the build that recorded it.
-    version = re.match(r"^# hz-0\.(\d{1,6})(?:-pgo)? ", lines[0]) if lines else None
+    version = re.match(r"^# hz-0\.([0-9]{1,6})[a-z]?(?:-[a-z0-9]{1,10})? ", lines[0]) if lines else None
     if not version or int(version[1]) < 107:
         parser.error("expected a supported render-thread target capture")
     meta = dict(field.split("=") for field in lines[0].split()[2:])

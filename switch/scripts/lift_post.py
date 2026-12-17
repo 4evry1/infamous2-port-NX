@@ -43,6 +43,12 @@ r = subprocess.run([sys.executable, "-I", os.path.join(os.path.dirname(os.path.a
                     os.path.join(spu, "jobmod_14e77a6441c8_e6ce0", "spu_recomp.c")])
 if r.returncode:
     sys.exit("FAIL: the job 201 item hooks (switch/natives/job201_tools/patch_hook201.py)")
+edge_module = "jobmod_d0d15ec83992_ea2a0"
+blend_patch = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "natives",
+                           "spu", "edge223_rest", "gen", "patch_blend_loop.py")
+if subprocess.run([sys.executable, "-I", blend_patch, os.path.join(spu, edge_module, "spu_recomp.c")]).returncode:
+    sys.exit("FAIL: the Edge blend loop hook at 0x4280")
+want[edge_module].append("0x4280u")
 bad = []
 for mod, addrs in want.items():
     p = os.path.join(spu, mod, "spu_recomp.c")

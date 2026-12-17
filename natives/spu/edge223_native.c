@@ -249,9 +249,80 @@ static unsigned long long g_dec_exact, g_enc_exact;
 #define likely(x) __builtin_expect(!!(x), 1)
 #define unlikely(x) __builtin_expect(!!(x), 0)
 /* 2026-11-27 (edge-views): an exact input-keyed memo of the two decompression stages, 0x4448 and 0xC7B8 (edge223_memo.h).
- * PS3_EDGE_DEC_MEMO 0 (default: the stages as before) / 1 on / 2 check / 3 probe. */
+ * PS3_EDGE_DEC_MEMO 0 (default) / 1 on / 2 check / 3 probe / 4 pre-DMA stamp validation. */
+#if !defined(EDGE_HARNESS) && !defined(_WIN32)
+#include "spu_get_observer.h"
+struct EmDmaKey;
+static int edge_resolve_dma(const uint8_t* ls, const void* gpr, uint32_t lsa, uint32_t size, struct EmDmaKey* key);
+#define EM_RESOLVE_DMA edge_resolve_dma
+#endif
 #define EM_TICKS() ((uint64_t)__rdtsc())
 #include "edge223_memo.h"
+#if !defined(EDGE_HARNESS) && !defined(_WIN32)
+#include "edge223_dma_stamp.h"
+
+/* The console provides the RSX write tracker. Standalone replay can supply its own stamp source. */
+#ifdef __SWITCH__
+#include "../../engine/libs/video/rsx_wtrack.h"
+#else
+extern int rsx_wt_geometry_arm_guest(uint32_t, size_t, uint64_t*) __attribute__((weak));
+extern int rsx_wt_geometry_query_guest(uint32_t, size_t, uint64_t*) __attribute__((weak));
+#endif
+
+static _Thread_local EdgeDmaHistory t_edge_dma;
+
+static int edge_dma_sample(uint32_t ea, uint32_t size, uint64_t* stamp, int arm)
+{
+    return arm ? rsx_wt_geometry_arm_guest(ea, size, stamp)
+               : rsx_wt_geometry_query_guest(ea, size, stamp);
+}
+
+static uint64_t edge_dma_fingerprint(const uint8_t* bytes, uint32_t size)
+{
+    return em_hash_bytes(EM_P1, bytes, size);
+}
+
+static void* edge_dma_before(spu_context* ctx, uint32_t lsa, uint64_t ea, uint32_t size)
+{
+    if (ctx->image_id != EDGE_IMAGE && ctx->resident_ovl != EDGE_IMAGE) {
+        if (t_edge_dma.owner == ctx->gpr) t_edge_dma.count = 0;
+        return NULL;
+    }
+    return edm_before(&t_edge_dma, ctx->gpr, ctx->ls, lsa, ea, size, edge_dma_sample);
+}
+
+static void edge_dma_after(spu_context* ctx, void* token)
+{
+    edm_after(token, ctx->ls, 1, edge_dma_sample, edge_dma_fingerprint);
+}
+
+static int edge_resolve_dma(const uint8_t* ls, const void* gpr, uint32_t lsa, uint32_t size, EmDmaKey* out)
+{
+    EdgeDmaKey dma;
+    if (!edm_resolve(&t_edge_dma, gpr, ls, lsa, size, &dma,
+                     edge_dma_sample, edge_dma_fingerprint)) return 0;
+    *out = (EmDmaKey){ dma.ea, dma.base_ea, dma.size, dma.stamp };
+    return 1;
+}
+
+static int edge_dma_available(void)
+{
+#ifdef __SWITCH__
+    const char* fast = getenv("PS3_SPU_DMA_FAST");
+    if (!fast || strcmp(fast, "0")) {
+        fprintf(stderr, "[edge-memo] DMA validation requires PS3_SPU_DMA_FAST=0 to use the observed full path\n");
+        return 0;
+    }
+#else
+    if (!rsx_wt_geometry_arm_guest || !rsx_wt_geometry_query_guest) {
+        fprintf(stderr, "[edge-memo] DMA validation has no write tracker\n");
+        return 0;
+    }
+#endif
+    return 1;
+}
+static const spu_get_observer edge_dma_observer = { edge_dma_before, edge_dma_after };
+#endif
 #ifdef EDGE_MEMO_TEST
 #  include "edge223_memo_test.h"
 #endif
@@ -643,7 +714,7 @@ typedef struct {
 /* edge-gpu: the GPU skinning (edge223_gpu.h, included after the kernel table) */
 static _Thread_local uint8_t* t_eg_side;
 static _Thread_local int t_eg_cull_none;   /* the cull kept no triangle: the segment is never output */
-static int eg_skin_defer(uint8_t* ls, const Skin* k, uint32_t S, uint32_t numv, uint32_t n4, uint32_t IW, uint32_t chunk, uint32_t sp2, int neon);
+static int eg_skin_defer(uint8_t* ls, const u128* gpr, const Skin* k, uint32_t S, uint32_t numv, uint32_t n4, uint32_t IW, uint32_t chunk, uint32_t sp2, int neon);
 
 /* one vertex, exactly: blend (or pick) the matrix, write it to the scratch,
  * transform the position and the streams */
@@ -1102,7 +1173,7 @@ static int edge_skin_core(u128* gpr, uint8_t* ls)
                 const Q qb = quad_at(ls, b); sq(ls, sp2 + 32 + 16 * n, qb); n += qb._u32[0] != 0;
             }
         }
-        const int eg = eg_skin_defer(ls, &k, S, (be32(ls + S + 8) >> 16) & 0xFFFF, n4, IW, chunk, sp2, neon);   /* edge-gpu */
+        const int eg = eg_skin_defer(ls, gpr, &k, S, (be32(ls + S + 8) >> 16) & 0xFFFF, n4, IW, chunk, sp2, neon);
         if (eg != 1) skin_cpu_run(eg == 2 ? t_eg_side : ls, k, S, n4, chunk, IW, neon);   /* 2: the replay test, on the side LS */
         {
             Q q = lq(ls, S + 0x50);
@@ -2338,6 +2409,10 @@ static NOINL unsigned dec_fast_uv_pass_y(uint8_t* ls, uint32_t rec, uint32_t str
     return dec_uv_pass_loop(ls, rec, stride, o, dst, n2, bad, 0);
 #endif
 }
+#include "edge_vector_reuse.h"
+/* Allocated once by edge_init, shared for the lifetime of the fixed decoder tables. */
+static EdgeVectorCache* g_vector_cache;
+
 /* dec_fast_uv for AVX2: the unit vector at byte o of each record; MXCSR is CSR_FAST, csr the caller's */
 static void dec_fast_uv_y(uint8_t* ls, uint32_t rec, uint32_t stride, uint32_t o, uint32_t dst, uint32_t n2, uint32_t csr)
 {
@@ -2347,7 +2422,27 @@ static void dec_fast_uv_y(uint8_t* ls, uint32_t rec, uint32_t stride, uint32_t o
     static _Thread_local uint8_t bad[SPU_LS_SIZE / 16];
 #endif
     dst &= LSQ;
-    if (likely(!dec_fast_uv_pass_y(ls, rec, stride, o, dst, n2, bad))) return;
+    EdgeVectorMiss miss = {0};
+    if (g_vector_cache) {
+        const uint64_t start = (uint64_t)rec + o;
+        const uint64_t end = start + (uint64_t)stride * (n2 ? n2 - 1 : 0) + 4;
+        const uint64_t out_end = dst + (uint64_t)n2 * 16;
+        if (end <= SPU_LS_SIZE && out_end <= SPU_LS_SIZE && (end <= dst || out_end <= start)) {
+            const int hit = edge_vector_try(g_vector_cache, ls + start, stride, n2, ls + dst, &miss);
+            static _Thread_local uint64_t hits, vertices, reused;
+            static _Thread_local unsigned calls;
+            hits += hit;
+            vertices += n2;
+            if (hit) reused += n2;
+            if (!(++calls & 0x3fff))
+                fprintf(stderr, "[edge-vector] worker calls=%u hits=%llu vertices=%llu reused=%llu\n",
+                        calls, (unsigned long long)hits, (unsigned long long)vertices, (unsigned long long)reused);
+            if (hit) return;
+        }
+    }
+    const unsigned exceptional = dec_fast_uv_pass_y(ls, rec, stride, o, dst, n2, bad);
+    if (miss.set) edge_vector_finish(&miss, ls + rec + o, ls + dst, !exceptional);
+    if (likely(!exceptional)) return;
     _mm_setcsr(csr);
     for (uint32_t i = 0; i < n2; i += 8) {
         if (!bad[i / 8]) continue;
@@ -2971,6 +3066,9 @@ static void idx_pair_tri(int code, const uint16_t* p, uint16_t next, uint16_t* t
     static const int ia[3] = { 0, 2, 1 }, ib[3] = { 2, 1, 0 };
     t[0] = p[ia[code]]; t[1] = p[ib[code]]; t[2] = next; *used = 1;
 }
+#include "edge_index_unpack.h"
+#include "edge_index_reuse.h"
+static IndexReuse* g_index_reuse;
 static void idx_tables_init(void)
 {
     for (int nib = 0; nib < 16; nib++) {
@@ -3000,6 +3098,7 @@ static void idx_tables_init(void)
             if (f) { k_idx_sel[m] |= (simde__mmask8)(1u << j); ones++; }
         }
     }
+    edge_index_controls();
 }
 static inline uint32_t ls_rd16(const uint8_t* ls, uint32_t a) { return (uint32_t)ls[a] << 8 | ls[a + 1]; }
 static inline void ls_wr16(uint8_t* ls, uint32_t a, uint32_t v) { ls[a] = (uint8_t)(v >> 8); ls[a + 1] = (uint8_t)v; }
@@ -3192,6 +3291,29 @@ static int edge_idx_core(u128* gpr, uint8_t* ls)
     uint16_t* const E = buf + IDX_MAXV;
     const __m128i bsw = _mm_setr_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
 
+    /* With OUT..v_end below LIST, the triangles overwrite every decoded
+     * value. Only the first nflag values feed the list. The code copy can
+     * also read the first OUT quad, so include at least eight values and
+     * the entire original header/flags/codes up to OUT. After loop 3 the
+     * only additional possible dependency is beyond the copied codes. */
+    IndexClaim claim={0};
+    int captured_all=0;
+    if (g_index_reuse && !em_mode()) {
+        index_report(g_index_reuse);
+        const uint32_t stop=CODES+16*q3;
+        if (c && nb && nflag<=32*nb && v_end<=LIST && END>=LIST &&
+            END<=stop && CSRC+16*q3<=OUT+16 && 2*G<=16*q3) {
+            const uint32_t count=nflag<8 ? 8 : nflag;
+            const uint32_t bits_end=BS+(count*c+7)/8;
+            const uint32_t limit=bits_end>OUT ? bits_end : OUT;
+            if (index_lookup(g_index_reuse,&claim,ls+B,T,limit-B,stop-B)) {
+                ls_w32(ls,S+0x58,END);
+                return 1;
+            }
+        }
+        if (!claim.set) __atomic_fetch_add(&g_index_reuse->bypassed,1,__ATOMIC_RELAXED);
+    }
+
     /* the memo (edge223_memo.h): after every guard, so a hit is taken only where this kernel would run. The stage writes no register and
      * no stack: a hit is the entry's extents. */
     EmCall em; em.state = EM_NONE;
@@ -3206,7 +3328,9 @@ static int edge_idx_core(u128* gpr, uint8_t* ls)
      * backwards, in-place unpack reaches them: it never reads a byte it has
      * written, RESEARCH.md 6.1), then the delta per quad lane */
     const uint32_t nv = 32 * nb;
-    if (c) {
+    if (c && g_index_unpack) {
+        edge_unpack_indices(V, ls + BS, c, nv);
+    } else if (c) {
         const uint32_t sh = 64 - c;
         for (uint32_t i = 0; i < nv; i++) {
             const uint32_t bit = i * c;
@@ -3247,10 +3371,17 @@ static int edge_idx_core(u128* gpr, uint8_t* ls)
         uint32_t k = 0, ctr = 0;
         for (uint32_t i = 0; i < 2 * it; i++) {
             const uint32_t m = ls[B + 8 + i];
-            const __m128i vv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(V + k)), _mm_load_si128((const __m128i*)k_idx_shuf[m]));
-            const __m128i cc = _mm_add_epi16(_mm_set1_epi16((short)ctr), _mm_load_si128((const __m128i*)k_idx_cofs[m]));
-            const __m128i o = g_avx2 ? _mm_blendv_epi8(cc, vv, _mm_load_si128((const __m128i*)k_idx_selv[m]))
-                                     : simde_mm_mask_blend_epi16(k_idx_sel[m], cc, vv);
+            __m128i o;
+            if (g_index_unpack) {
+                static const _Alignas(16) uint16_t lane[8] = {0,1,2,3,4,5,6,7};
+                const __m128i cc = _mm_add_epi16(_mm_set1_epi16((short)ctr), _mm_load_si128((const __m128i*)lane));
+                edge_join_indices((uint16_t*)&o, V+k, (const uint16_t*)&cc, idx_list_ctl[m]);
+            } else {
+                const __m128i vv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(V + k)), _mm_load_si128((const __m128i*)k_idx_shuf[m]));
+                const __m128i cc = _mm_add_epi16(_mm_set1_epi16((short)ctr), _mm_load_si128((const __m128i*)k_idx_cofs[m]));
+                o = g_avx2 ? _mm_blendv_epi8(cc, vv, _mm_load_si128((const __m128i*)k_idx_selv[m]))
+                           : simde_mm_mask_blend_epi16(k_idx_sel[m], cc, vv);
+            }
             _mm_storeu_si128((__m128i*)(E + 8 * i), o);
             _mm_store_si128((__m128i*)(ls + LIST + 16 * i), _mm_shuffle_epi8(o, bsw));
             const uint32_t p = (uint32_t)__builtin_popcount(m);
@@ -3272,6 +3403,7 @@ static int edge_idx_core(u128* gpr, uint8_t* ls)
             C[g] = (uint16_t)cw;
             need += 2 * (uint32_t)__builtin_popcount(cw & (cw >> 1) & 0x5555);
         }
+        captured_all = need<=nl+8*q3;
         for (uint32_t e = nl; e < need; e++) E[e] = (uint16_t)ls_rd16(ls, LIST + 2 * e);
         /* Two triangles per step: one two-source permute of the previous
          * pair (its second triangle in lanes 3..5) and the next entries, by
@@ -3285,9 +3417,12 @@ static int edge_idx_core(u128* gpr, uint8_t* ls)
             for (int h = 12; h >= 0; h -= 4, o += 12) {
                 const uint32_t nib = (cw >> h) & 15;
                 const __m128i en = _mm_loadu_si128((const __m128i*)(E + pos));
-                if (g_avx2) {
-                    prev = _mm_or_si128(_mm_shuffle_epi8(prev, _mm_load_si128((const __m128i*)k_idx_cp[nib])),
-                                        _mm_shuffle_epi8(en, _mm_load_si128((const __m128i*)k_idx_ce[nib])));
+                if (g_index_unpack || g_avx2) {
+                    if (g_index_unpack)
+                        edge_join_indices((uint16_t*)&prev, (const uint16_t*)&prev, E+pos, idx_pair_ctl[nib]);
+                    else
+                        prev = _mm_or_si128(_mm_shuffle_epi8(prev, _mm_load_si128((const __m128i*)k_idx_cp[nib])),
+                                            _mm_shuffle_epi8(en, _mm_load_si128((const __m128i*)k_idx_ce[nib])));
                     const __m128i w = _mm_shuffle_epi8(prev, bsw);
                     _mm_storel_epi64((__m128i*)o, w);
                     const uint32_t hi = (uint32_t)_mm_extract_epi32(w, 2); memcpy(o + 8, &hi, 4);
@@ -3300,6 +3435,7 @@ static int edge_idx_core(u128* gpr, uint8_t* ls)
         }
     }
     /* 0x64A8: S+0x58 = the end */
+    if (claim.set) index_complete(&claim,ls+B,captured_all);
     ls_w32(ls, S + 0x58, END);
     if (unlikely(em.state != EM_NONE)) em_leave(&em, ls, gpr);
     return 1;
@@ -3396,6 +3532,20 @@ static NOINL int edge_selftest(void)
                      r[0][0], r[1][0], r[2][0], r[3][0], r[4][0], r[5][0], r[6][0], r[7][0], r[7][1]);
     return ok;
 }
+static NOINL int edge_configure_memo(int mode, const char* setting, uint64_t budget)
+{
+#ifndef _WIN32
+    if (mode == EM_DMA_VALIDATE && (strcmp(setting, "4") || !edge_dma_available())) return 0;
+#else
+    if (mode == EM_DMA_VALIDATE) return 0;
+#endif
+    if (!em_configure_ex(mode, budget, 0, 0)) return 0;
+#ifndef _WIN32
+    if (mode == EM_DMA_VALIDATE)
+        __atomic_store_n(&g_spu_get_observer, &edge_dma_observer, __ATOMIC_RELAXED);
+#endif
+    return 1;
+}
 static void edge_init(void)
 {
     static int busy;
@@ -3415,6 +3565,21 @@ static void edge_init(void)
 #endif
     const int m = !(e && e[0] == '0') && (getenv("PS3_NATIVE_EDGE_NOSELFTEST") || !do_selftest || edge_selftest());   /* NOSELFTEST: tests only */
     rsq_init(); wtab_init(); fnms_init(); dec_tables_init(); dec_desc_init(); idx_tables_init();
+    const char* index_setting=getenv("PS3_EDGE_INDEX_REUSE");
+    if (m && index_setting && (!strcmp(index_setting,"1") || !strcmp(index_setting,"2"))) {
+        /* Process lifetime, shared by all workers. Never allocate per mesh. */
+        g_index_reuse=calloc(1,sizeof *g_index_reuse);
+        if (g_index_reuse) {
+            g_index_reuse->check=index_setting[0]=='2';
+            fprintf(stderr,"[edge-index-reuse] enabled check=%d bytes=%zu\n",
+                    g_index_reuse->check,sizeof *g_index_reuse);
+        } else fprintf(stderr,"[edge-index-reuse] unavailable, retaining decoder\n");
+    }
+#if defined(__aarch64__)
+    const char *unpack = getenv("PS3_EDGE_INDEX_UNPACK");
+    g_index_unpack = unpack && !strcmp(unpack, "1");
+    if (g_index_unpack) fprintf(stderr, "[edge-index] NEON unpack and two-source expansion enabled\n");
+#endif
 #if EDGE_USE_NEON
     edge_neon_init(k_dec_desc);
     dec2_init(k_dec_desc);
@@ -3425,18 +3590,28 @@ static void edge_init(void)
     }
 #endif
     { const char* ea = getenv("PS3_NATIVE_EDGE_AVX2"); g_avx2 = !(ea && ea[0] == '0'); }
+    const char* reuse = getenv("PS3_EDGE_VECTOR_REUSE");
+    if (reuse && !strcmp(reuse, "1") && g_avx2
+#if EDGE_USE_NEON
+        && g_dec2_req == 1
+#endif
+    ) {
+        g_vector_cache = calloc(1, sizeof *g_vector_cache);
+        fprintf(stderr, "[edge-vector] cache bytes=%zu\n", g_vector_cache ? sizeof *g_vector_cache : (size_t)0);
+    }
     {   /* the memo of the two decompression stages: PS3_EDGE_DEC_MEMO 0 off (default) / 1 on / 2 check / 3 probe, PS3_EDGE_DEC_MEMO_MB (24) */
         const char* mm = getenv("PS3_EDGE_DEC_MEMO"); const char* mb = getenv("PS3_EDGE_DEC_MEMO_MB");
         int mode = mm ? atoi(mm) : 0; long mbs = mb ? atol(mb) : 24;
-        if (mode < 0 || mode > 3) mode = 0;
+        if (mode < 0 || mode > EM_DMA_VALIDATE) mode = 0;
         if (mbs < 1) mbs = 1;
         if (mbs > 512) mbs = 512;
-        if (mode && !em_configure_ex(mode, (uint64_t)mbs << 20, 0, 0)) { mode = 0; fprintf(stderr, "[edge-memo] out of memory: memo off\n"); }
+        if (mode && !edge_configure_memo(mode, mm, (uint64_t)mbs << 20)) { mode = 0; fprintf(stderr, "[edge-memo] configuration failed: memo off\n"); }
 #ifdef EDGE_MEMO_TEST
         if (mode) { const char* et = getenv("PS3_EDGE_MEMO_TEST"); g_em.test = et && et[0] == '1'; }
 #endif
         if (mode) fprintf(stderr, "[edge-memo] PS3_EDGE_DEC_MEMO=%d (%s), table %ld MB, %u sets x %u ways: decompression stages 0x4448 and 0xC7B8\n", mode,
-                          mode == 1 ? "on" : mode == 2 ? "check" : "probe", mbs, g_em.sets, g_em.ways);
+                          mode == 1 ? "on" : mode == 2 ? "check" : mode == 3 ? "probe" : "pre-DMA stamp validation",
+                          mbs, g_em.sets, g_em.ways);
     }
     { const char* eg = getenv("PS3RECOMP_EDGE_GPU"); g_gpu = eg ? atoi(eg) : 0; if (g_gpu < 0 || g_gpu > 2) g_gpu = 0; }
     { const char* et = getenv("PS3RECOMP_EDGE_TSC"); g_tsc = et && et[0] == '1'; }
@@ -3572,6 +3747,8 @@ __attribute__((destructor)) static void edge_report(void)
     emt_report();
 #endif
 }
+#include "edge223_blend.inc"
+
 int spu_native_register(int image_id, uint32_t addr, int (*fn)(spu_context*));
 __attribute__((constructor)) static void edge_register(void)
 {
@@ -3579,6 +3756,26 @@ __attribute__((constructor)) static void edge_register(void)
     _Static_assert(sizeof hooks / sizeof hooks[0] == NKERN, "one hook per kernel");
     for (int i = 0; i < NKERN; i++) spu_native_register(EDGE_IMAGE, g_kern[i].addr, hooks[i]);
     eg_register();
+}
+
+__attribute__((constructor)) static void edge_blend_register(void)
+{
+    /* A cached lift can predate the hook. Registering an address alone
+     * does not prove that the blend loop will ever call the native. */
+#if defined(__SWITCH__) || defined(__ELF__)
+    extern void hz_edge_blend_4280_linked(void) __attribute__((weak));
+    if (!hz_edge_blend_4280_linked) return;
+#else
+    return;
+#endif
+    const char* blend = getenv("PS3_NATIVE_EDGE_BLEND");
+    const char* edge = getenv("PS3_NATIVE_EDGE");
+    if (blend && strcmp(blend, "1") == 0 && (!edge || edge[0] != '0'))
+        if (spu_native_register(EDGE_IMAGE, 0x4280u, edge_blend_loop_native) == 0) {
+            const char* gpu = getenv("PS3_EDGE_BLEND_GPU");
+            g_eg_blend_gpu = g_eg_mode == 1 && g_eg_blend_direct && gpu && !strcmp(gpu,"1");
+            if (g_eg_blend_gpu) fprintf(stderr,"[edge-blend] guarded float3 enabled\n");
+        }
 }
 /* The lifted remainder of the job (the per-segment driver 0x5740 with the functions it calls), generated from the lifted text: edge223_rest/README.md.
  * PS3_NATIVE_EDGE_REST=1 (default) / 0 off / 2 check run; -DEDGE_NO_REST leaves it out of this translation unit. */

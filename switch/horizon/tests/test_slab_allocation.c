@@ -63,7 +63,7 @@ int main(void) {
     hz_slab slabs[2] = {0}; hz_window w = {0x100000000, slabs};
     available = 3 * 1024 * 1024;
     memset(storage, 0xAA, sizeof(storage));
-    assert(slab_acquire(&w, 1));
+    assert(slab_acquire(&w, 1, 1, &(bool){true}));
     assert(requested_alignment == 4096 && slabs[1].backing == storage + 4096);
     assert(s_committed_bytes == 0x200000 && hz_mman_stats[0] == s_committed_bytes);
     for (size_t i = 4096; i < sizeof(storage); ++i) assert(storage[i] == 0);
@@ -72,7 +72,7 @@ int main(void) {
     for (int stage = 0; stage <= 4; ++stage) {
         failure_stage = stage; available = stage == 0 ? 1024 : 3 * 1024 * 1024;
         int old_free = freed, old_unmaps = unmaps;
-        assert(!slab_acquire(&w, 1));
+        assert(!slab_acquire(&w, 1, 1, &(bool){true}));
         assert(!allocated && !mapped && !slabs[1].backing && !slabs[1].alias);
         assert(s_committed_bytes == 0 && hz_mman_stats[0] == 0);
         assert(freed == old_free + (stage != 0));
@@ -80,9 +80,9 @@ int main(void) {
     }
     failure_stage = 0; available = 3 * 1024 * 1024;
     hz_mman_commit_cap = 0; int previous_calls = map_calls;
-    assert(!slab_acquire(&w, 1) && map_calls == previous_calls && !allocated);
+    assert(!slab_acquire(&w, 1, 1, &(bool){true}) && map_calls == previous_calls && !allocated);
     hz_mman_commit_cap = 0x70000000;
-    assert(slab_acquire(&w, 1));
+    assert(slab_acquire(&w, 1, 1, &(bool){true}));
     assert(hz_mman_stats[1] == 6 && s_committed_bytes == 0x200000);
     puts("PASS: constrained heap, zeroing, retry, cap, alias/map/permission cleanup");
 }

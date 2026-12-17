@@ -813,7 +813,11 @@ int spu_jobrec_dma(spu_context* ctx, uint32_t lsa, uint64_t ea, uint32_t size, u
                 jr_fail(t, "PUT ea=0x%08X size=0x%X: byte +0x%X (LS 0x%05X) is %02X, recording %02X",
                         (uint32_t)ea, size, i, l + i, ctx->ls[l + i], rec[i]);
     } else if (e->len) {
+        const spu_get_observer *observer = __atomic_load_n(&g_spu_get_observer, __ATOMIC_RELAXED);
+        void *token = mfc_is_get(cmd) && e->len == size ?
+            spu_get_before(observer, ctx, l, ea, size) : NULL;
         memcpy(ctx->ls + l, t->f->data + e->off, e->len);
+        spu_get_after(observer, ctx, token);
         if (mfc_is_get(cmd))
             spu_overlay_note_get(ctx, (uint32_t)ea, ctx->ls + l, size);
     }

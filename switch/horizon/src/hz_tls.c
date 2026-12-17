@@ -23,6 +23,8 @@
 #include <unistd.h>
 #include "hz_place_table.h"
 #include "hz_prof_chain.h"
+#include "hz_wsi_diag.h"
+#include "hz_mission.inc"
 
 void *__aarch64_read_tp(void);
 
@@ -332,7 +334,8 @@ static void hz_prof_log_chain_coverage(const char *path, const uint8_t *records,
  * with the saved ELF. With HZ_PROFILE_CHAINS=1 (default off) the file is HZPROF2 instead: each record keeps those 24 bytes
  * (the second word is a bit set) and adds the two chains, see hz_prof_chain.h; tools: FR/round6/prof/prof2.py.
  * Runs on the calling thread for `seconds`. Returns the sample count. */
-uint64_t hz_profile_run(const char *path, unsigned seconds, unsigned rate, uintptr_t code_ref)
+uint64_t hz_profile_run(const char *path, unsigned seconds, unsigned rate, uintptr_t code_ref,
+                        void (*log_clock)(uint64_t pass))
 {
     uint8_t *samples;
     int chains = hz_profile_chains_wanted();
@@ -414,6 +417,8 @@ uint64_t hz_profile_run(const char *path, unsigned seconds, unsigned rate, uintp
             if (fine) mutexUnlock(&s_pause_lock);
         }
         if (!fine) mutexUnlock(&s_pause_lock);
+        /* Service calls and logging must run with all sampled threads resumed. */
+        if (log_clock && tick % rate == 0) log_clock(tick);
         svcSleepThread(period);
         {
             const uint64_t pass = armGetSystemTick() - pass_start;
@@ -529,7 +534,7 @@ static int hz_hb_open(const char *name)
 static void hz_hb_main(void *arg)
 {
     static uint64_t prev[HZ_THREAD_SLOTS];
-    static char line[1792], run[512], hot[320];
+    static char line[2112], run[512], hot[320], mission[320];
     const char *cname[HZ_CLS_COUNT] = {"other", "main", "rsx", "vkrec", "spuw", "audio", "ak", "mixer", "kick"};
     uint64_t last = armGetSystemTick(), n = 0, bytes = 0, fs_ms = 0, last_pres = hz_output_frame_count(), still_since = last;
     const uint64_t t0 = last;
@@ -575,8 +580,11 @@ static void hz_hb_main(void *arg)
                        (unsigned long long)(armTicksToNs(now - still_since) / 1000000ull), (unsigned long long)total, (unsigned long long)dt_ms);
         for (k = 0; k < HZ_CLS_COUNT && len > 0 && (size_t)len + 24 < sizeof line; ++k)
             len += snprintf(line + len, sizeof line - (size_t)len, " %s=%llu", cname[k], (unsigned long long)cls_ms[k]);
+        hz_mission_format(mission, sizeof mission);
         if (len > 0 && (size_t)len + 8 < sizeof line)
-            len += snprintf(line + len, sizeof line - (size_t)len, " | hot%s | %s | fs=%llu\n", hot, run, (unsigned long long)fs_ms);
+            len += snprintf(line + len, sizeof line - (size_t)len, " | hot%s | %s%s | fs=%llu wsi=%s focus=%d surface_lost=%d\n",
+                            hot, run, mission, (unsigned long long)fs_ms, hz_wsi_current_phase(),
+                            hz_wsi_focus_state(), hz_wsi_surface_lost());
         if (len <= 0) continue;
         if ((size_t)len >= sizeof line) { len = (int)sizeof line - 1; line[len - 1] = '\n'; }
         fs0 = armGetSystemTick();
@@ -1070,6 +1078,7 @@ void hz_audio_thread_boost(void)
  * 33% of samples while that thread waited at 59 behind busy SPU workers, so the sound chopped. */
 void hz_ppu_thread_named(const char *name)
 {
+    if (name && !strcmp(name, "Game State Thread")) hz_mission_state_start();
     const char *e = getenv("HZ_PRIO_NAMES");
     /* hz-0.41: also called for each SPU thread with its group's name (lv2_register.c spu_exec_thread_proc).
      * "RADG5" is the game's sound mixer: a dedicated SPU group whose one thread runs only the relocatable
@@ -1364,3 +1373,13 @@ int __wrap_pthread_detach(pthread_t thread)
     mutexUnlock(&hz_pthread_lock);
     return found ? 0 : __real_pthread_detach(thread);
 }
+
+/* Reuse the profiler's kernel thread tick query. Both clock reads are on the caller. */
+static uint64_t site_cpu_ticks(void) { return hz_thread_cpu_ticks(threadGetCurHandle()); }
+static uint64_t site_wall_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+#include "hz_bertrand.inc"
+#include "hz_anim_detail.inc"

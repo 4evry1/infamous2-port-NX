@@ -6,7 +6,7 @@ ROOT = Path(__file__).resolve().parents[3]
 class PresentBoundary(unittest.TestCase):
     def test_original_waits_are_consumed_by_exactly_one_owner(self):
         source = (ROOT / "engine/libs/video/rsx_vulkan_backend.c").read_text()
-        start = source.index("static VkResult vk_present_processed(")
+        start = source.index("static inline int vk_surface_unavailable(")
         end = source.index("static void vk_swapchain_lost(", start)
         fixture = (Path(__file__).parent / "present_boundary.c").read_text()
         with tempfile.TemporaryDirectory(prefix="rsx-present-") as tmp:

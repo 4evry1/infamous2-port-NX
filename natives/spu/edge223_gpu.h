@@ -50,13 +50,24 @@ typedef struct {
     const uint8_t* ls;                 /* the LS of the job that deferred it (its PUTs bind it) */
     Skin k; uint32_t chunk, IW; int neon;   /* the skinning's call, for skin_cpu_run (blend shapes at 0x41F8) */
     uint8_t* buf; uint32_t len, cap;   /* inputs in LS byte order */
+    spu_egpu_snapshot snapshot;        /* live weights and streams only, never the pose or padding */
     uint32_t o_pal, o_iw, o_in[5], o_static[3];
+    uint32_t blend_count, blend_weight;
+    int blend_candidate, blend_pending, active_tail;
     uint8_t *gpu, *cpu; uint32_t ocap; int have_gpu, have_cpu;
 } EgItem;
 static _Thread_local EgItem t_eg;
 static _Thread_local uint8_t *t_eg_view, *t_eg_save, *t_eg_pre;   /* the test: the view, the cull's save, the spans as deferred */
 /* g_eg_tmat (TEST=2): the test materializes as the console does; g_eg_dbg (P2_DEBUG=n): the first n items' outputs and PUTs */
 static int g_eg_mode, g_eg_test, g_eg_tmat, g_eg_dbg, g_eg_ringtest;
+static int g_eg_blend_direct, g_eg_blend_gpu;
+static int g_eg_cpu_format;
+static int g_eg_pad_blend;
+static int g_eg_tail_blend;
+static int g_eg_snapshot_reuse;
+enum { EDGE_BLEND_MIN_VERTICES = 32, EDGE_BLEND_COUNT_WORD = 30, EDGE_BLEND_WEIGHT_WORD = 31 };
+_Static_assert(SPU_EGPU_HDR_WORDS > EDGE_BLEND_WEIGHT_WORD, "blend header layout");
+static int g_eg_log_capacity;
 static FILE* g_eg_dump;
 static pthread_mutex_t g_eg_mu = PTHREAD_MUTEX_INITIALIZER;
 static unsigned long long g_eg_rec, g_eg_nodefer_trim, g_eg_stale, g_eg_fin[3], g_eg_mat[EGM_N], g_eg_put_odd, g_eg_vtx, g_eg_vbad,
@@ -123,26 +134,99 @@ static EgV eg_renorm(EgV x)
     o.w[3] = eg_canon(eg_fm(x.w[3], F1));
     return o;
 }
-/* vertex v of every stream, skinned (v < n4) and renormalized (renorm, v < n8), as the CPU kernel leaves them; MXCSR CSR_FAST */
-static void eg_vertex(const EgItem* it, uint32_t v, EgV s[5])
+enum { EG_POSITION = 1u, EG_NORMAL = 1u << 4, EG_ALL_STREAMS = (1u << 5) - 1u };
+
+/* A padded lane may name a matrix beyond the converted palette. The
+ * snapshot includes every matrix with nonzero weight, but its bits may
+ * encode non-finite floats. Guest registers and the PUT suffix observe
+ * the SPU results even when no draw consumes this lane. */
+static inline Q eg_snapshot_quad(const uint8_t* src)
 {
+    return V4(eg_be(src), eg_be(src+4), eg_be(src+8), eg_be(src+12));
+}
+
+static inline int eg_active_weights(const uint8_t* pair)
+{
+    return (pair[0] | pair[2] | pair[4] | pair[6]) != 0;
+}
+
+static NOINL void eg_blend_padding(const EgItem* it, uint32_t v, EgV s[5])
+{
+    const uint8_t* pair = it->buf + it->o_iw + 8u*v;
+    Q weights = spu_fm(spu_cuflt(V4(pair[0],pair[2],pair[4],pair[6]),155),
+                       V4(INV255,INV255,INV255,INV255));
+    Q row[3];
+    for (unsigned j=0; j<3; ++j) {
+        const uint8_t* pal = it->buf + it->o_pal + 16*j;
+        Q terms[4];
+        for (unsigned i=0; i<4; ++i)
+            terms[i] = pair[2*i] ? eg_snapshot_quad(pal + 48u*pair[2*i+1]) : V4(0,0,0,0);
+        Q acc = spu_fm(spl(weights,0),terms[0]);
+        acc = spu_fma(spl(weights,1),terms[1],acc);
+        acc = spu_fma(spl(weights,2),terms[2],acc);
+        row[j] = spu_fma(spl(weights,3),terms[3],acc);
+    }
+    const Q translation = V4(row[0]._u32[3],row[1]._u32[3],row[2]._u32[3],0);
+    row[0]._u32[3] = F1;
+    row[1]._u32[3] = row[2]._u32[3] = 0;
+    const Q p = eg_snapshot_quad(it->buf + it->o_in[0] + 16*v);
+    const Q d = eg_snapshot_quad(it->buf + it->o_in[4] + 16*v);
+    Q position = spu_fma(zxy(p),row[2],spu_fma(yzx(p),row[1],spu_fma(p,row[0],translation)));
+    const Q delta = norm_q(cofactor_q(d,row[0],row[1],row[2]));
+    if (v < it->blend_count) {
+        const uint32_t w = it->blend_weight;
+        position = spu_fma_lean(delta,V4(w,w,w,w),position);
+    }
+    memcpy(&s[0],&position,16);
+    memcpy(&s[4],&delta,16);
+}
+
+static inline const uint8_t* eg_stream(const EgItem* it, uint32_t off, uint32_t v)
+{
+    if (it->snapshot.data && v < it->numv) return it->snapshot.data + (off - it->o_iw);
+    return it->buf + off;
+}
+
+/* The selected streams of vertex v, as the CPU kernel leaves them under CSR_FAST. */
+static void eg_vertex(const EgItem* it, uint32_t v, uint32_t streams, EgV s[5])
+{
+    if (!streams) return;
     const uint8_t* b = it->buf;
     memset(s, 0, 5 * sizeof(EgV));
-    if (v < it->n4) s[0] = eg_ld(b + it->o_in[0] + 16 * v);
-    for (uint32_t i = 0; i < it->nst; i++) if (v < it->nn) s[1 + i] = eg_ld(b + it->o_in[1 + i] + 16 * v);
-    if (it->r105 && v < it->nn) s[4] = eg_ld(b + it->o_in[4] + 16 * v);
+    if (g_eg_tail_blend && v >= it->numv && v < it->n4 && it->multi &&
+        (it->blend_count || it->blend_candidate) && it->r105 && it->renorm && !it->nst &&
+        eg_active_weights(b + it->o_iw + 8u*v)) {
+        eg_blend_padding(it,v,s);
+        return;
+    }
+    if ((streams & EG_POSITION) && v < it->n4) s[0] = eg_ld(eg_stream(it,it->o_in[0],v) + 16 * v);
+    const uint32_t directions = streams & (((1u << it->nst) - 1u) << 1);
+    const int normal = it->r105 && ((streams & EG_NORMAL) || (it->blend_count && (streams & EG_POSITION)));
+    if (v < it->nn) {
+        for (uint32_t active = directions; active; active &= active - 1u) {
+            const uint32_t i = (uint32_t)__builtin_ctz(active);
+            s[i] = eg_ld(eg_stream(it,it->o_in[i],v) + 16 * v);
+        }
+        if (normal) s[4] = eg_ld(eg_stream(it,it->o_in[4],v) + 16 * v);
+    }
     if (v < it->n4) {
         EgV q[3];
         if (it->multi) {
-            const uint8_t* bw = b + it->o_iw + 8 * v;
+            const uint8_t* bw = eg_stream(it,it->o_iw,v) + 8 * v;
+            static const uint8_t zero_matrix[48];
+            const uint8_t* matrix[4];
+            uint32_t weight[4];
+            for (int j = 0; j < 4; j++) {
+                weight[j] = g_eg_wt[bw[2 * j]];
+                matrix[j] = bw[2 * j] ? b + it->o_pal + 48 * bw[2 * j + 1] : zero_matrix;
+            }
             for (int x = 0; x < 3; x++)
                 for (int l = 0; l < 4; l++) {
-                    uint32_t m[4];
-                    for (int j = 0; j < 4; j++) m[j] = bw[2 * j] ? eg_be(b + it->o_pal + 48 * bw[2 * j + 1] + 16 * x + 4 * l) : 0;
-                    uint32_t acc = eg_fm(g_eg_wt[bw[0]], m[0]);
-                    acc = eg_fma(g_eg_wt[bw[2]], m[1], acc);
-                    acc = eg_fma(g_eg_wt[bw[4]], m[2], acc);
-                    q[x].w[l] = eg_canon(eg_fma(g_eg_wt[bw[6]], m[3], acc));
+                    const unsigned offset = 16 * x + 4 * l;
+                    uint32_t acc = eg_fm(weight[0], eg_be(matrix[0] + offset));
+                    acc = eg_fma(weight[1], eg_be(matrix[1] + offset), acc);
+                    acc = eg_fma(weight[2], eg_be(matrix[2] + offset), acc);
+                    q[x].w[l] = eg_canon(eg_fma(weight[3], eg_be(matrix[3] + offset), acc));
                 }
         } else {
             const uint32_t ix = b[it->o_iw + v];
@@ -151,15 +235,18 @@ static void eg_vertex(const EgItem* it, uint32_t v, EgV s[5])
         EgV A = q[0], B = q[1], C = q[2];
         const EgV T = { { A.w[3], B.w[3], C.w[3], 0 } };
         A.w[3] = F1; B.w[3] = 0; C.w[3] = 0;
-        const EgV p = s[0];
-        for (int l = 0; l < 4; l++)
-            s[0].w[l] = eg_canon(eg_fma(eg_zxy(p).w[l], C.w[l], eg_fma(eg_yzx(p).w[l], B.w[l], eg_fma(p.w[l], A.w[l], T.w[l]))));
-        for (uint32_t i = 0; i < it->nst; i++) {
-            const EgV x = s[1 + i];
+        if (streams & EG_POSITION) {
+            const EgV p = s[0];
             for (int l = 0; l < 4; l++)
-                s[1 + i].w[l] = eg_canon(eg_fma(eg_zxy(x).w[l], C.w[l], eg_fma(eg_yzx(x).w[l], B.w[l], eg_fm(x.w[l], A.w[l]))));
+                s[0].w[l] = eg_canon(eg_fma(eg_zxy(p).w[l], C.w[l], eg_fma(eg_yzx(p).w[l], B.w[l], eg_fma(p.w[l], A.w[l], T.w[l]))));
         }
-        if (it->r105) {
+        for (uint32_t active = directions; active; active &= active - 1u) {
+            const uint32_t i = (uint32_t)__builtin_ctz(active);
+            const EgV x = s[i];
+            for (int l = 0; l < 4; l++)
+                s[i].w[l] = eg_canon(eg_fma(eg_zxy(x).w[l], C.w[l], eg_fma(eg_yzx(x).w[l], B.w[l], eg_fm(x.w[l], A.w[l]))));
+        }
+        if (normal) {
             EgV d1, d2, d3;
             for (int l = 0; l < 4; l++) {
                 d1.w[l] = eg_fms(eg_yzx(A).w[l], eg_zxy(A).w[l], eg_fm(eg_zxy(C).w[l], eg_yzx(B).w[l]));
@@ -172,9 +259,15 @@ static void eg_vertex(const EgItem* it, uint32_t v, EgV s[5])
         }
     }
     if (it->renorm && v < it->n8) {
-        for (uint32_t i = 0; i < it->nst; i++) s[1 + i] = eg_renorm(s[1 + i]);
-        if (it->r105) s[4] = eg_renorm(s[4]);
+        for (uint32_t active = directions; active; active &= active - 1u) {
+            const uint32_t i = (uint32_t)__builtin_ctz(active);
+            s[i] = eg_renorm(s[i]);
+        }
+        if (normal) s[4] = eg_renorm(s[4]);
     }
+    if ((streams & EG_POSITION) && v < it->blend_count)
+        for (int l = 0; l < 4; ++l)
+            s[0].w[l] = eg_canon(eg_fma(s[4].w[l], it->blend_weight, s[0].w[l]));
 }
 static inline uint32_t eg_pack(EgV v, const uint32_t* scale, const uint32_t* bias)
 {
@@ -206,13 +299,16 @@ static void eg_model_range(EgItem* it, uint32_t lo, uint32_t hi)
     uint8_t* d = it->gpu;
     EgV s[5];
     if (it->fmt == 1) {
+        uint32_t streams = 0;
+        for (int i = 0; i < 3; i++)
+            if (it->src[i] >= 0) streams |= 1u << it->src[i];
         const uint32_t vt = 20 * it->nout;   /* the tail's start */
         uint32_t v0 = lo / 20, v1 = (hi + 19) / 20;
         if (v1 > it->nout) v1 = it->nout;
         if (hi > vt && it->nout && v0 > it->nout - 1) v0 = it->nout - 1;   /* the tail needs the last vertex's n, t */
         uint32_t n = 0, t = 0;
         for (uint32_t v = v0; v < v1 || (hi > vt && v < it->nout); v++) {
-            eg_vertex(it, v, s);
+            eg_vertex(it, v, streams, s);
             const EgV p = eg_src(it, 0, v, s);
             n = eg_pack(eg_src(it, 1, v, s), it->scale, it->bias); t = eg_pack(eg_src(it, 2, v, s), it->scale, it->bias);
             uint8_t* o = d + 20 * v;
@@ -224,7 +320,7 @@ static void eg_model_range(EgItem* it, uint32_t lo, uint32_t hi)
         for (uint32_t a = vt > lo ? vt : lo; a < hi; a++) d[a] = pat[(a - g) & 15];
     } else {
         for (uint32_t v = lo / 12; 12 * v < hi; v++) {
-            eg_vertex(it, v, s);
+            eg_vertex(it, v, EG_POSITION, s);
             for (int l = 0; l < 3; l++) eg_wbe(d + 12 * v + 4 * l, s[0].w[l]);
         }
     }
@@ -260,16 +356,64 @@ static inline uint32_t eg_need(const EgItem* it)
     return (e < it->end ? e : it->end) - it->O;
 }
 /* ------------------------------------------------------------------ the item */
-static void eg_append(EgItem* it, const uint8_t* p, uint32_t n)
+static void eg_reserve(EgItem* it, uint32_t n)
 {
     if (it->len + n > it->cap) {
         it->cap = (it->len + n) * 2 + 4096;
         if (!(it->buf = (uint8_t*)realloc(it->buf, it->cap))) abort();
     }
+}
+static void eg_append(EgItem* it, const uint8_t* p, uint32_t n)
+{
+    eg_reserve(it,n);
     memcpy(it->buf + it->len, p, n);
     it->len += n;
 }
-static void eg_drop(EgItem* it) { it->state = EG_NONE; it->bound = 0; it->pub = 0; it->have_gpu = it->have_cpu = 0; }
+static void eg_drop(EgItem* it)
+{
+    if (it->snapshot.data) spu_egpu_snapshot_release(&it->snapshot);
+    it->snapshot.binding = 0;
+    it->state = EG_NONE; it->bound = 0; it->pub = 0; it->have_gpu = it->have_cpu = 0;
+}
+
+/* Borrow only after matching every live byte. Static attributes may still
+ * be appended at encode time, so publication checks the final layout again. */
+static int eg_take_snapshot(EgItem* it, const uint8_t* ls)
+{
+    if (!it->multi || !it->ls_in[0] || !it->numv || it->numv > it->n4 ||
+        !spu_egpu_resident_enabled()) return 0;
+    const uint32_t pal=4*SPU_EGPU_HDR_WORDS+it->len;
+    uint32_t h[SPU_EGPU_HDR_WORDS]={[1]=1,[2]=it->n4,[3]=it->nn,[5]=it->numv,[7]=pal};
+    const uint8_t *parts[20]={[7]=ls+(it->IW&LSQ)};
+    uint32_t end=pal+8*it->n4;
+    for (unsigned j=0;j<5;j++) if (it->ls_in[j]) {
+        h[8+j]=end/4;
+        parts[8+j]=ls+it->ls_in[j];
+        end+=16*(j ? it->nn : it->n4);
+    }
+    h[28]=end;
+    return spu_egpu_snapshot_take(&it->snapshot,h,it->numv,parts);
+}
+
+/* Keep the same offsets and capacity as the contiguous representation.
+ * The skipped prefix is never read until restored or supplied by the
+ * resident mirror. A suffix includes the final group's active tail lanes. */
+static void eg_append_stream(EgItem* it,const uint8_t* src,uint32_t n,uint32_t width)
+{
+    const uint32_t skip=it->snapshot.data ? width*it->numv : 0;
+    eg_reserve(it,n);
+    if (n>skip) memcpy(it->buf+it->len+skip,src+skip,n-skip);
+    it->len+=n;
+}
+
+static void eg_restore_snapshot(EgItem* it)
+{
+    if (!it->snapshot.data) return;
+    memcpy(it->buf+it->o_iw,it->snapshot.data,8*it->numv);
+    for (unsigned j=0;j<5;j++) if (it->ls_in[j])
+        memcpy(it->buf+it->o_in[j],it->snapshot.data+(it->o_in[j]-it->o_iw),16*it->numv);
+    spu_egpu_snapshot_release(&it->snapshot);
+}
 static uint8_t* eg_tls_ls(uint8_t** slot)
 {
     if (!*slot && !(*slot = (uint8_t*)_aligned_malloc(SPU_LS_SIZE, 64))) abort();
@@ -312,11 +456,12 @@ static void eg_stale(uint8_t* ls, EgItem* it)
 static void eg_materialize(uint8_t* ls, EgItem* it, int why)
 {
     EGADD(g_eg_mat[why], 1); EGADD(g_eg_v_mat, it->n4); if (why == EGM_41F8) EGADD(g_eg_v_41f8, it->n4);
+    if (it->blend_candidate) SPU_EGPU_ADD(blend_materialized, 1);
     if (g_eg_dbg > 0) fprintf(stderr, "[edge-gpu dbg] materialize S 0x%05X numv %u: %s\n", it->S, it->numv, k_egm_name[why]);
     if (g_eg_mode == 1) {
         if (g_eg_test && !g_eg_tmat) {
             eg_merge_spans(ls, ls, it);
-        } else if (why == EGM_41F8) {
+        } else if (why == EGM_41F8 && !it->blend_count) {
             /* right after the skinning (0x41F8 is its next call): the LS still holds the skinning's inputs, the CPU run is exact */
             skin_cpu_run(ls, it->k, it->S, it->n4, it->chunk, it->IW, it->neon);
         } else {
@@ -325,7 +470,7 @@ static void eg_materialize(uint8_t* ls, EgItem* it, int why)
             eg_wt_init();
             EgV s[5];
             for (uint32_t v = 0; v < it->nn; v++) {
-                eg_vertex(it, v, s);
+                eg_vertex(it, v, EG_ALL_STREAMS, s);
                 for (int i = 0; i < 5; i++) {
                     if (!it->ls_in[i] || (i == 0 && v >= it->n4)) continue;
                     for (int l = 0; l < 4; l++) eg_wbe(ls + ((it->ls_in[i] + 16 * v + 4 * l) & LSM), s[i].w[l]);
@@ -336,9 +481,62 @@ static void eg_materialize(uint8_t* ls, EgItem* it, int why)
     }
     eg_drop(it);
 }
-/* 0xD0A8, after the palette conversion and the stack table: 0 = skin now, 1 = deferred (record mode), 2 = deferred, the
- * replay test: skin on the side LS (t_eg_side, a copy of the LS now) */
-static int eg_skin_defer(uint8_t* ls, const Skin* k, uint32_t S, uint32_t numv, uint32_t n4, uint32_t IW, uint32_t chunk, uint32_t sp2, int neon)
+static int eg_next_uses_cpu_blend(const uint8_t* ls, const u128* gpr, const EgItem* it, uint32_t sp2)
+{
+    /* Image 223 returns to 0x5980, decodes the half at descriptor+24 via
+     * 0xE200 and calls 0x41F8 for a positive weight. Only predict normal,
+     * finite positives with the title's conversion constants in place. */
+    const uint32_t descriptor = gpr[85]._u32[0];
+    if (gpr[0]._u32[0] != 0x5980 || gpr[84]._u32[0] != it->S ||
+        (descriptor & 15u) || descriptor < 0xF550 || descriptor > SPU_LS_SIZE - 32u)
+        return 0;
+    /* Eager skin writes and the epilogue must leave the subsequent guest
+     * predicate intact. Accept only the layout with code/constants and the
+     * blend descriptor below all those writes. */
+    const uint32_t descriptor_end = descriptor + 32u;
+    if (it->S < descriptor_end || sp2 < descriptor_end) return 0;
+    const uint32_t half = (uint32_t)ls[descriptor + 24] << 8 | ls[descriptor + 25];
+    if (half < 0x0400 || half >= 0x7C00) return 0;
+    for (int i = 0; i < it->nspan; ++i)
+        if (it->span[i][0] < descriptor_end) return 0;
+    return be32(ls + 0xF500) == 0x80000000u && be32(ls + 0xF520) == 0x70000000u &&
+           be32(ls + 0xF540) == 0x38000000u;
+}
+
+/* 0xD0A8, after palette conversion and stack setup. Return 0 to skin on
+ * the CPU, 1 for deferred GPU work, or 2 for the replay's side store. */
+/* Image 223. Never expose padding as live position data. */
+static int eg_blend_layout(EgItem* it, const uint8_t* ls)
+{
+    it->active_tail = 0;
+    const uint32_t p = it->ls_in[0], d = it->ls_in[4];
+    if (it->numv != it->n4) {
+        /* Even unused lanes feed the last skin group. Active weights need
+         * exact SPU arithmetic for those lanes in the shadow and fallback. */
+        const uint32_t start = it->IW & LSQ;
+        if (!g_eg_pad_blend || !it->multi || !it->numv || it->numv > it->n4 ||
+            it->n4 > SPU_LS_SIZE / 16 || it->n4 != ((it->numv + 3u) & ~3u) ||
+            start > SPU_LS_SIZE - 8u * it->n4) return 0;
+        for (uint32_t v = it->numv; v < it->n4; v++)
+            it->active_tail |= eg_active_weights(ls + start + 8u*v);
+        if (it->active_tail && !g_eg_tail_blend) return 0;
+    }
+    return it->n4 >= EDGE_BLEND_MIN_VERTICES &&
+           it->n4 <= SPU_LS_SIZE / 16 && !(it->n4 & 3u) &&
+           it->r105 && it->renorm && !it->nst && p && d && !((p | d) & 15u) &&
+           (p + 16 * it->n4 <= d || d + 16 * it->nn <= p);
+}
+
+static int eg_blend_matches(const EgItem* it, uint32_t count, uint32_t delta,
+                            uint32_t pos, u128 weight)
+{
+    const uint32_t w = weight._u32[0], mag = w & 0x7fffffffu;
+    return count == it->n4 && pos == it->ls_in[0] && delta == it->ls_in[4] &&
+           mag >= 0x00800000u && mag < 0x7f800000u &&
+           w == weight._u32[1] && w == weight._u32[2] && w == weight._u32[3];
+}
+
+static int eg_skin_defer(uint8_t* ls, const u128* gpr, const Skin* k, uint32_t S, uint32_t numv, uint32_t n4, uint32_t IW, uint32_t chunk, uint32_t sp2, int neon)
 {
     EgItem* it = &t_eg;
     if (!g_eg_mode) return 0;
@@ -346,10 +544,6 @@ static int eg_skin_defer(uint8_t* ls, const Skin* k, uint32_t S, uint32_t numv, 
     if (g_eg_mode == 1 && !g_eg_test && !edge_cull_trim_off()) { EGADD(g_eg_nodefer_trim, 1); return 0; }
     if (!k->multi && n4 > 0x2000) return 0;
     const uint32_t n8 = (numv + 7) & ~7u, nn = k->renorm ? n8 : n4;
-    if (g_eg_mode == 1 && !g_eg_test) {   /* the console: the GPU ring must take the item at its PUT (statics: at most 3 streams) */
-        const uint32_t est = 4 * SPU_EGPU_HDR_WORDS + 48 * (k->maxi + 1) + 8 * n4 + 16 * n4 + 16 * nn * (uint32_t)(k->nst + k->r105) + 48 * n4 + 16 * 12;
-        if (!spu_egpu_ready() || !spu_egpu_room(est)) { EGADD(g_eg_nodefer_ring, 1); return 0; }
-    }
     it->ls = ls; it->k = *k; it->chunk = chunk; it->IW = IW; it->neon = neon; it->S = S; it->numv = numv; it->n4 = n4; it->nn = nn; it->n8 = n8;
     it->multi = k->multi; it->renorm = k->renorm; it->r105 = k->r105; it->nst = (uint32_t)k->nst; it->maxi = k->maxi;
     memset(it->ls_in, 0, sizeof it->ls_in);
@@ -362,10 +556,58 @@ static int eg_skin_defer(uint8_t* ls, const Skin* k, uint32_t S, uint32_t numv, 
     if (k->r105) { it->span[it->nspan][0] = k->s60; it->span[it->nspan++][1] = k->s60 + 16 * nn; }
     it->span[it->nspan][0] = k->scr; it->span[it->nspan++][1] = k->scr + 48 * chunk + (k->scr != sp2 + 176 ? 16 : 0);
     for (int i = 0; i < it->nspan; i++) if (it->span[i][1] > SPU_LS_SIZE) return 0;
+    it->blend_count = it->blend_weight = 0;
+    it->blend_pending = 0;
+    const int predicted = g_eg_blend_direct && g_eg_mode == 1 && eg_next_uses_cpu_blend(ls, gpr, it, sp2);
+    it->blend_candidate = predicted && g_eg_blend_gpu && eg_blend_layout(it, ls);
+    /* Format 255 is provisional. The output dispatcher may turn it into a
+     * supported target. Only decline deferral for the observed unblended
+     * 0x82 shape with no custom kernel. A misprediction just skins eagerly.
+     * Keep eg_hook_9780 authoritative for every deferred segment. */
+    if (g_eg_cpu_format && g_eg_mode == 1 && !predicted && k->r105 && !k->nst &&
+        S <= SPU_LS_SIZE - 0xA8u && ls[S] == 0x82 && ls[S + 4] == 0xff &&
+        !eg_be(ls + S + 0xA4)) {
+        static _Thread_local uint32_t early;
+        if (!(++early & 63u))
+            fprintf(stderr, "[edge-format] worker early=%u\n", early);
+        return 0;
+    }
+    if (predicted && !it->blend_candidate) {
+        static _Thread_local uint64_t saved_bytes;
+        static _Thread_local uint32_t direct_calls;
+        saved_bytes += 48u * (k->maxi + 1u) + (k->multi ? 8u : 1u) * n4 +
+                       16u * ((k->pos ? n4 : 0u) + nn * (uint32_t)(k->nst + k->r105));
+        if ((++direct_calls & 0x3fffu) == 0)
+            fprintf(stderr, "[edge-blend-direct] this worker: %u snapshots, %llu bytes avoided\n",
+                    direct_calls, (unsigned long long)saved_bytes);
+        return 0;
+    }
+    /* A direct CPU blend never needs ring space. Count only candidates that
+     * reached the capacity hint. The actual PUT still checks the allocation. */
+    if (g_eg_mode == 1 && !g_eg_test) {
+        if (!spu_egpu_ready()) return 0;
+        /* eg_ring_pieces: blended float3 has position and S60, no packed
+         * static attributes. The final PUT is authoritative if the prediction
+         * changes or another worker wins the remaining bytes. */
+        const uint32_t shared = 4 * SPU_EGPU_HDR_WORDS + 48 * (k->maxi + 1) + 16 * n4;
+        const uint32_t est = shared + (it->blend_candidate
+            ? (((k->multi ? 8u : 1u) * n4 + 15u) & ~15u) + 16 * nn
+            : 8 * n4 + 16 * nn * (uint32_t)(k->nst + k->r105) + 48 * n4 + 16 * 12);
+        if (!spu_egpu_room(est)) {
+            if (it->blend_candidate) SPU_EGPU_ADD(blend_no_room, 1);
+            const unsigned long long rejected = EGADD(g_eg_nodefer_ring, 1) + 1;
+            enum { EG_ROOM_LOG_INTERVAL = 4096 };
+            if (g_eg_log_capacity && (rejected == 1 || !(rejected % EG_ROOM_LOG_INTERVAL)))
+                fprintf(stderr, "[edge-room] generation=%u early_rejects=%llu estimate_bytes=%u\n",
+                        spu_egpu_gen(), rejected, est);
+            return 0;
+        }
+    }
     it->len = 0;
     it->o_pal = it->len; eg_append(it, ls + k->M, 48 * (k->maxi + 1));
     it->o_iw = it->len;
-    if (k->multi) eg_append(it, ls + (IW & LSQ), 8 * n4);
+    if (g_eg_snapshot_reuse && g_eg_mode == 1) eg_take_snapshot(it,ls);
+    if (k->multi) eg_append_stream(it, ls + (IW & LSQ), 8 * n4,8);
     else {
         uint8_t b[0x2000];
         for (uint32_t v = 0; v < n4; v++) {
@@ -376,7 +618,7 @@ static int eg_skin_defer(uint8_t* ls, const Skin* k, uint32_t S, uint32_t numv, 
     }
     for (int i = 0; i < 5; i++) {
         it->o_in[i] = it->len;
-        if (it->ls_in[i]) eg_append(it, ls + it->ls_in[i], 16 * (i == 0 ? n4 : nn));
+        if (it->ls_in[i]) eg_append_stream(it, ls + it->ls_in[i], 16 * (i == 0 ? n4 : nn),16);
     }
     it->state = EG_SKINNED;
     if (g_eg_dbg > 0) fprintf(stderr, "[edge-gpu dbg] defer S 0x%05X numv %u n4 %u nn %u multi %u renorm %u r105 %u nst %u pos 0x%05X\n", S, numv, n4, nn,
@@ -416,6 +658,10 @@ static int eg_cull_pre(spu_context* ctx)
     t_eg_cull_none = 0;
     if (it->state == EG_NONE) return 0;
     if (it->state != EG_SKINNED) { eg_stale(ctx->ls, it); return 0; }   /* left over from a segment never output */
+    if (it->blend_pending) {
+        eg_materialize(ctx->ls, it, EGM_41F8);
+        return 0;
+    }
     it->state = EG_CULLED;
     if (g_eg_mode != 1) return 0;
     const uint32_t R4 = edge_cull_trim_off() ? 0u : ctx->gpr[4]._u32[0];
@@ -458,7 +704,7 @@ static int eg_hook_9780(spu_context* ctx)
     const uint32_t target = fmt <= 4 ? eg_be(ls + 0x991C + 4 * fmt) : eg_be(ls + S + 0xA4);
     const int t = target == 0x99E8 ? 0 : target == 0x9950 ? 1 : (ls[S] & 0x10) ? 2 : 3;
     EGADD(g_eg_target[t], 1);
-    if (t == 3) { eg_materialize(ctx->ls, it, EGM_KERNEL);   /* (mode 2: counted, dropped) */ }
+    if (t == 3 || (it->blend_count && t != 1)) { eg_materialize(ctx->ls, it, EGM_KERNEL);   /* (mode 2: counted, dropped) */ }
     return 0;
 }
 /* 0x9950 (float3 output, 12 bytes a vertex: x, y, z of each position), a chunk of 0x9780 going on at 0x98B0 */
@@ -491,6 +737,7 @@ static int eg_enc(uint8_t* ls, const Enc* k)
 {
     EgItem* it = &t_eg;
     if (it->state != EG_CULLED) return 0;
+    if (it->blend_count) { eg_materialize(ls, it, EGM_KERNEL); return 0; }
     const uint32_t U[3] = { k->U1, k->U2, k->U3 };
     if (k->n2 > it->n4) { eg_materialize(ls, it, EGM_ENC_RANGE);   /* (mode 2: counted, dropped) */ return 0; }
     for (int i = 0; i < 3; i++) {
@@ -528,6 +775,15 @@ static int eg_hook_41F8(spu_context* ctx)
 {
     EgItem* it = &t_eg;
     if (it->state == EG_SKINNED) eg_dbg_outside(ctx->ls, it, "0x41F8");
+    /* Leave the prologue in charge of the actual addresses and signed weight.
+     * Refuse a second pass or a changed descriptor before its first read. */
+    if (it->state == EG_SKINNED && it->blend_candidate && !it->blend_pending && !it->blend_count &&
+        it->ls == ctx->ls && ctx->gpr[3]._u32[0] == it->S && it->S <= SPU_LS_SIZE - 0x70 &&
+        eg_be(ctx->ls + it->S + 0x5C) == it->ls_in[0] &&
+        eg_be(ctx->ls + it->S + 0x60) == it->ls_in[4]) {
+        it->blend_pending = 1;
+        return 0;
+    }
     if (it->state == EG_SKINNED || it->state == EG_CULLED) { eg_materialize(ctx->ls, it, EGM_41F8);   /* (mode 2: counted, dropped) */ }
     return 0;
 }
@@ -558,6 +814,7 @@ static void eg_finish(EgItem* it)
     }
     EGADD(g_eg_fin[it->fmt], 1); EGADD(g_eg_v_fin, it->n4);
     if (g_eg_dump && it->have_cpu) {
+        eg_restore_snapshot(it);
         uint32_t h[48];
         memset(h, 0, sizeof h);
         h[0] = 0x31574745u;   /* 'EGW1' */
@@ -579,43 +836,94 @@ static void eg_finish(EgItem* it)
 /* ------------------------------------------------------------------ the console (P3): the ring, the stamp, the materializer */
 /* the item into the GPU ring (edge_slots.comp's header, then its inputs, each at 16 bytes) and the table; the stamp into the LS
  * at its first vertex, which the PUT now carries. 0 = no room or no table entry (the caller PUTs the model's bytes). */
-static uint32_t eg_put_piece(uint8_t* p, uint32_t base, uint32_t* at, const uint8_t* src, uint32_t n)
+#include "edge_upload.h"
+#ifdef __SWITCH__
+#include <hz_pose_link.h>
+#endif
+static uint32_t eg_put_piece(eg_upload_plan* plan, uint8_t* p, uint32_t base, uint32_t* at, const uint8_t* src, uint32_t n)
 {
     const uint32_t a = (*at + 15u) & ~15u;
+    if (plan) eg_upload_append(plan, a, src, n);
     if (p) memcpy(p + a, src, n);
     *at = a + n;
     return base + a;   /* the byte offset in the ring */
 }
-static uint32_t eg_ring_pieces(const EgItem* it, uint8_t* p, uint32_t base, uint32_t h[SPU_EGPU_HDR_WORDS])
+static uint32_t eg_ring_pieces(const EgItem* it, uint8_t* p, uint32_t base, uint32_t h[SPU_EGPU_HDR_WORDS], eg_upload_plan* plan)
 {
     uint32_t at = 4 * SPU_EGPU_HDR_WORDS;
     const uint8_t* b = it->buf;
     memset(h, 0, 4 * SPU_EGPU_HDR_WORDS);
-    h[0] = it->fmt; h[1] = it->multi | it->renorm << 1 | it->r105 << 2 | it->nst << 4; h[2] = it->n4; h[3] = it->nn; h[4] = it->n8;
-    h[5] = it->fmt == 1 ? it->nout : (it->end - it->O) / 12;
-    h[6] = eg_put_piece(p, base, &at, b + it->o_pal, 48 * (it->maxi + 1)) / 4;
-    h[7] = eg_put_piece(p, base, &at, b + it->o_iw, it->multi ? 8 * it->n4 : it->n4);
-    h[8] = eg_put_piece(p, base, &at, b + it->o_in[0], 16 * it->n4) / 4;
-    for (uint32_t i = 0; i < it->nst; i++) h[9 + i] = eg_put_piece(p, base, &at, b + it->o_in[1 + i], 16 * it->nn) / 4;
-    if (it->r105) h[12] = eg_put_piece(p, base, &at, b + it->o_in[4], 16 * it->nn) / 4;
-    for (int i = 0; i < 3; i++) {
-        h[14 + i] = it->fmt == 1 ? (uint32_t)it->src[i] : 0;
-        if (it->fmt == 1 && it->src[i] < 0) h[17 + i] = eg_put_piece(p, base, &at, b + it->o_static[i], 16 * it->nout) / 4;
+    const int packed = it->fmt == 1;
+    /* Only a blended float3 consumes a normal. Ordinary float3 stays compact. */
+    h[0] = it->fmt;
+    h[1] = it->multi | (packed ? it->renorm << 1 | it->r105 << 2 | it->nst << 4 : 0u);
+    h[2] = it->n4; h[3] = it->nn; h[4] = it->n8;
+    h[5] = packed ? it->nout : (it->end - it->O) / 12;
+    h[6] = eg_put_piece(plan, p, base, &at, b + it->o_pal, 48 * (it->maxi + 1)) / 4;
+    h[7] = eg_put_piece(plan, p, base, &at, b + it->o_iw, it->multi ? 8 * it->n4 : it->n4);
+    h[8] = eg_put_piece(plan, p, base, &at, b + it->o_in[0], 16 * it->n4) / 4;
+    if (packed) {
+        for (uint32_t i = 0; i < it->nst; i++) h[9 + i] = eg_put_piece(plan, p, base, &at, b + it->o_in[1 + i], 16 * it->nn) / 4;
+        if (it->r105) h[12] = eg_put_piece(plan, p, base, &at, b + it->o_in[4], 16 * it->nn) / 4;
+        for (int i = 0; i < 3; i++) {
+            h[14 + i] = (uint32_t)it->src[i];
+            if (it->src[i] < 0) h[17 + i] = eg_put_piece(plan, p, base, &at, b + it->o_static[i], 16 * it->nout) / 4;
+        }
     }
     for (int i = 0; i < 4; i++) { h[20 + i] = it->scale[i]; h[24 + i] = it->bias[i]; }
-    h[28] = (at + 15u) & ~15u;   /* the item's bytes from its header on (eg_ring_materialize's copy; the shader reads 0..27) */
+    if (!packed && it->blend_count) {
+        h[1] |= (it->renorm << 1) | (it->r105 << 2);
+        h[12] = eg_put_piece(plan, p, base, &at, b + it->o_in[4], 16 * it->nn) / 4;
+        h[EDGE_BLEND_COUNT_WORD] = it->blend_count;
+        h[EDGE_BLEND_WEIGHT_WORD] = it->blend_weight;
+    }
+    h[28] = (at + 15u) & ~15u;   /* the item's bytes from its header on (eg_ring_materialize's copy; the shader reads 0..27 and 30..31) */
     return h[28];
 }
-static int eg_publish(uint8_t* ls, EgItem* it, spu_egpu_item* out)
+static int eg_publish(uint8_t* ls, EgItem* it, spu_egpu_item* out, uint32_t lo, uint32_t hi)
 {
     uint32_t h[SPU_EGPU_HDR_WORDS], woff = 0, gen = 0;
-    const uint32_t bytes = eg_ring_pieces(it, NULL, 0, h);
-    uint8_t* p = spu_egpu_alloc(bytes, &woff, &gen);
-    if (!p) return 0;
-    eg_ring_pieces(it, p, 4 * woff, h);
-    memcpy(p, h, sizeof h);
+    const int batch = hi > lo;
+    eg_upload_plan plan;
+    plan.pieces = plan.count = 0;
+    const uint32_t bytes = eg_ring_pieces(it, NULL, 0, h, batch ? &plan : NULL);
+    int stored = 0;
+    if (spu_egpu_resident_enabled()) {
+        const uint8_t* parts[20] = { [6] = it->buf + it->o_pal, [7] = it->buf + it->o_iw };
+        for (unsigned j = 0; j < 5; j++) if (h[8+j]) parts[8+j] = it->buf + it->o_in[j];
+        for (unsigned j = 0; j < 3; j++) if (h[17+j]) parts[17+j] = it->buf + it->o_static[j];
+        if (it->snapshot.data)
+            stored = spu_egpu_snapshot_store(&it->snapshot,h,it->numv,parts,&woff,&gen);
+        if (!stored) {
+            eg_restore_snapshot(it);
+            stored = spu_egpu_store_after_probe(h, it->numv, parts, &woff, &gen, &it->snapshot);
+        }
+    }
+    if (!stored) {
+        eg_restore_snapshot(it);
+        uint8_t* p = spu_egpu_alloc(bytes, &woff, &gen);
+        if (!p) {
+            if (batch) spu_egpu_revoke_range(lo, hi, 0);
+            return 0;
+        }
+        if (batch && plan.pieces <= EG_UPLOAD_MAX) {
+            eg_upload_copy(&plan, p, 4 * woff, h);
+            spu_egpu_upload_stats(plan.pieces, plan.count);
+        } else {
+            eg_ring_pieces(it, p, 4 * woff, h, NULL);
+        }
+        memcpy(p, h, sizeof h);
+    }
     spu_egpu_item gi = { .ea0 = it->ea0, .need = it->need, .fmt = it->fmt, .numv = it->numv, .hdr = woff, .gen = gen };
-    if (!spu_egpu_publish(&gi)) return 0;
+    if (!(batch ? spu_egpu_publish_put(&gi, lo, hi) : spu_egpu_publish(&gi))) return 0;
+#ifdef __SWITCH__
+    if (hz_link_enabled) hz_link_palette(gi.seq,it->buf+it->o_pal,it->maxi+1);
+#endif
+    if (it->blend_count) {
+        SPU_EGPU_ADD(blend_published, 1);
+        SPU_EGPU_ADD(blend_vertices, it->blend_count);
+        SPU_EGPU_ADD(blend_bytes, bytes);
+    }
     uint8_t st[16];
     spu_egpu_stamp(gi.seq, st);
     memcpy(ls + it->O, st, 16);
@@ -638,7 +946,8 @@ static void eg_ring_materialize(const spu_egpu_item* gi, const uint8_t* ring, ui
     uint32_t rb = 0;   /* what the header's ring offsets are relative to in m.buf */
     if (bytes >= sizeof h && bytes <= (64u << 20)) {
         if (ccap < bytes) { ccap = bytes + 4096; if (!(copy = (uint8_t*)realloc(copy, ccap))) abort(); }
-        memcpy(copy, ring + base, bytes);
+        if (h[29]) spu_egpu_unpack_resident(h, ring, base, copy, gi->numv);
+        else memcpy(copy, ring + base, bytes);
         m.buf = copy;
         rb = base;
     } else m.buf = (uint8_t*)ring;   /* (an item without its size: read in place) */
@@ -648,6 +957,8 @@ static void eg_ring_materialize(const spu_egpu_item* gi, const uint8_t* ring, ui
     m.o_pal = EG_RB(4 * h[6]); m.o_iw = EG_RB(h[7]);
     for (int i = 0; i < 5; i++) m.o_in[i] = EG_RB(4 * h[8 + i]);
     for (int i = 0; i < 3; i++) { m.src[i] = (int)h[14 + i]; m.o_static[i] = EG_RB(4 * h[17 + i]); }
+    m.blend_count = h[EDGE_BLEND_COUNT_WORD];
+    m.blend_weight = h[EDGE_BLEND_WEIGHT_WORD];
 #undef EG_RB
     for (int i = 0; i < 4; i++) { m.scale[i] = h[20 + i]; m.bias[i] = h[24 + i]; }
     m.O = 0; m.need = gi->need;
@@ -668,9 +979,10 @@ static void eg_ring_test(uint8_t* ls, EgItem* it)
     uint8_t keep[16];
     memcpy(keep, ls + it->O, 16);
     spu_egpu_item pub, got;
-    int ok = eg_publish(ls, it, &pub);
-    if (!ok) { spu_egpu_frame(); ok = eg_publish(ls, it, &pub); }   /* the replay has no renderer frames: a full region turns over */
+    int ok = eg_publish(ls, it, &pub, 0, 0);
+    if (!ok) { spu_egpu_frame(); ok = eg_publish(ls, it, &pub, 0, 0); }   /* the replay has no renderer frames: a full region turns over */
     if (!ok || !spu_egpu_find(it->ea0, &got) || got.seq != pub.seq) { EGADD(g_eg_rt_skip, 1); memcpy(ls + it->O, keep, 16); return; }
+    eg_restore_snapshot(it); /* the replay compares a fully contiguous wire image */
     if (!spu_egpu_stamp_ok(&got, ls + it->O)) EGADD(g_eg_rt_bad, 1);
     if (tcap < it->need + 64) { tcap = it->need + 4096; if (!(tmp = (uint8_t*)realloc(tmp, tcap))) abort(); }
     memset(tmp, 0xA5, it->need);
@@ -714,10 +1026,14 @@ static void eg_put(spu_context* spu, uint32_t lsa, uint32_t ea, uint32_t size)
     if (g_eg_dbg > 0 && it->state == EG_OUT && it->fmt == 1 && spu->ls == it->ls && __atomic_fetch_sub(&g_eg_dbg, 1, __ATOMIC_RELAXED) > 0)
         fprintf(stderr, "[edge-gpu dbg]   PUT lsa 0x%05X ea 0x%08X size 0x%X (item O 0x%05X end 0x%05X done 0x%X)\n", lsa, ea, size, it->O, it->end, it->done);
     /* the console: an older item this PUT overwrites is found no more (a later output may leave its stamp alone) */
-    eg_revoke_put_range(ea, size, it->state == EG_OUT && spu->ls == it->ls && it->bound && it->pub ? it->pseq : 0);
-    if (it->state != EG_OUT || spu->ls != it->ls) return;   /* (a job's image_id is the job manager's; resident_ovl is ours) */
+    const int output = it->state == EG_OUT && spu->ls == it->ls;
     const uint32_t lo = lsa & LSM, hi = lo + size;
-    if (hi <= it->O || lo >= it->end) return;            /* another PUT: the indexes, the command block */
+    const int vertex = output && hi > it->O && lo < it->end;
+    const int stamp = vertex && lo <= it->O && hi >= it->O + 16 && it->need >= 16;
+    const int batch = stamp && !it->bound && g_eg_mode == 1 && !g_eg_test &&
+                      ea + size > ea && spu_egpu_put_batch();
+    if (!batch) eg_revoke_put_range(ea, size, output && it->bound && it->pub ? it->pseq : 0);
+    if (!vertex) return;
     if (lo < (it->O & ~15u) || hi > it->O + it->need) EGADD(g_eg_put_odd, 1);
     const uint32_t a0 = lo > it->O ? lo : it->O, a1 = hi < it->end ? hi : it->end;
     EGADD(g_eg_put_n, 1);
@@ -731,11 +1047,12 @@ static void eg_put(spu_context* spu, uint32_t lsa, uint32_t ea, uint32_t size)
             /* the console: the item goes to the GPU when its first PUT carries the stamp quad (the rest of its PUTs follow on at
              * the same distance: checked below); anything else gets the model's bytes */
             spu_egpu_item gi;
-            if (lo <= it->O && hi >= it->O + 16 && it->need >= 16 && eg_publish(spu->ls, it, &gi)) {
+            if (stamp && eg_publish(spu->ls, it, &gi, batch ? ea : 0, batch ? ea + size : 0)) {
                 EGADD(g_eg_pub, 1);
                 it->pub = 1; it->pseq = gi.seq; it->npr = 0;
             } else {
                 EGADD(g_eg_pub_cpu, 1);
+                if (it->blend_count) SPU_EGPU_ADD(blend_put_cpu, 1);
                 eg_model_range(it, 0, it->need);
                 memcpy(spu->ls + it->O, it->gpu, it->need);
             }
@@ -802,6 +1119,7 @@ static void eg_report(void)
         fprintf(stderr, "[edge-gpu] console: not deferred (no ring room) %llu; published %llu; the model's bytes PUT instead %llu\n",
                 g_eg_nodefer_ring, g_eg_pub, g_eg_pub_cpu);
     }
+    if (g_eg_blend_gpu && g_eg_test) spu_egpu_report();
     if (g_eg_dump) fflush(g_eg_dump);
 }
 /* the edge_entry wrapper around a kernel's call */
@@ -818,6 +1136,23 @@ static void eg_register(void)
     g_eg_mode = e ? atoi(e) : 0;
     if (g_eg_mode < 0 || g_eg_mode > 2) g_eg_mode = 0;
     if (!g_eg_mode) return;
+    const char* direct = getenv("PS3_EDGE_BLEND_DIRECT");
+    const char* log_capacity = getenv("PS3RECOMP_EDGE_GPUSKIN_LOG");
+    g_eg_log_capacity = log_capacity && strcmp(log_capacity, "1") == 0;
+    g_eg_blend_direct = direct && strcmp(direct, "1") == 0;
+    const char* cpu_format = getenv("PS3_EDGE_CPU_FORMAT");
+    g_eg_cpu_format = cpu_format && !strcmp(cpu_format, "1");
+    const char* pad_blend = getenv("PS3_EDGE_PAD_BLEND");
+    g_eg_pad_blend = pad_blend && !strcmp(pad_blend, "1");
+    const char* tail_blend = getenv("PS3_EDGE_TAIL_BLEND");
+    g_eg_tail_blend = g_eg_pad_blend && tail_blend && !strcmp(tail_blend, "1");
+    const char* snapshot = getenv("PS3_EDGE_SNAPSHOT_REUSE");
+    g_eg_snapshot_reuse = snapshot && !strcmp(snapshot,"1");
+    if (g_eg_snapshot_reuse) fprintf(stderr, "[edge-snapshot] PS3_EDGE_SNAPSHOT_REUSE=1 exact live streams\n");
+    if (g_eg_tail_blend) fprintf(stderr, "[edge-blend] exact tail enabled\n");
+    if (g_eg_pad_blend) fprintf(stderr, "[edge-blend] zero-weight padding enabled\n");
+    if (g_eg_blend_direct)
+        fprintf(stderr, "[edge-blend-direct] CPU fallback enabled for blend inputs\n");
     const char* t = getenv("PS3RECOMP_EDGE_GPUSKIN_TEST");
     g_eg_test = g_eg_mode == 1 && t && (t[0] == '1' || t[0] == '2' || t[0] == '3');
     g_eg_tmat = g_eg_test && t[0] == '2';

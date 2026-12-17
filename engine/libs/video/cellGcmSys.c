@@ -18,6 +18,8 @@
 #include "../../runtime/platform/win32_compat.h"
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_write32 (translate + byte-swap, OOB-safe) */
 #include "../../runtime/memory/vm.h"    /* VM_HLE_INJECT_BASE */
+#include "gcm_publish_label.h"
+
 #include "../../runtime/spu/spu_coherency.h" /* lock-line bookkeeping for the blit row copy */
 #include "rsx_commands.h"                    /* rsx_state, rsx_process_command_buffer */
 #include "../../include/ps3emu/guest_call.h" /* g_ps3_guest_caller for direct handler dispatch */
@@ -533,7 +535,7 @@ s32 cellGcmInit(u32 cmdSize, u32 ioSize, u32 ioAddress)
       g_spu_put_rsx_hook = (pd && *pd == '0') ? NULL : gcm_spu_put_is_rsx;
 #ifndef _WIN32
       { extern void (*g_spu_atomic_put_hook)(u32 ea, u32 size);   /* (rhash) spu_channels.c, hunk A */
-        g_spu_atomic_put_hook = (rsx_wt_mode() || rsx_wt_tex_mode()) ? rsx_wt_note_write_slow : NULL; }   /* (texstamps) */
+        g_spu_atomic_put_hook = (rsx_wt_mode() || rsx_wt_tracking_active()) ? rsx_wt_note_write_slow : NULL; }
 #endif
       /* (perf17) PS3RECOMP_SPU_PUT_INLINE (default 1): the test inline against
        * the mappings' interval; 0 = the hook call for every PUT, as m17 */
@@ -2526,7 +2528,7 @@ void gcm_split_run(u32 kind, u32 a, u32 b, u32 c)
     rsx_hash_epoch_bump(RSX_HE_SPLIT);   /* (rhash) every action here is a guest-visible effect */
     switch (kind) {
     case RSX_SPLIT_ACT_WORD: gcm_word_effects(a >> 13, a & 0x1FFCu, b, c); break;
-    case RSX_SPLIT_ACT_SEMA: vm_write32(a, b); gcm_sema_kick_if(a, 4u); break;   /* (critic) */
+    case RSX_SPLIT_ACT_SEMA: hz_gcm_publish_label(a, b); gcm_sema_kick_if(a, 4u); break;   /* (critic) */
     case RSX_SPLIT_ACT_FLIP: gcm_flip_word_effects(a); break;
     default: break;
     }
@@ -2983,7 +2985,7 @@ walk_more:
                     if (m == 0x64u)      s_sema_offset = v;
                     else if (m == 0x6Cu) {
                         if (split) rsx_split_act(RSX_SPLIT_ACT_SEMA, la, v, 0);   /* (rsx-par) behind the draws before it */
-                        else vm_write32(la, v);
+                        else hz_gcm_publish_label(la, v);
                     }
                     else if (m == 0x68u && vm_read32(la) != v) {
             /* GCM_SEMA_ACQUIRE=1 makes ACQUIRE actually block, which is what

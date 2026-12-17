@@ -18,6 +18,9 @@
 // This translation unit must not include the SDK device or Vulkan-Hpp: the LSFG wrappers define
 // their own vk:: types.
 #include "lsfg_context.h"
+#ifdef __SWITCH__
+#include <hz_input_probe.h>
+#endif
 #include "hz_wsi_diag.h"
 
 #include <algorithm>
@@ -26,6 +29,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -42,6 +46,7 @@
 
 #include "frame_history.h"
 #include "output_sequence.h"
+#include "pause_direct.h"
 
 namespace rsx::lsfg {
 namespace {
@@ -193,6 +198,31 @@ struct FrameSlot {
   std::vector<std::unique_ptr<CopySlot>> copies;
 };
 
+// The SDK records immediately from const vector references. The serialized
+// presenter can reuse these two lists after each SDK call returns.
+class ImageBarrierLists {
+ public:
+  ImageBarrierLists() {
+    before_.reserve(kBarriersPerList);
+    after_.reserve(kBarriersPerList);
+  }
+
+  const std::vector<vk::Barrier>& Before(std::initializer_list<vk::Barrier> barriers) {
+    before_.assign(barriers);
+    return before_;
+  }
+
+  const std::vector<vk::Barrier>& After(std::initializer_list<vk::Barrier> barriers) {
+    after_.assign(barriers);
+    return after_;
+  }
+
+ private:
+  static constexpr size_t kBarriersPerList = 2;
+  std::vector<vk::Barrier> before_;
+  std::vector<vk::Barrier> after_;
+};
+
 // The backend context for one connection, from Configure to Reset.
 class BackendConnection {
  public:
@@ -336,7 +366,7 @@ class LsfgProcessor final {
   VkResult PresentFrame(const VkPresentInfoKHR& original_present_info, uint64_t guest_frame_serial,
                         bool interpolation_allowed);
   VkResult PresentInterpolated(const VkPresentInfoKHR& original_present_info, bool should_generate,
-                               uint32_t source_index);
+                               bool prioritize_action, uint32_t source_index);
   VkResult SubmitCapture(FrameSlot& slot, uint32_t image_index, uint32_t source_index,
                          bool should_generate, std::vector<VkSemaphore> original_waits);
   VkResult SubmitCopyAndPresent(CopySlot& slot, const VkPresentInfoKHR& original,
@@ -353,7 +383,8 @@ class LsfgProcessor final {
   // Logs and terminates: GPU work may still be pending, so nothing is destroyed.
   [[noreturn]] void FailFatally(const char* reason, VkResult result) const noexcept;
 
-  VkResult PresentToQueue(const VkPresentInfoKHR& info) const;
+  VkResult PresentToQueue(const VkPresentInfoKHR& info, const char* phase,
+                          uint64_t* queue_ns = nullptr) const;
 
   const DeviceContext context_;
   // The logger the wiring injected, captured for the fatal path used from deep inside a frame.
@@ -367,7 +398,10 @@ class LsfgProcessor final {
   std::vector<std::unique_ptr<FrameSlot>> slots_;
   // Valid only while a connection exists; cleared on reset so it can never be used afterwards.
   const vk::Vulkan* vulkan_ = nullptr;
+  ImageBarrierLists barriers_;
   FrameHistory history_;
+  OutputPacing pacing_{context_.options.pacing};
+  PauseDirect pause_direct_;
   Counters counters_;
   Clock::time_point last_real_frame_time_{};
   uint64_t submitted_dispatches_ = 0;
@@ -530,6 +564,8 @@ bool LsfgProcessor::ConfigureConnection(const Description& description) {
   }
 
   history_.Reset();
+  pacing_ = OutputPacing(context_.options.pacing);
+  pause_direct_ = {};
   counters_ = Counters{};
   submitted_dispatches_ = 0;
   has_last_real_frame_time_ = false;
@@ -543,6 +579,15 @@ bool LsfgProcessor::ConfigureConnection(const Description& description) {
                 description.swapchain_extent.height,
                 unsigned(description.swapchain_images->size()));
   Log(line);
+  if (pacing_.adaptive()) {
+    std::snprintf(line, sizeof(line),
+                  "[LSFG-pacing] mode=%s slow_ms=%u consecutive=%u burst=%u warmup=%u",
+                  pacing_.name(), unsigned(OutputPacing::kSlowRestoreNs / 1000000),
+                  OutputPacing::kRequiredStalls, OutputPacing::kDirectFrames, kAcceptedFramesPerWarmup);
+    Log(line);
+  } else if (pacing_.enabled()) {
+    Log("[LSFG-pacing] mode=real diagnostic: original images only");
+  }
   return true;
 }
 
@@ -550,7 +595,18 @@ VkResult LsfgProcessor::Present(const VkPresentInfoKHR& original_present_info,
                                               uint64_t guest_frame_serial,
                                               bool interpolation_allowed) {
   try {
-    return PresentFrame(original_present_info, guest_frame_serial, interpolation_allowed);
+    const VkResult result = PresentFrame(original_present_info, guest_frame_serial, interpolation_allowed);
+    if (pacing_.Finish(result == VK_SUCCESS)) {
+      const auto& c = pacing_.counts();
+      char line[256];
+      std::snprintf(line, sizeof(line),
+                    "[LSFG-pacing] mode=%s frames=%llu restores=%llu slow=%llu triggers=%llu direct=%llu resumes=%llu",
+                    pacing_.name(), (unsigned long long)c.frames, (unsigned long long)c.restores,
+                    (unsigned long long)c.slow, (unsigned long long)c.triggers, (unsigned long long)c.direct,
+                    (unsigned long long)c.resumes);
+      Log(line);
+    }
+    return result;
   } catch (const std::exception& error) {
     FailFatally(error.what(), VK_ERROR_UNKNOWN);
   } catch (...) {
@@ -592,12 +648,37 @@ VkResult LsfgProcessor::PresentFrame(const VkPresentInfoKHR& original_present_in
                                                  stopwatch.started().time_since_epoch())
                                                  .count());
 
-  // Exactly one Observe per frame, before anything can be submitted for it.
+  // Exactly one history decision per frame, before anything can be submitted for it.
+#ifdef __SWITCH__
+  const bool direct_action = interpolation_allowed && guest_frame_serial && hz_action_direct_frame();
+  const bool paused_guest = context_.options.pause_direct && interpolation_allowed &&
+                            guest_frame_serial && hz_input_enabled() && hz_input_paused();
+  const bool direct_pause = pause_direct_.Observe(
+      guest_frame_serial, paused_guest ? uint32_t(hz_input_stamp() >> 32) : 0,
+      paused_guest ? hz_pause_epoch() : 0);
+#else
+  const bool direct_action = false;
+  const bool direct_pause = false;
+#endif
+#ifdef __SWITCH__
+  const bool early_action = pacing_.adaptive() && hz_action_real_frame();
+  const bool priority = early_action || (pacing_.adaptive() && hz_input_paused());
+#else
+  const bool priority = false;
+#endif
+  const bool pacing_direct = pacing_.Begin(guest_frame_serial, now_milliseconds,
+                                            interpolation_allowed && !direct_action && !direct_pause, priority);
+  // Use the existing direct-action history rule. It keeps capture parity
+  // and requires two fresh source dispatches before interpolation resumes.
+  const bool direct = direct_action || direct_pause || pacing_direct;
   const PresentationPlan plan =
-      history_.Observe(guest_frame_serial, interpolation_allowed, now_milliseconds);
+      history_.Observe(guest_frame_serial, interpolation_allowed, now_milliseconds, direct);
 
   if (plan.decision == PresentationDecision::kPassthrough) {
-    const VkResult result = PresentToQueue(original_present_info);
+    const VkResult result = PresentToQueue(original_present_info,
+        direct_pause ? "lsfg-pause-direct-present" :
+        direct_action ? "lsfg-action-direct-present" :
+        pacing_direct ? "lsfg-pacing-real-present" : "lsfg-passthrough");
     const bool is_presented = result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR;
     if (is_presented) {
       counters_.bypasses += 1;
@@ -609,7 +690,7 @@ VkResult LsfgProcessor::PresentFrame(const VkPresentInfoKHR& original_present_in
     // keeps the continuous-motion baseline. UI, inactive and stale frames all break the motion the
     // interval mean describes.
     const bool is_repeated_accepted_serial =
-        is_presented && interpolation_allowed && guest_frame_serial != 0 &&
+        is_presented && !direct && interpolation_allowed && guest_frame_serial != 0 &&
         history_.has_accepted_serial() && guest_frame_serial == history_.last_accepted_serial();
     if (!is_repeated_accepted_serial) {
       has_last_real_frame_time_ = false;
@@ -617,8 +698,14 @@ VkResult LsfgProcessor::PresentFrame(const VkPresentInfoKHR& original_present_in
     return result;
   }
 
-  const bool should_generate = plan.decision == PresentationDecision::kGenerate;
-  const VkResult result = PresentInterpolated(original_present_info, should_generate,
+  const bool continuous = plan.decision == PresentationDecision::kGenerate;
+#ifdef __SWITCH__
+  const bool prioritize_action = continuous && (early_action || hz_action_real_frame());
+#else
+  const bool prioritize_action = false;
+#endif
+  const bool should_generate = continuous && !prioritize_action;
+  const VkResult result = PresentInterpolated(original_present_info, should_generate, prioritize_action,
                                               uint32_t(plan.source_index));
   const bool is_presented = result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR;
   if (!is_presented) {
@@ -642,7 +729,7 @@ VkResult LsfgProcessor::PresentFrame(const VkPresentInfoKHR& original_present_in
   }
   last_real_frame_time_ = stopwatch.started();
   has_last_real_frame_time_ = true;
-  if (!should_generate) {
+  if (!continuous) {
     counters_.capture_warmups += 1;
   }
   counters_.processing_total_ms += stopwatch.ElapsedMilliseconds();
@@ -652,20 +739,35 @@ VkResult LsfgProcessor::PresentFrame(const VkPresentInfoKHR& original_present_in
   return result;
 }
 
-VkResult LsfgProcessor::PresentToQueue(const VkPresentInfoKHR& info) const {
+VkResult LsfgProcessor::PresentToQueue(const VkPresentInfoKHR& info, const char* phase,
+                                      uint64_t* queue_ns) const {
+  hz_wsi_phase(phase);
   VkResult presented = VK_SUCCESS;
+#ifdef __SWITCH__
+  const uint64_t start_ns = hz_input_enabled() ? hz_input_now_ns() : 0;
+#endif
   const VkResult reached = context_.with_queue([&](VkQueue queue) {
     hz_wsi_begin();
+    const uint64_t queued_at = queue_ns ? NowNs() : 0;
     presented = vulkan_->df().QueuePresentKHR(queue, &info);
+    if (queue_ns) *queue_ns = NowNs() - queued_at;
+    if (presented == VK_ERROR_OUT_OF_DATE_KHR && hz_wsi_session_closed())
+      presented = VK_ERROR_SURFACE_LOST_KHR;
     if (presented != VK_SUCCESS)
       hz_wsi_report("vkQueuePresentKHR(LSFG)", int(presented), "return-to-renderer");
     return presented;
   });
-  return reached != VK_SUCCESS ? reached : presented;
+  hz_wsi_phase("idle");
+  const VkResult result = reached != VK_SUCCESS ? reached : presented;
+#ifdef __SWITCH__
+  if (start_ns) hz_input_queue_image(phase, start_ns, (int)result,
+      info.swapchainCount == 1 && info.pImageIndices ? info.pImageIndices[0] : UINT32_MAX);
+#endif
+  return result;
 }
 
 VkResult LsfgProcessor::PresentInterpolated(
-    const VkPresentInfoKHR& original_present_info, bool should_generate, uint32_t source_index) {
+    const VkPresentInfoKHR& original_present_info, bool should_generate, bool prioritize_action, uint32_t source_index) {
   const uint32_t image_index = original_present_info.pImageIndices[0];
   FrameSlot& slot = *slots_[size_t(image_index) % slots_.size()];
 
@@ -688,7 +790,7 @@ VkResult LsfgProcessor::PresentInterpolated(
   capture_present.waitSemaphoreCount = 1;
   if (!should_generate) {
     // Warmup: the capture was recorded and dispatched, the real image is presented as it is.
-    return PresentToQueue(capture_present);
+    return PresentToQueue(capture_present, prioritize_action ? "lsfg-action-real-present" : "lsfg-warmup-present");
   }
 
   const VkImage real_source = connection_->source_image(source_index);
@@ -697,7 +799,7 @@ VkResult LsfgProcessor::PresentInterpolated(
     // acquire one image after the preceding present, as required by the Horizon WSI.
     const uint64_t generated_start = index == 0 ? 0u : NowNs();
     const VkResult presented = index == 0
-        ? PresentToQueue(capture_present)
+        ? PresentToQueue(capture_present, "lsfg-first-generated-present")
         : SubmitCopyAndPresent(*slot.copies[index - 1], original_present_info,
                                connection_->destination_image(index), real_source);
     if (index != 0) {
@@ -726,7 +828,9 @@ VkResult LsfgProcessor::PresentInterpolated(
 VkResult LsfgProcessor::SubmitCapture(FrameSlot& slot, uint32_t image_index,
                                                     uint32_t source_index, bool should_generate,
                                                     std::vector<VkSemaphore> original_waits) {
+  hz_wsi_phase("lsfg-capture-fence");
   slot.capture.Prepare();
+  hz_wsi_phase("lsfg-capture-record");
 
   // The policy alternates capture parity once per submitted dispatch; a frame can only be captured
   // into the image its own parity names.
@@ -758,9 +862,11 @@ VkResult LsfgProcessor::SubmitCapture(FrameSlot& slot, uint32_t image_index,
 
   vk::CommandBuffer& commands = slot.capture.command_buffer();
   commands.begin(vulkan_instance);
-  commands.insertBarriers(vulkan_instance, {to_transfer_src, source_to_dst});
-  commands.blitImage(vulkan_instance, {}, {swapchain_image, source}, extent,
-                     {back_to_present, source_back_to_read});
+  // The SDK blit records ALL_COMMANDS -> TRANSFER with these image
+  // transitions. A standalone insertBarriers adds a broader dependency.
+  commands.blitImage(vulkan_instance, barriers_.Before({to_transfer_src, source_to_dst}),
+                     {swapchain_image, source}, extent,
+                     barriers_.After({back_to_present, source_back_to_read}));
 
   if (submitted_dispatches_ == 0) {
     // The first dispatch reads both source images; the other one starts as this frame's copy.
@@ -772,9 +878,9 @@ VkResult LsfgProcessor::SubmitCapture(FrameSlot& slot, uint32_t image_index,
     const VkImageMemoryBarrier seed_back_to_read =
         ImageBarrier(seed, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
-    commands.insertBarriers(vulkan_instance, {to_transfer_src, seed_to_dst});
-    commands.blitImage(vulkan_instance, {}, {swapchain_image, seed}, extent,
-                       {back_to_present, seed_back_to_read});
+    commands.blitImage(vulkan_instance, barriers_.Before({to_transfer_src, seed_to_dst}),
+                       {swapchain_image, seed}, extent,
+                       barriers_.After({back_to_present, seed_back_to_read}));
   }
 
   // The backend records its own compute passes and the memory barriers between them.
@@ -782,25 +888,27 @@ VkResult LsfgProcessor::SubmitCapture(FrameSlot& slot, uint32_t image_index,
 
   if (should_generate) {
     const VkImage generated = connection_->destination_image(0);
-    commands.insertBarriers(
-        vulkan_instance,
-        {ImageBarrier(generated, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                      VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
-         ImageBarrier(swapchain_image, VK_ACCESS_MEMORY_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                      VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)});
     commands.blitImage(
-        vulkan_instance, {}, {generated, swapchain_image}, extent,
-        {ImageBarrier(generated, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+        vulkan_instance,
+        barriers_.Before({
+            ImageBarrier(generated, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                         VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+            ImageBarrier(swapchain_image, VK_ACCESS_MEMORY_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                         VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
+        }),
+        {generated, swapchain_image}, extent,
+        barriers_.After({ImageBarrier(generated, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL),
          ImageBarrier(swapchain_image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
-                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)});
+                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)}));
     CopyHudCorner(commands, source, swapchain_image);
   }
   commands.end(vulkan_instance);
 
   // The original present's semaphores are consumed by this submission; nothing presents the original
   // image after it, so the adapter reports the outcome itself from here on.
-  slot.capture.Submit(context_.with_queue, original_waits,
+  hz_wsi_phase("lsfg-capture-submit");
+  slot.capture.Submit(context_.with_queue, std::move(original_waits),
                       {capture_output_[image_index]->handle()});
   submitted_dispatches_ += 1;
   return VK_SUCCESS;
@@ -810,16 +918,27 @@ void LsfgProcessor::CopyHudCorner(vk::CommandBuffer& commands, VkImage real_sour
   // Keep the text from the real frame sharp when the numeric values change.
   const VkExtent2D corner = connection_->hud_corner();
   if (corner.width && corner.height) {
-    commands.blitImage(*vulkan_,
-        {ImageBarrier(real_source, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                      VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
-         ImageBarrier(output, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                      VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)},
-        {real_source, output}, corner,
-        {ImageBarrier(real_source, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
-                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL),
-         ImageBarrier(output, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
-                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)});
+    auto copy = [&](VkImage origin, VkExtent2D extent) {
+      commands.blitImage(*vulkan_,
+          barriers_.Before({ImageBarrier(origin, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+           ImageBarrier(output, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)}),
+          {origin, output}, extent,
+          barriers_.After({ImageBarrier(origin, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
+                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL),
+           ImageBarrier(output, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)}));
+    };
+    copy(real_source, corner);
+#ifdef __SWITCH__
+    if (hz_input_overlay_enabled() && corner.width >= 7 * 12) {
+      // Only generated outputs use this method. Preserve the previous source ID
+      // in field one, alongside the incoming source ID in field two.
+      const unsigned previous = connection_->source_image(0) == real_source ? 1u : 0u;
+      copy(connection_->source_image(previous), {7 * 12, corner.height});
+    }
+#endif
   }
 }
 
@@ -827,16 +946,20 @@ VkResult LsfgProcessor::SubmitCopyAndPresent(CopySlot& slot, const VkPresentInfo
                                              VkImage source, VkImage real_source) {
   // The restore frame's image is acquired outside the queue lock: waiting for an image while holding
   // the queue lock would stall the renderer that has to present the frame releasing it.
+  hz_wsi_phase("lsfg-extra-fence");
   slot.copy.Prepare();
   uint32_t restored_image = 0;
   hz_wsi_begin();
   const bool injected = context_.options.test_timeout_every != 0 &&
                         ++test_extra_acquires_ % context_.options.test_timeout_every == 0;
-  const VkResult acquired =
+  hz_wsi_phase("lsfg-extra-acquire");
+  VkResult acquired =
       injected ? VK_TIMEOUT
                : vulkan_->df().AcquireNextImageKHR(context_.handles.device, connection_->swapchain(),
                                                    kRoutineWaitTimeoutNanoseconds, slot.acquire.handle(),
                                                    VK_NULL_HANDLE, &restored_image);
+  if (acquired == VK_ERROR_OUT_OF_DATE_KHR && hz_wsi_session_closed())
+    acquired = VK_ERROR_SURFACE_LOST_KHR;
   if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR) {
     // No acquire semaphore was signalled and no image is held. Capture/history
     // already advanced together; retaining the connection preserves their parity.
@@ -844,6 +967,7 @@ VkResult LsfgProcessor::SubmitCopyAndPresent(CopySlot& slot, const VkPresentInfo
                       (acquired == VK_TIMEOUT || acquired == VK_NOT_READY);
     hz_wsi_report("vkAcquireNextImageKHR(LSFG-extra)", int(acquired),
                   drop ? "drop-remaining-outputs" : "return-to-renderer");
+    hz_wsi_phase("idle");
     return acquired;
   }
   if (restored_image >= connection_->images().size()) {
@@ -854,36 +978,43 @@ VkResult LsfgProcessor::SubmitCopyAndPresent(CopySlot& slot, const VkPresentInfo
   const VkImage restored = connection_->images()[restored_image];
   const VkExtent2D extent = connection_->extent();
 
+  hz_wsi_phase("lsfg-extra-record");
   vk::CommandBuffer& commands = slot.copy.command_buffer();
   commands.begin(vulkan_instance);
-  commands.insertBarriers(
-      vulkan_instance,
-      // The source was written by the capture (transfer) and read by the backend's compute passes,
-      // so both are the previous accesses this blit reads after.
-      {ImageBarrier(source,
-                    VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT |
-                        VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT,
-                    VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL,
-                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
-       ImageBarrier(restored, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)});
+  // Capture wrote the source and the generation passes can read or write it.
   commands.blitImage(
-      vulkan_instance, {}, {source, restored}, extent,
-      {ImageBarrier(source, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+      vulkan_instance,
+      barriers_.Before({
+          ImageBarrier(source,
+                       VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT |
+                           VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+                       VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL,
+                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+          ImageBarrier(restored, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
+      }),
+      {source, restored}, extent,
+      barriers_.After({ImageBarrier(source, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL),
        ImageBarrier(restored, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)});
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)}));
   if (source != real_source) CopyHudCorner(commands, real_source, restored);
   commands.end(vulkan_instance);
 
-  slot.copy.Submit(context_.with_queue, {slot.acquire.handle()},
-                      {restore_output_[restored_image]->handle()});
   const VkSemaphore output = restore_output_[restored_image]->handle();
+  hz_wsi_phase("lsfg-extra-submit");
+  slot.copy.Submit(context_.with_queue, {slot.acquire.handle()}, {output});
   VkPresentInfoKHR present = original;
   present.pImageIndices = &restored_image;
   present.pWaitSemaphores = &output;
   present.waitSemaphoreCount = 1;
-  const VkResult presented = PresentToQueue(present);
+  const bool measure = source == real_source && pacing_.MeasureRestore();
+  uint64_t restore_ns = 0;
+  const VkResult presented = PresentToQueue(
+      present, source == real_source ? "lsfg-real-present" : "lsfg-extra-generated-present",
+      measure ? &restore_ns : nullptr);
+  if (measure && presented == VK_SUCCESS && acquired == VK_SUCCESS)
+    pacing_.Restored(restore_ns);
   return presented == VK_SUCCESS ? acquired : presented;
 }
 
@@ -899,6 +1030,7 @@ void LsfgProcessor::ResetInternal() {
 
 void LsfgProcessor::ResetResources() {
   history_.Reset();
+  pause_direct_ = {};
   if (!backend_ && !connection_) {
     return;
   }
@@ -1025,6 +1157,10 @@ extern "C" rsx_present_processor *rsx_present_processor_create(
         context.handles = {device->instance, device->physical_device, device->device,
             device->queue_family, device->queue, device->get_instance_proc_addr, device->get_device_proc_addr};
         context.options.output_multiplier = rsx::lsfg::OutputMultiplier(std::getenv("PS3RECOMP_LSFG_MULTIPLIER"));
+        context.options.pacing = rsx::lsfg::ParseOutputPacing(
+            std::getenv("PS3RECOMP_LSFG_PACING"), context.options.output_multiplier);
+        const char *pause_direct = std::getenv("HZ_PAUSE_DIRECT");
+        context.options.pause_direct = pause_direct && std::strcmp(pause_direct, "1") == 0;
         static const bool soft_timeout = [] {
             const char *value = std::getenv("PS3RECOMP_LSFG_SOFT_TIMEOUT");
             return value && std::strcmp(value, "1") == 0;
