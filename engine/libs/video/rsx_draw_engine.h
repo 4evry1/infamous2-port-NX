@@ -226,6 +226,7 @@ typedef struct rsx_be_edge_job {
     u32 spec[3], decode;
     rsx_edge_source source;
     rsx_edge_aux aux;
+    u32 interleave;    /* Job word 7 above the skin spec, zero for planar inputs. */
 } rsx_be_edge_job;
 /* (edge-gpu) the engine's counts, one line on stderr (the backend's PS3RECOMP_EDGE_GPUSKIN_LOG report) */
 void rsx_draw_engine_egpu_report(void);

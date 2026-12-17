@@ -113,9 +113,11 @@ order('vk_destroy_buffer: the batch is flushed, the other slot waited for, then 
 order('vk_fif_wait_other: the present of the other slot is submitted before its fence is waited for', body(bk, 'vk_fif_wait_other'),
       [r'vk_tq_present_wait\(s_tq_pres_sent\)'])
 
-# --- the draw body: the vertices are copied into the arena, then the jobs are appended (the jobs name the arena rows)
-has('the batched draw body appends the jobs right after the vertex copy', bk,
-    r'vk_staging_copy\(\(u8\*\)s_batch\.varena\.ptr\s*\+\s*voff,\s*vertices,\s*\(size_t\)vbytes\);\s*if\s*\(__builtin_expect\(s_vkeg\.take\s*!=\s*0,\s*0\)\s*&&\s*vertices\)\s*vk_eg_append\(voff,\s*stride\)', 1)
+# --- append the jobs before selecting which rows still need a CPU copy
+has('batched vertex upload keeps the full copy fallback', bk,
+    r'if\s*\(!__builtin_expect\(s_vkeg\.take\s*!=\s*0,\s*0\)\s*\|\|\s*!vk_edge_stage_vertices\(dst,\s*vertices,\s*voff,\s*vertex_count,\s*stride\)\)\s*vk_staging_copy\(dst,\s*vertices,\s*\(size_t\)vbytes\)', 1)
+order('append before the partial fallback', body(bk, 'vk_edge_stage_vertices'),
+      [r'if\s*\(vk_eg_append\(voff,\s*stride,\s*vertices\)\)\s*return 1', r'vk_edge_partial_copy\(', r'return 0'])
 has('vk_eng_draw hands the pending jobs to the draw body (take = npend)', bk, r's_vkeg\.take\s*=\s*s_vkeg\.npend', 1)
 order('vk_fif_advance: the slot\'s fence waited for, the batch completed, then vk_eg_frame', body(bk, 'vk_fif_advance'),
       [r's_fif_cur\s*=\s*in', r'pvkWaitForFences', r'vk_batch_completed\(\)', r'vk_eg_frame\(\)'])

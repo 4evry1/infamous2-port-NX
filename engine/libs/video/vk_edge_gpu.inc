@@ -32,7 +32,7 @@ _Static_assert(RSX_EDGE_JOB_WORDS + RSX_EDGE_STREAM_WORDS <= (1u << (32-RSX_EDGE
 #define VK_EG_PEND   8u       /* one draw's jobs (the engine's ENG_EG_JOBS) */
 
 typedef struct {
-    vk_buffer jobs, grp;      /* 8 words a job; (job, first vertex) a workgroup */
+    vk_buffer jobs, grp;      /* 8 words per job, 1 compact or 2 legacy words per group */
     VkCommandBuffer cb;
     VkDescriptorSet set;
     VkBuffer arena;           /* the vertex arena binding 3 names */
@@ -59,6 +59,8 @@ static struct {
     u32 stream_epoch;
     unsigned long long stream_draws, stream_bytes, stream_full, stream_skipped, stream_all;
     unsigned long long aux_draws, aux_vectors, aux_bytes;
+    unsigned long long pair_draws, pair_rows, pair_bytes;
+    int pair;
     int skip_owned_rows;
     unsigned long long rows_skipped, row_bytes, row_candidates;
 } s_vkeg;
@@ -118,6 +120,8 @@ static int vk_eg_allocate_jobs(vk_eg_slot* slot, u32 tail)
 static void vk_eg_init(void)
 {
     if (!vk_eg_env()) return;
+    const char* pair = getenv("PS3_EDGE_PAIR");
+    s_vkeg.pair = pair && !strcmp(pair,"1");
     const char* rows = getenv("PS3RECOMP_VK_EDGE_ROWS");
     s_vkeg.skip_owned_rows = rows && !strcmp(rows, "1");
     if (!s_vkeg.fc) {
@@ -179,7 +183,7 @@ static void vk_eg_init(void)
         if (!vk_eg_allocate_jobs(S, tail)) goto fail;
         if (tail) VK_LOG("[edge-tail-cap] slot=%u capacity=%u requested=%u\n",
                          k, S->stream.capacity * 4u, tail * 4u);
-        if (vk_create_host_buffer(&S->grp, VK_EG_GROUPS * 8u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) || !S->grp.coherent)
+        if (vk_create_host_buffer(&S->grp, VK_EG_GROUPS * (s_vkeg.pair ? 4u : 8u), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) || !S->grp.coherent)
             goto fail;
         VkCommandBufferAllocateInfo cai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = s_vk.pool,
                                             .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
@@ -223,6 +227,31 @@ static u8* vk_eg_reserve_source(void* user, u32 words, rsx_edge_source* source)
     return result;
 }
 
+/* Check the shader's entire read range before accepting a paired record.
+ * The CPU can still perform a full refetch if this fails. */
+static int vk_eg_valid_pair(const rsx_be_edge_job* j)
+{
+    const u32 pitch=j->interleave>>15;
+    if (!s_vkeg.pair || !j->source.word || j->aux.source.word || !j->count ||
+        pitch<2u || pitch>6u || (j->decode&0xff00000fu)) return 0;
+    u32 covered=0;
+    for (u32 slot=1;slot<6u;slot++) {
+        const u32 tag=(j->decode>>(slot*4u))&15u;
+        if (!tag) continue;
+        const u32 offset=(j->interleave>>(3u*(slot-1u)))&7u;
+        u32 span;
+        switch (tag) {
+        case 1: case 3: case 4: case 5: case 8: case 9: span=1u; break;
+        case 2: case 7: case 10: case 11: span=3u; break;
+        default: return 0;
+        }
+        span<<=offset;
+        if (span&covered) return 0;
+        covered|=span;
+    }
+    return covered==((1u<<pitch)-1u);
+}
+
 /* rsx_draw_backend.edge_jobs */
 static int vk_eng_edge_jobs(void* user, const rsx_be_edge_job* jobs, u32 n)
 {
@@ -236,6 +265,7 @@ static int vk_eng_edge_jobs(void* user, const rsx_be_edge_job* jobs, u32 n)
     const vk_eg_slot* S = &s_vkeg.s[s_fif_cur];
     for (u32 j=0; j<n; ++j) {
         const rsx_be_edge_job* e = &jobs[j];
+        if (e->interleave && (n != 1 || !vk_eg_valid_pair(e))) return 0;
         const rsx_edge_aux* aux = &e->aux;
         if (!aux->source.word) continue;
         if (n != 1 || e->row0 || !e->count || aux->slot >= 6 || aux->words < 3 ||
@@ -253,6 +283,7 @@ static int vk_eng_edge_jobs(void* user, const rsx_be_edge_job* jobs, u32 n)
             const u32 tag=tags&15u;
             if (tag) words += tag==RSX_EDGE_DEFAULT_TAG ? RSX_EDGE_DEFAULT_WORDS : j->count;
         }
+        if (j->interleave) words=(j->interleave>>15)*j->count;
         if (!rsx_edge_stream_valid(&S->stream,j->source,words)) return 0;
     }
     u32 g = 0;
@@ -299,6 +330,14 @@ static int vk_eg_complete_rows(const rsx_be_edge_job* job, u32 vertices, u32 str
     return covered == (1u << slots) - 1u;
 }
 
+/* The high half identifies the first absolute group, including when a job
+ * crosses the 65,535-workgroup dispatch boundary. */
+static inline void vk_eg_group_range(u32* out, u32 first, u32 count, u32 job)
+{
+    const u32 token=(first<<16u)|job;
+    for (u32 i=0;i<count;i++) out[i]=token;
+}
+
 static int vk_eg_append(VkDeviceSize voff, u32 stride, u32 vertices)
 {
     const u32 n = s_vkeg.take;
@@ -343,13 +382,21 @@ static int vk_eg_append(VkDeviceSize voff, u32 stride, u32 vertices)
         }
         w[5] = e->spec[0] | (e->source.word << RSX_EDGE_SPEC_BITS);
         w[6] = e->spec[1] | (e->aux.source.word << RSX_EDGE_SPEC_BITS);
-        w[7] = e->spec[2];
+        w[7] = e->spec[2] | (e->interleave << RSX_EDGE_SPEC_BITS);
+        if (e->interleave) {
+            s_vkeg.pair_draws++;
+            s_vkeg.pair_rows+=e->count;
+            s_vkeg.pair_bytes+=(u64)e->count*(e->interleave>>15)*4u;
+        }
         if (e->aux.source.word) {
             ++s_vkeg.aux_draws;
             s_vkeg.aux_vectors += e->count;
             s_vkeg.aux_bytes += (u64)e->aux.words * sizeof(u32);
         }
-        for (u32 f = 0; f < e->count; f += 64u) { G[2u * S->ng] = S->nj; G[2u * S->ng + 1u] = f; S->ng++; }
+        if (s_vkeg.pair) {
+            vk_eg_group_range(G+S->ng,S->ng,g,S->nj);
+            S->ng+=g;
+        } else for (u32 f = 0; f < e->count; f += 64u) { G[2u * S->ng] = S->nj; G[2u * S->ng + 1u] = f; S->ng++; }
         S->nj++;
         s_vkeg.jobs++;
         s_vkeg.groups += g;
@@ -387,7 +434,7 @@ static VkCommandBuffer vk_eg_pre(void)
     (pvkCmdBindPipeline)(S->cb, VK_PIPELINE_BIND_POINT_COMPUTE, s_vkeg.pipe);
     (pvkCmdBindDescriptorSets)(S->cb, VK_PIPELINE_BIND_POINT_COMPUTE, s_vkeg.pl, 0, 1, &S->set, 0, NULL);
     for (u32 first = 0; first < ng; first += 65535u) {
-        const u32 pc[2] = { first, ng };
+        const u32 pc[2] = { first, ng | (s_vkeg.pair ? 0x80000000u : 0u) };
         (pvkCmdPushConstants)(S->cb, s_vkeg.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
         (pvkCmdDispatch)(S->cb, ng - first < 65535u ? ng - first : 65535u, 1, 1);
         s_vkeg.dispatches++;
@@ -423,6 +470,9 @@ static void vk_eg_frame(void)
         VK_LOG("[edge-stream] frame=%llu draws=%llu packed=%llu skipped=%llu whole=%llu full=%llu capacity=%u\n",
                frames,s_vkeg.stream_draws,s_vkeg.stream_bytes,s_vkeg.stream_skipped,
                s_vkeg.stream_all,s_vkeg.stream_full,stream->capacity*4u);
+    if (log && frames % 60u == 0 && s_vkeg.pair)
+        VK_LOG("[edge-pair] frame=%llu draws=%llu rows=%llu bytes=%llu groups=%llu\n",
+               frames,s_vkeg.pair_draws,s_vkeg.pair_rows,s_vkeg.pair_bytes,s_vkeg.groups);
     if (log && frames % 60u == 0 && s_vkeg.aux_draws)
         VK_LOG("[edge-aux] frame=%llu draws=%llu vectors=%llu packed=%llu\n",
                frames,s_vkeg.aux_draws,s_vkeg.aux_vectors,s_vkeg.aux_bytes);

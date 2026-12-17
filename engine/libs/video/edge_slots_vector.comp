@@ -19,7 +19,7 @@ layout(std430, binding = 0) readonly restrict buffer Ring { uint blob[]; };
 // components from output word `word`, 5 cmp32 of output word `word`).
 // Word 5 bits 12..31 select the first compact plane in Jobs, zero for in-row input.
 layout(std430, binding = 1) readonly restrict buffer Jobs { uint job[]; };
-layout(std430, binding = 2) readonly restrict buffer Groups { uvec2 grp[]; };   // (job, first vertex of the job) per workgroup
+layout(std430, binding = 2) readonly restrict buffer Groups { uint grp[]; };   // Compact token or legacy pair, see main.
 layout(std430, binding = 3) restrict buffer Arena { uint dst[]; };
 // [0, 2048) x and y: (float)sext11(i) / 1023.0f; [2048, 3072) z: (float)sext10(i) / 511.0f (bits)
 layout(std430, binding = 4) readonly restrict buffer Lut { uint lut[]; };
@@ -230,8 +230,17 @@ void expandAux(uint base, uint i, uint row)
 void main()
 {
     const uint g = pc.first_group + gl_WorkGroupID.x;
-    if (g >= pc.ngroups) return;
-    const uint jb = 8u * grp[g].x, i = grp[g].y + gl_LocalInvocationID.x;
+    bool compactGroups = (pc.ngroups & 0x80000000u) != 0u;
+    if (g >= (pc.ngroups & 0x7fffffffu)) return;
+    uint jb, i;
+    if (compactGroups) {
+        uint token = grp[g];
+        jb = 8u * (token & 65535u);
+        i = 64u * (g - (token >> 16u)) + gl_LocalInvocationID.x;
+    } else {
+        jb = 8u * grp[g*2u];
+        i = grp[g*2u+1u] + gl_LocalInvocationID.x;
+    }
     if (i >= job[jb + 2u]) return;
     const uint j = job[jb], v = job[jb + 1u] + i;
     skin(j, v);
@@ -257,6 +266,9 @@ void main()
     // One invocation owns the whole row. No workgroup or device round trip.
     uint formats = formatStride <= 256u ? 0u : formatStride >> 8u;
     uint plane = job[jb + 5u] >> 12u;
+    // The host proves the fields tile each complete record. Slots 1..5
+    // have three-bit word offsets, with the pitch in the upper bits.
+    uint record = job[jb + 7u] >> 12u;
     while (formats != 0u) {
         uint slot = uint(findLSB(formats)) >> 2u;
         uint tag = (formats >> (slot * 4u)) & 15u;
@@ -268,7 +280,13 @@ void main()
             plane += 4u;
         } else {
             uvec4 raw;
-            if (plane != 0u) {
+            if (record != 0u) {
+                uint offset = (record >> (3u * (slot - 1u))) & 7u;
+                uint inputWord = plane + (record >> 15u) * i + offset;
+                raw = uvec4(job[inputWord],0u,0u,0u);
+                if (tag == 2u || tag == 7u || tag == 10u || tag == 11u)
+                    raw.y = job[inputWord+1u];
+            } else if (plane != 0u) {
                 raw = uvec4(job[plane+i],0u,0u,0u);
                 plane += job[jb+2u];
             } else {

@@ -72,8 +72,78 @@ static void check_stream_capacity(void)
     attempted=destroyed=failures=0;
     assert(vk_eg_allocate_jobs(&slot,0) && !slot.stream.capacity && attempted==1);
 }
+static void check_paired(void)
+{
+    /* Three unaligned rows in memory order UV, color. Layout reverses them. */
+    u8 mem[37];
+    for (unsigned i=0;i<sizeof mem;i++) mem[i]=i;
+    rsx_vertex_fetch_plan plan = {0};
+    plan.layout.stride=48; plan.layout.count=3;
+    for (unsigned a=1; a<=2; a++) {
+        plan.layout.attrs[a]=a;
+        rsx_vertex_fetch_attr* attr=&plan.attr[a];
+        attr->desc.type = a==1 ? RSX_VTX_TYPE_UNORM8 : RSX_VTX_TYPE_FLOAT;
+        attr->desc.size = a==1 ? 4 : 2;
+        attr->elem_size = a==1 ? 4 : 8;
+        attr->stride=12;
+        attr->stable_first=3; attr->stable_last=5;
+        attr->stable_base=mem+1+(a==1 ? 8 : 0);
+    }
+    vk_eg_slot* slot=&s_vkeg.s[0];
+    slot->jobs.ptr=jobs; slot->grp.ptr=groups;
+    s_vkeg.on=s_vkeg.pair=1;
+    s_batch.varena.size=s_vkeg.max_range=4096;
+    rsx_edge_source ref={0};
+    u32 tags=0, layout=0;
+#define PAIR() rsx_edge_pack_interleaved(&plan,3,3,1,&tags,vk_eg_reserve_source,0,&ref,&layout)
+    rsx_edge_stream_begin(&slot->stream,8,1);
+    assert(!PAIR() && !ref.word && !slot->stream.used);
+    rsx_edge_stream_begin(&slot->stream,9,2);
+    plan.attr[1].stable_base--;
+    assert(!PAIR());
+    plan.attr[1].stable_base++;
+    plan.attr[2].desc.frequency=2;
+    assert(!PAIR());
+    plan.attr[2].desc.frequency=0;
+    plan.attr[1].stable_last=4;
+    assert(!PAIR());
+    plan.attr[1].stable_last=5;
+    plan.attr[2].stride=16;
+    assert(!PAIR() && !slot->stream.used);
+    plan.attr[2].stride=12;
+    assert(PAIR()==6 && tags==0xb30 && layout==((3u<<15)|2u));
+    assert(!memcmp(jobs+ref.word,mem+1,36));
+    memset(mem,0,sizeof mem);
+    assert(((u8*)(jobs+ref.word))[35]==36);
+    rsx_be_edge_job j={.count=3,.spec={0x30,0,0},.decode=tags,.source=ref,.interleave=layout};
+    slot->stream.used--;
+    assert(!vk_eng_edge_jobs(NULL,&j,1));
+    slot->stream.used++;
+    j.interleave^=2;
+    assert(!vk_eng_edge_jobs(NULL,&j,1));
+    j.interleave=layout;
+    assert(vk_eng_edge_jobs(NULL,&j,1));
+    s_vkeg.take=1;
+    vk_eg_append(0,48,3);
+    assert(jobs[7]==(layout<<12) && groups[0]==0);
+    assert(s_vkeg.pair_rows==3);
+    rsx_edge_stream_begin(&slot->stream,9,3);
+    assert(!vk_eng_edge_jobs(NULL,&j,1));
+    j=(rsx_be_edge_job){.count=129,.spec={0x30,0,0}};
+    assert(vk_eng_edge_jobs(NULL,&j,1));
+    s_vkeg.take=1;
+    vk_eg_append(0,16,129);
+    for (u32 g=1;g<=3;g++) assert(groups[g]==0x10001u);
+    u32 last[2]={0};
+    vk_eg_group_range(last,65534,2,16383);
+    assert(last[0]==0xfffe3fffu && last[1]==last[0]);
+    memset(&s_vkeg,0,sizeof s_vkeg);
+    memset(&s_batch,0,sizeof s_batch);
+#undef PAIR
+}
 int main(void)
 {
+    check_paired();
     check_stream_capacity();
     u8 src[24], dst[192], scratch[192];
     for (unsigned i=0;i<24;i++) src[i]=i;

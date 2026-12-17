@@ -398,9 +398,14 @@ static void gpu_dispatch(u64 set, u32 first, u32 ng, u32 groups)
     fk_buf* jb = fk_bound(d, 1); fk_buf* gb = fk_bound(d, 2); fk_buf* ab = fk_bound(d, 3);
     if (!jb || !gb || !ab) { fk_add(FK_GPUDISP, 0); return; }
     const u32* J = (const u32*)jb->mem; const u32* G = (const u32*)gb->mem;
+    const int compact = (ng >> 31u) != 0;
+    ng &= 0x7fffffffu;
     for (u32 gi = first; gi < first + groups && gi < ng; gi++) {
-        if (gi >= VK_EG_GROUPS) { GB_ADD(GB_RANGE); break; }
-        const u32 j = G[2u * gi], f = G[2u * gi + 1u];
+        if (gi >= VK_EG_GROUPS || gi >= gb->size / (compact ? 4u : 8u)) { GB_ADD(GB_RANGE); break; }
+        const u32 token = G[compact ? gi : 2u * gi];
+        if (compact && (token >> 16u) > gi) { GB_ADD(GB_RANGE); break; }
+        const u32 j = compact ? token & 65535u : token;
+        const u32 f = compact ? (gi - (token >> 16u)) * 64u : G[2u * gi + 1u];
         if (j >= VK_EG_JOBS) { GB_ADD(GB_RANGE); continue; }
         const u32* w = J + 8u * j;
         const u32 hdr = w[0], v0 = w[1], count = w[2], stride = w[4], spec0 = w[5];
@@ -995,7 +1000,7 @@ static void edge_present(void) { if (s_edge_async) edge_present_async(); else ed
 static void edge_draw_item(int allow_edge)
 {
     static u8 blob[1u << 18];
-    rsx_be_edge_job jobs[VK_EG_PEND];
+    rsx_be_edge_job jobs[VK_EG_PEND] = {0};
     u32 nj = 0, rows_edge = 0, rows_of[VK_EG_PEND];
     if (allow_edge) {
         nj = 1u + rp_rnd() % (s_edge_full ? 6u : 3u);
@@ -1003,7 +1008,7 @@ static void edge_draw_item(int allow_edge)
         for (u32 k = 0; k < nj; k++) {
             const u32 count = 1u + rp_rnd() % maxc;
             jobs[k].hdr = rp_rnd(); jobs[k].v0 = rp_rnd() % 4096u; jobs[k].count = count; jobs[k].row0 = rows_edge * 16u;
-            jobs[k].spec[0] = rp_rnd(); jobs[k].spec[1] = rp_rnd(); jobs[k].spec[2] = rp_rnd();
+            for (unsigned s = 0; s < 3; s++) jobs[k].spec[s] = rp_rnd() & 4095u;
             rows_of[k] = rows_edge; rows_edge += count;
         }
     }
@@ -1047,7 +1052,7 @@ static void edge_draw_item(int allow_edge)
     }
     { const fk_buf* ab = fk_bufof(s_batch.varena.buf);
       s_want[tag].h = wh; s_want[tag].off = voff; s_want[tag].buf = s_batch.varena.buf; s_want[tag].gen = ab ? ab->gen : 0u; }
-    if (__builtin_expect(s_vkeg.take != 0, 0)) vk_eg_append(voff, 16u);     /* the batched body: `if (take && vertices)` */
+    if (__builtin_expect(s_vkeg.take != 0, 0)) vk_eg_append(voff, 16u, N);     /* the batched body: `if (take && vertices)` */
     /* the draw's own commands: some state, the vertex buffer, the draw (a push that is bigger than a small ring's 1/8 now and then) */
     if (rp_rnd() & 1u) { VkViewport v; memset(&v, 0, sizeof v); v.width = 1280.f; v.height = 720.f; v.maxDepth = 1.f; v.x = (float)(rp_rnd() % 64u); pvkCmdSetViewport(cmd, 0, 1, &v); }
     if (rp_rnd() % 3u == 0u) { u32 pc[4] = { rp_rnd(), rp_rnd(), rp_rnd(), rp_rnd() }; pvkCmdPushConstants(cmd, (VkPipelineLayout)(uintptr_t)0x5001, VK_SHADER_STAGE_ALL_GRAPHICS, 0, sizeof pc, pc); }

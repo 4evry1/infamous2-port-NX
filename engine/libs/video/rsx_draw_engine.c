@@ -6428,8 +6428,10 @@ static inline void dc_fetch_vertices(const rsx_vertex_layout_plan* layout,
      * regular indexed Edge path consumes the raw rows on success. */
     if (s_eg.n == 1 && dc.consecutive && dc.refs && !dc.animated_index_eligible &&
         s_eg.job[0].count == dc.n_refs && !s_eg.job[0].row0 && s_replay_capture_enabled == 0) {
-        static int decode = -1, pack_defaults, pack_aux;
+        static int decode = -1, pack_defaults, pack_aux, pack_pair;
         if (decode < 0) {
+            const char* pair = getenv("PS3_EDGE_PAIR");
+            pack_pair = pair && !strcmp(pair,"1");
             const char* aux = getenv("PS3_EDGE_AUX");
             pack_aux = aux && !strcmp(aux,"1");
             const char* literals = getenv("PS3_EDGE_DEFAULTS");
@@ -6441,10 +6443,14 @@ static inline void dc_fetch_vertices(const rsx_vertex_layout_plan* layout,
         }
         if (decode) {
             const u32 first = rsx_vertex_element_index(dc.refs[0].vertex_id, dc.refs[0].base_index, 0, 0);
-            s_eg.skip |= rsx_edge_pack_slots(&dc.fetch_plan, first, dc.n_refs, s_eg.skip,
+            const u32 paired = pack_pair ? rsx_edge_pack_interleaved(&dc.fetch_plan, first,
+                dc.n_refs, s_eg.skip, &s_eg.job[0].decode, g.be->edge_reserve,
+                g.be->user, &s_eg.job[0].source, &s_eg.job[0].interleave) : 0;
+            if (paired) s_eg.skip |= paired;
+            else s_eg.skip |= rsx_edge_pack_slots(&dc.fetch_plan, first, dc.n_refs, s_eg.skip,
                                              dc.verts, &s_eg.job[0].decode, g.be->edge_reserve,
                                              g.be->user, &s_eg.job[0].source, pack_defaults);
-            if (pack_aux && (!s_eg.job[0].decode || s_eg.job[0].source.word))
+            if (!paired && pack_aux && (!s_eg.job[0].decode || s_eg.job[0].source.word))
                 s_eg.skip |= rsx_edge_pack_aux(&dc.fetch_plan, first, dc.n_refs, s_eg.skip,
                                                g.be->edge_reserve, g.be->user, &s_eg.job[0].aux);
         }

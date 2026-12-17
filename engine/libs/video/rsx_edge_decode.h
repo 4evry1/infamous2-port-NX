@@ -22,6 +22,59 @@ static inline u32 rsx_edge_format(u32 type, u32 n, u32 bytes)
     }
 }
 
+/* When attributes tile a stable source record exactly, preserve that layout
+ * in the snapshot. Word 7 above the skin spec stores five 3-bit offsets
+ * (slots 1..5) and the pitch in words. The shader does the gather. */
+static inline u32 rsx_edge_pack_interleaved(const rsx_vertex_fetch_plan* plan,
+        u32 first, u32 count, u32 owned, u32* tags, rsx_edge_reserve_fn reserve,
+        void* user, rsx_edge_source* source, u32* layout)
+{
+    const u32 n=plan->layout.count;
+    if (!reserve || !(owned&1u) || n<3 || n>EDGE_DECODE_SLOTS ||
+        plan->layout.stride!=n*EDGE_SLOT_BYTES || plan->inline_data ||
+        !count || (u64)first+count>0x100000u) return 0;
+    const u32 mask=((1u<<n)-1u)&~owned;
+    if (!(mask&(mask-1u))) return 0;
+    const rsx_vertex_fetch_attr* fields[EDGE_DECODE_SLOTS];
+    uintptr_t base=UINTPTR_MAX;
+    u32 pitch=0, formats=0, bytes=0;
+    for (u32 bits=mask; bits; bits&=bits-1u) {
+        const u32 slot=__builtin_ctz(bits);
+        const u32 a=plan->layout.attrs[slot];
+        if (!a || a>=RSX_DSP_NUM_VERTEX_ATTR) return 0;
+        const rsx_vertex_fetch_attr* f=&plan->attr[a];
+        if (!f->stable_base || f->desc.frequency>1 || f->stable_first!=first ||
+            f->stable_last!=first+count-1u || (f->elem_size!=4 && f->elem_size!=8) ||
+            f->stride<8 || f->stride>24 || (pitch && f->stride!=pitch)) return 0;
+        const u32 tag=rsx_edge_format(f->desc.type,f->desc.size,f->elem_size);
+        if (!tag) return 0;
+        fields[slot]=f;
+        formats|=tag<<(4u*slot);
+        bytes+=f->elem_size;
+        pitch=f->stride;
+        if ((uintptr_t)f->stable_base<base) base=(uintptr_t)f->stable_base;
+    }
+    if (bytes!=pitch || (uintptr_t)(count*pitch)>UINTPTR_MAX-base) return 0;
+    u32 spans=0, offsets=0;
+    for (u32 bits=mask; bits; bits&=bits-1u) {
+        const u32 slot=__builtin_ctz(bits);
+        const rsx_vertex_fetch_attr* f=fields[slot];
+        const uintptr_t delta=(uintptr_t)f->stable_base-base;
+        if ((delta&3u) || delta>pitch-f->elem_size) return 0;
+        const u32 span=((1u<<(f->elem_size/4u))-1u)<<(delta/4u);
+        if (spans&span) return 0;
+        spans|=span;
+        offsets|=(u32)(delta/4u)<<(3u*(slot-1u));
+    }
+    const u32 words=pitch/4u;
+    u8* record=reserve(user,words*count,source);
+    if (!record) return 0;
+    memcpy(record,(const void*)base,(size_t)count*pitch);
+    *tags=formats;
+    *layout=offsets|(words<<15u);
+    return mask;
+}
+
 static inline void rsx_edge_raw_run(const u8* src, u32 step, u8* dst, u32 stride,
                                     u32 count, u32 bytes)
 {
