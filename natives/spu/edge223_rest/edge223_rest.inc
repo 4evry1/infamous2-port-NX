@@ -226,7 +226,14 @@ static int k_entry(spu_context* ctx, int id)
         return r;
     }
     if (s_kmode == 2) return 0;                            /* a function with channel access is not run twice: lifted in a check run */
+#ifdef EDGE223_TRACE_H
+    const int trace = g_edge241_enabled && id == K_ID_5740;
+    if (trace) edge241_begin();
+#endif
     const int r = k_fn[id].native(ctx);
+#ifdef EDGE223_TRACE_H
+    if (trace) edge241_end();
+#endif
     if (r) { s_kst[id].native++; s_slot[k_slot()].nat[id]++; }
 #ifdef K_POISON_RET
     if (r) k_poison(ctx, id);

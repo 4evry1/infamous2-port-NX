@@ -2411,6 +2411,7 @@ static NOINL unsigned dec_fast_uv_pass_y(uint8_t* ls, uint32_t rec, uint32_t str
 }
 #include "edge_vector_reuse.h"
 #include "edge223_mesh.h"
+#include "edge223_trace.h"
 /* Allocated once by edge_init, shared for the lifetime of the fixed decoder tables. */
 typedef struct {
     int mesh;
@@ -2439,10 +2440,9 @@ static int edge_mesh_view(EdgeMeshView *v, uint8_t *ls, const Dec *k, uint32_t s
 
 static void edge_mesh_note(unsigned vertices, int hit, int checked, int mismatch)
 {
-    static unsigned threads;
-    static _Thread_local unsigned calls, hits, checks, faults, id;
+    static _Thread_local unsigned calls, hits, checks, faults;
     static _Thread_local unsigned long long total, reused;
-    if (!id) id = __atomic_add_fetch(&threads, 1, __ATOMIC_RELAXED);
+    const unsigned id = edge241_id();
     total += vertices;
     if (hit) reused += vertices;
     hits += hit;
@@ -2725,6 +2725,7 @@ static int edge_dec_core(u128* gpr, uint8_t* ls)
         if (g_decode_cache && g_decode_cache->mesh && b <= 16 && em.state == EM_NONE &&
             edge_mesh_view(&mesh, ls, &k, b, csr)) {
             if (edge_mesh_try(&g_decode_cache->data.meshes, &mesh, &claim)) {
+                if (unlikely(t_edge241.sampling)) t_edge241.window.mesh += k.n2 * (32u + 16u * k.tan);
                 if (k.tan) {
                     sq(ls, k.U3 + 16 * k.n2, splat4(0));
                     sq(ls, k.U3 + 16 * k.n2 + 16, splat4(0));
@@ -2745,6 +2746,7 @@ static int edge_dec_core(u128* gpr, uint8_t* ls)
         _mm_setcsr(csr);
         if (claim.set) {
             const int checked = claim.check != NULL;
+            if (unlikely(t_edge241.sampling) && !checked) t_edge241.window.fill += k.n2 * (41u + 19u * k.tan);
             const int equal = edge_mesh_finish(&claim, &mesh);
             edge_mesh_note(k.n2, checked && equal, checked, !equal);
         }
@@ -3529,6 +3531,7 @@ static EdgeKernel g_kern[] = {
     { .addr = 0xC7B8, .name = "index decompression", .core = edge_idx_core, .env = "PS3RECOMP_NATIVE_EDGE_IDX" },
 };
 #define NKERN ((int)(sizeof g_kern / sizeof g_kern[0]))
+_Static_assert(NKERN == EDGE241_KERNELS, "update sampled stage indices when kernel table changes");
 #include "edge223_gpu.h"
 #include "edge223_probe.h"
 
@@ -3772,8 +3775,10 @@ static int edge_entry(spu_context* ctx, EdgeKernel* k)
     if (unlikely((edge_getcsr() & EDGE_CSR_FAST) != EDGE_CSR_FAST)) { eg_after(ctx, k->core, egp, 0); return 0; }
 #endif
     const unsigned long long t0 = g_tsc ? __rdtsc() : 0;
+    const Edge241U64 stage = edge241_timer();
     const int ok = k->core(ctx->gpr, ctx->ls);
     eg_after(ctx, k->core, egp, ok);
+    if (unlikely(stage)) t_edge241.window.kernel[k - g_kern] += em_clock_ns() - stage;
     if (g_tsc) __atomic_fetch_add(&k->ns_nat, __rdtsc() - t0, __ATOMIC_RELAXED);   /* cycles, in the field's slot */
     if (ok) {
         if (g_stats) {
@@ -3821,6 +3826,8 @@ __attribute__((destructor)) static void edge_report(void)
 int spu_native_register(int image_id, uint32_t addr, int (*fn)(spu_context*));
 __attribute__((constructor)) static void edge_register(void)
 {
+    const char *trace = getenv("PS3_HZ_TRACE241");
+    g_edge241_enabled = trace && !strcmp(trace, "1");
     static int (*const hooks[])(spu_context*) = { edge_hook_0, edge_hook_1, edge_hook_2, edge_hook_3, edge_hook_4, edge_hook_5 };
     _Static_assert(sizeof hooks / sizeof hooks[0] == NKERN, "one hook per kernel");
     for (int i = 0; i < NKERN; i++) spu_native_register(EDGE_IMAGE, g_kern[i].addr, hooks[i]);

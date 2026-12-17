@@ -65,6 +65,7 @@ static int g_eg_cpu_format;
 static int g_eg_pad_blend;
 static int g_eg_tail_blend;
 static int g_eg_snapshot_reuse;
+static int g_eg_late_plan;
 enum { EDGE_BLEND_MIN_VERTICES = 32, EDGE_BLEND_COUNT_WORD = 30, EDGE_BLEND_WEIGHT_WORD = 31 };
 _Static_assert(SPU_EGPU_HDR_WORDS > EDGE_BLEND_WEIGHT_WORD, "blend header layout");
 static int g_eg_log_capacity;
@@ -367,6 +368,7 @@ static void eg_append(EgItem* it, const uint8_t* p, uint32_t n)
 {
     eg_reserve(it,n);
     memcpy(it->buf + it->len, p, n);
+    if (unlikely(t_edge241.sampling)) t_edge241.window.stage += n;
     it->len += n;
 }
 static void eg_drop(EgItem* it)
@@ -403,6 +405,7 @@ static void eg_append_stream(EgItem* it,const uint8_t* src,uint32_t n,uint32_t w
     const uint32_t skip=it->snapshot.data ? width*it->numv : 0;
     eg_reserve(it,n);
     if (n>skip) memcpy(it->buf+it->len+skip,src+skip,n-skip);
+    if (unlikely(t_edge241.sampling) && n>skip) t_edge241.window.stage += n-skip;
     it->len+=n;
 }
 
@@ -410,8 +413,11 @@ static void eg_restore_snapshot(EgItem* it)
 {
     if (!it->snapshot.data) return;
     memcpy(it->buf+it->o_iw,it->snapshot.data,8*it->numv);
-    for (unsigned j=0;j<5;j++) if (it->ls_in[j])
+    if (unlikely(t_edge241.sampling)) t_edge241.window.restore += 8*it->numv;
+    for (unsigned j=0;j<5;j++) if (it->ls_in[j]) {
         memcpy(it->buf+it->o_in[j],it->snapshot.data+(it->o_in[j]-it->o_iw),16*it->numv);
+        if (unlikely(t_edge241.sampling)) t_edge241.window.restore += 16*it->numv;
+    }
     spu_egpu_snapshot_release(&it->snapshot);
 }
 static uint8_t* eg_tls_ls(uint8_t** slot)
@@ -606,7 +612,11 @@ static int eg_skin_defer(uint8_t* ls, const u128* gpr, const Skin* k, uint32_t S
     it->len = 0;
     it->o_pal = it->len; eg_append(it, ls + k->M, 48 * (k->maxi + 1));
     it->o_iw = it->len;
-    if (g_eg_snapshot_reuse && g_eg_mode == 1) eg_take_snapshot(it,ls);
+    if (g_eg_snapshot_reuse && g_eg_mode == 1) {
+        const Edge241U64 start = edge241_timer();
+        eg_take_snapshot(it,ls);
+        if (unlikely(start)) t_edge241.window.snapshot += em_clock_ns() - start;
+    }
     if (k->multi) eg_append_stream(it, ls + (IW & LSQ), 8 * n4,8);
     else {
         uint8_t b[0x2000];
@@ -880,13 +890,21 @@ static uint32_t eg_ring_pieces(const EgItem* it, uint8_t* p, uint32_t base, uint
     h[28] = (at + 15u) & ~15u;   /* the item's bytes from its header on (eg_ring_materialize's copy; the shader reads 0..27 and 30..31) */
     return h[28];
 }
-static int eg_publish(uint8_t* ls, EgItem* it, spu_egpu_item* out, uint32_t lo, uint32_t hi)
+static int eg_publish_body(uint8_t* ls, EgItem* it, spu_egpu_item* out, uint32_t lo, uint32_t hi)
 {
     uint32_t h[SPU_EGPU_HDR_WORDS], woff = 0, gen = 0;
     const int batch = hi > lo;
     eg_upload_plan plan;
     plan.pieces = plan.count = 0;
-    const uint32_t bytes = eg_ring_pieces(it, NULL, 0, h, batch ? &plan : NULL);
+    /* A resident snapshot normally needs only the logical header. Delay
+     * collecting copy spans until ordinary ring upload is actually required. */
+    const int lazy = g_eg_late_plan && batch && it->snapshot.data;
+    const uint32_t bytes = eg_ring_pieces(it, NULL, 0, h, batch && !lazy ? &plan : NULL);
+    if (unlikely(t_edge241.sampling)) {
+        t_edge241.window.wire += bytes;
+        t_edge241.window.lazy += lazy;
+        t_edge241.window.published++;
+    }
     int stored = 0;
     if (spu_egpu_resident_enabled()) {
         const uint8_t* parts[20] = { [6] = it->buf + it->o_pal, [7] = it->buf + it->o_iw };
@@ -905,6 +923,10 @@ static int eg_publish(uint8_t* ls, EgItem* it, spu_egpu_item* out, uint32_t lo, 
         if (!p) {
             if (batch) spu_egpu_revoke_range(lo, hi, 0);
             return 0;
+        }
+        if (lazy) {
+            eg_ring_pieces(it, NULL, 0, h, &plan);
+            if (unlikely(t_edge241.sampling)) t_edge241.window.retry++;
         }
         if (batch && plan.pieces <= EG_UPLOAD_MAX) {
             eg_upload_copy(&plan, p, 4 * woff, h);
@@ -929,6 +951,13 @@ static int eg_publish(uint8_t* ls, EgItem* it, spu_egpu_item* out, uint32_t lo, 
     memcpy(ls + it->O, st, 16);
     if (out) *out = gi;
     return 1;
+}
+static int eg_publish(uint8_t* ls, EgItem* it, spu_egpu_item* out, uint32_t lo, uint32_t hi)
+{
+    const Edge241U64 start = edge241_timer();
+    const int ok = eg_publish_body(ls, it, out, lo, hi);
+    if (unlikely(start)) t_edge241.window.publication += em_clock_ns() - start;
+    return ok;
 }
 /* the renderer's fallback (a draw that cannot take the item's slots): the model's output bytes [0, need) into guest memory, from
  * the item in the ring (the renderer's thread: the model's own FPCR, restored) */
@@ -1148,6 +1177,9 @@ static void eg_register(void)
     g_eg_tail_blend = g_eg_pad_blend && tail_blend && !strcmp(tail_blend, "1");
     const char* snapshot = getenv("PS3_EDGE_SNAPSHOT_REUSE");
     g_eg_snapshot_reuse = snapshot && !strcmp(snapshot,"1");
+    const char* plan = getenv("PS3_EDGE_LATE_PLAN");
+    g_eg_late_plan = plan && !strcmp(plan,"1");
+    if (g_eg_late_plan) fprintf(stderr, "[edge-plan] delayed batch upload on resident snapshots\n");
     if (g_eg_snapshot_reuse) fprintf(stderr, "[edge-snapshot] PS3_EDGE_SNAPSHOT_REUSE=1 exact live streams\n");
     if (g_eg_tail_blend) fprintf(stderr, "[edge-blend] exact tail enabled\n");
     if (g_eg_pad_blend) fprintf(stderr, "[edge-blend] zero-weight padding enabled\n");
